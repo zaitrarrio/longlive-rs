@@ -1,0 +1,73 @@
+staged in 22 s
+.:
+total 9787612
+drwx------ 3 root root         75 Dec  6 17:38 .
+drwx------ 1 root root        154 Dec  6 17:38 ..
+-rw------- 1 root root 9999660192 Dec  6 17:38 longlive2-5b.safetensors
+-rw------- 1 root root   22848048 Dec  6 17:38 taew2_2.safetensors
+drwx------ 4 root root         55 Dec  6 17:38 te
+
+te:
+total 4
+drwx------ 4 root root   55 Dec  6 17:38 .
+drwx------ 3 root root   75 Dec  6 17:38 ..
+drwx------ 2 root root 4096 Dec  6 17:38 text_encoder
+drwx------ 2 root root  128 Dec  6 17:38 tokenizer
+name, driver_version, power.limit [W], clocks.max.sm [MHz], memory.total [MiB]
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 2430 MHz, 97887 MiB
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 16.1s
+load 13.0s
+Longlive2: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+509 frames (21.2 s at 24 fps) in 38.90s (13.1 fps, first frames at 1.55s)
+wrote ll2-rel-fix.y4m
+ll2-rel-fix wall 73 s
+uploaded ll2-rel-fix
+kept ll2-rel-fix.y4m
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+5 prompts encoded in 16.4s
+load 15.2s
+Longlive2: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 3 shots
+509 frames (21.2 s at 24 fps) in 38.99s (13.1 fps, first frames at 1.56s)
+wrote ll2-shots-fix.y4m
+ll2-shots-fix wall 73 s
+uploaded ll2-shots-fix
+kept ll2-shots-fix.y4m
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+5 prompts encoded in 26.1s
+load 15.4s
+Longlive2: 14 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 3 shots
+block 5: memory [shot 0, shot 0] (nothing matches: previous shot)
+block 9: memory [shot 0, shot 0] (recalled shot 0, score 3)
+445 frames (18.5 s at 24 fps) in 34.47s (12.9 fps, first frames at 1.56s)
+wrote ll2-story-memory-fix.y4m
+ll2-story-memory-fix wall 79 s
+uploaded ll2-story-memory-fix
+kept ll2-story-memory-fix.y4m
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+5 prompts encoded in 26.0s
+load 13.4s
+Longlive2: 14 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 3 shots
+445 frames (18.5 s at 24 fps) in 33.83s (13.2 fps, first frames at 1.56s)
+wrote ll2-story-nomemory-fix.y4m
+ll2-story-nomemory-fix wall 76 s
+uploaded ll2-story-nomemory-fix
+kept ll2-story-nomemory-fix.y4m
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 16.3s
+load 13.1s
+Longlive2: 3 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+93 frames (3.9 s at 24 fps) in 5.76s (16.2 fps, first frames at 1.56s)
+wrote ll2-short-fix-cuda.y4m
+ll2-short-fix-cuda wall 38 s
+uploaded ll2-short-fix-cuda
+kept ll2-short-fix-cuda.y4m
+wgpu Vulkan: NVIDIA RTX PRO 6000 Blackwell Server Edition (NVIDIA 595.112.07)
+1 prompts encoded in 16.4s
+load 25.0s
+Longlive2: 3 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+93 frames (3.9 s at 24 fps) in 69.24s (1.3 fps, first frames at 17.61s)
+wrote ll2-short-fix-wgpu.y4m
+wgpu wall 111 s
+uploaded wgpu
+

@@ -1,0 +1,53 @@
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 3.4s
+lora longlive-1.3b-lora.safetensors ×1: 300 modules
+load 5.6s
+Longlive: 40 blocks (3 latent frames each), cache 12 (sink 3, Window), Dmd, 1 shots
+block 0 (shot 0): denoise 0.30s  decode 0.08s  9 frames (9 total, 23.9 fps so far)
+block 1 (shot 0): denoise 0.36s  decode 0.09s  12 frames (21 total, 25.3 fps so far)
+block 2 (shot 0): denoise 0.44s  decode 0.09s  12 frames (33 total, 24.2 fps so far)
+block 3 (shot 0): denoise 0.47s  decode 0.11s  12 frames (45 total, 23.1 fps so far)
+block 4 (shot 0): denoise 0.47s  decode 0.11s  12 frames (57 total, 22.6 fps so far)
+block 5 (shot 0): denoise 0.47s  decode 0.11s  12 frames (69 total, 22.2 fps so far)
+block 6 (shot 0): denoise 0.47s  decode 0.11s  12 frames (81 total, 22.0 fps so far)
+block 7 (shot 0): denoise 0.47s  decode 0.11s  12 frames (93 total, 21.8 fps so far)
+block 8 (shot 0): denoise 0.47s  decode 0.11s  12 frames (105 total, 21.6 fps so far)
+block 9 (shot 0): denoise 0.47s  decode 0.11s  12 frames (117 total, 21.5 fps so far)
+block 10 (shot 0): denoise 0.47s  decode 0.11s  12 frames (129 total, 21.5 fps so far)
+block 11 (shot 0): denoise 0.47s  decode 0.11s  12 frames (141 total, 21.4 fps so far)
+block 12 (shot 0): denoise 0.47s  decode 0.11s  12 frames (153 total, 21.3 fps so far)
+block 13 (shot 0): denoise 0.47s  decode 0.11s  12 frames (165 total, 21.3 fps so far)
+block 14 (shot 0): denoise 0.47s  decode 0.11s  12 frames (177 total, 21.2 fps so far)
+block 15 (shot 0): denoise 0.47s  decode 0.11s  12 frames (189 total, 21.2 fps so far)
+block 16 (shot 0): denoise 0.47s  decode 0.11s  12 frames (201 total, 21.1 fps so far)
+block 17 (shot 0): denoise 0.47s  decode 0.11s  12 frames (213 total, 21.1 fps so far)
+block 18 (shot 0): denoise 0.47s  decode 0.11s  12 frames (225 total, 21.1 fps so far)
+block 19 (shot 0): denoise 0.47s  decode 0.11s  12 frames (237 total, 21.1 fps so far)
+block 20 (shot 0): denoise 0.47s  decode 0.11s  12 frames (249 total, 21.0 fps so far)
+block 21 (shot 0): denoise 0.47s  decode 0.12s  12 frames (261 total, 21.0 fps so far)
+block 22 (shot 0): denoise 0.47s  decode 0.11s  12 frames (273 total, 21.0 fps so far)
+block 23 (shot 0): denoise 0.47s  decode 0.11s  12 frames (285 total, 21.0 fps so far)
+block 24 (shot 0): denoise 0.47s  decode 0.11s  12 frames (297 total, 20.9 fps so far)
+block 25 (shot 0): denoise 0.47s  decode 0.11s  12 frames (309 total, 20.9 fps so far)
+block 26 (shot 0): denoise 0.47s  decode 0.12s  12 frames (321 total, 20.9 fps so far)
+block 27 (shot 0): denoise 0.47s  decode 0.11s  12 frames (333 total, 20.9 fps so far)
+block 28 (shot 0): denoise 0.47s  decode 0.11s  12 frames (345 total, 20.9 fps so far)
+block 29 (shot 0): denoise 0.47s  decode 0.11s  12 frames (357 total, 20.9 fps so far)
+block 30 (shot 0): denoise 0.47s  decode 0.11s  12 frames (369 total, 20.9 fps so far)
+block 31 (shot 0): denoise 0.47s  decode 0.11s  12 frames (381 total, 20.8 fps so far)
+block 32 (shot 0): denoise 0.47s  decode 0.11s  12 frames (393 total, 20.8 fps so far)
+block 33 (shot 0): denoise 0.47s  decode 0.11s  12 frames (405 total, 20.8 fps so far)
+block 34 (shot 0): denoise 0.47s  decode 0.11s  12 frames (417 total, 20.8 fps so far)
+block 35 (shot 0): denoise 0.47s  decode 0.11s  12 frames (429 total, 20.8 fps so far)
+block 36 (shot 0): denoise 0.47s  decode 0.11s  12 frames (441 total, 20.8 fps so far)
+block 37 (shot 0): denoise 0.47s  decode 0.11s  12 frames (453 total, 20.8 fps so far)
+block 38 (shot 0): denoise 0.47s  decode 0.11s  12 frames (465 total, 20.8 fps so far)
+block 39 (shot 0): denoise 0.47s  decode 0.11s  12 frames (477 total, 20.8 fps so far)
+477 frames (29.8 s at 16 fps) in 22.97s (20.8 fps, first frames at 0.38s)
+wrote ll1-fox-30s.y4m
+ll1-fox-30s exit 0 wall 35 s
+memory.used [MiB]
+0 MiB
+uploaded ll1-fox-30s.mp4 5874015
+exit 0
+

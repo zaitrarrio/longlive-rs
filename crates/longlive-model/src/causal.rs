@@ -40,7 +40,7 @@
 //! The sampler is either the DMD re-noise ladder (Self-Forcing, LongLive 1.0)
 //! or UniPC (LongLive 2.0, [`longlive_core::unipc`]), with optional CFG over a
 //! second cache under a negative prompt, an I2V first frame clamped at t = 0
-//! and a one-frame first block (`independent_first_frame`).
+//! and, with `independent_first_frame`, a one-frame first block.
 //!
 //! [`Memory::MemRope`] is History Forcing's long-video memory (MemRoPE):
 //! the cache is laid out `[sink | long EMA | short EMA | recent | block]`
@@ -108,8 +108,10 @@ pub struct CausalConfig {
     /// The cache policy once it is full.
     pub memory: Memory,
     pub sampler: Sampler,
-    /// LongLive 2.0's `independent_first_frame`: T2V starts with a one-frame
-    /// block; I2V clamps the first frame to the image latent at t = 0.
+    /// LongLive 2.0's `independent_first_frame` (`configs/inference_i2v.yaml`;
+    /// off in the T2V `inference.yaml`): with an image the first block's
+    /// frame 0 is clamped to the image latent at t = 0; without one the
+    /// rollout starts with a one-frame block.
     pub independent_first_frame: bool,
     /// Pin the first chunk of every new shot as a shot sink (LongLive 2.0's
     /// `multi_shot_sink`).
@@ -178,7 +180,10 @@ impl CausalConfig {
     /// LongLive 2.0 (`configs/inference.yaml`, Wan2.2-TI2V-5B): 8-frame
     /// blocks, a 32-frame window with an 8-frame global sink, multi-shot
     /// sinks with RoPE offset 8 per shot, 4 UniPC steps at shift 5, CFG off,
-    /// a one-frame first block (`independent_first_frame`).
+    /// whole blocks from frame 0 (`independent_first_frame` off: the model
+    /// was trained on 8-frame chunks, and a one-frame first block made every
+    /// T2V clip cartoon-like with speckles building up block by block,
+    /// `docs/runs/2026-12-06-runpod-pro6000-real-weights`).
     pub fn longlive2() -> Self {
         Self {
             block_frames: 8,
@@ -191,12 +196,22 @@ impl CausalConfig {
                 steps: 4,
                 shift: 5.0,
             },
-            independent_first_frame: true,
+            independent_first_frame: false,
             shot_sink: true,
             shot_rope_offset: 8.0,
             shot_clean_recache: false,
             guidance_scale: 1.0,
             switch_recache: false,
+        }
+    }
+
+    /// LongLive 2.0 I2V (`configs/inference_i2v.yaml`): the T2V rollout with
+    /// `independent_first_frame`, frame 0 of the first block held at the
+    /// image latent.
+    pub fn longlive2_i2v() -> Self {
+        Self {
+            independent_first_frame: true,
+            ..Self::longlive2()
         }
     }
 

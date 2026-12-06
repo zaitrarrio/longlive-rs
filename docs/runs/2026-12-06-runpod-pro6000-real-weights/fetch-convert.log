@@ -1,0 +1,78 @@
+Python 3.12.3
+convert_longlive.py
+convert_self_forcing.py
+got taew2_2.safetensors 22848048 bytes in 1 s
+got taew2_1.safetensors 22642902 bytes in 1 s
+got plug/wan22-ti2v-5b-cfg.safetensors 644949288 bytes in 9 s
+got plug/wan22-ti2v-5b-few-step.safetensors 1289824400 bytes in 23 s
+got in/lora.safetensors 1399924800 bytes in 24 s
+got in/model_bf16.pt 9999853030 bytes in 119 s
+got in/longlive_base.safetensors 5676075416 bytes in 296 s
+wrote longlive-1.3b.safetensors: 825 tensors, 5.68 GB
+converted longlive-1.3b.safetensors 5676070904 bytes in 4 s
+wrote longlive-1.3b-lora.safetensors: 600 tensors, 1.40 GB
+converted longlive-1.3b-lora.safetensors 1399915168 bytes in 1 s
+  blocks.0.attn1.norm_q.weight [3072] BF16
+  blocks.0.attn1.to_k.bias [3072] BF16
+  proj_out.bias [192] BF16
+  proj_out.weight [192, 3072] BF16
+  scale_shift_table [1, 2, 3072] BF16
+converted longlive2-5b.safetensors 9999660192 bytes in 16 s
+ccea40dd5d18bb82063f6d0908e04cc322a38bc134fe39f745b418ba14ea33b9  longlive-1.3b.safetensors
+b2cd9e9b3b8d3eb40ff461aee633d9b7de9f47da85cbf9495ce8817b30173445  longlive-1.3b-lora.safetensors
+4a1e3764ca58e6e3d2881bcf4215e6b1df9624ac060063545c0bc7c65416ea8c  longlive2-5b.safetensors
+04766eac0221b5390b985ae3fdcca652cbb4b1e8b82b28ea7ff89dfad1b1a93f  taew2_1.safetensors
+b84609b2a133d48434bd9636bfcb44bf05168dc436e2d3cecf26256faa1f5325  taew2_2.safetensors
+c16212b483e3fd3d3a8a91b9732342777addc23d08ef0be055ff442c650944d4  plug/wan22-ti2v-5b-cfg.safetensors
+69807b3bdfc4d9d153a5660dcd70812f9c973eb8bc52861fea19a5e563341316  plug/wan22-ti2v-5b-few-step.safetensors
+hashed in 10 s
+/root/m/longlive-1.3b-lora.safetensors 600 ['F32'] ['blocks.0.attn1.to_k.lora_A.weight', 'blocks.0.attn1.to_k.lora_B.weight', 'blocks.0.attn1.to_out.0.lora_A.weight']
+/root/m/longlive-1.3b.safetensors 825 ['F32'] ['blocks.0.attn1.norm_k.weight', 'blocks.0.attn1.norm_q.weight', 'blocks.0.attn1.to_k.bias']
+/root/m/longlive2-5b.safetensors 825 ['BF16'] ['blocks.0.attn1.norm_k.weight', 'blocks.0.attn1.norm_q.weight', 'blocks.0.attn1.to_k.bias']
+/root/m/taew2_1.safetensors 128 ['F16'] ['decoder.1.bias', 'decoder.1.weight', 'decoder.10.conv.0.bias']
+/root/m/taew2_2.safetensors 128 ['F16'] ['decoder.1.bias', 'decoder.1.weight', 'decoder.10.conv.0.bias']
+/root/m/plug/wan22-ti2v-5b-cfg.safetensors 600 ['F32'] ['base_model.model.blocks.0.cross_attn.k.lora_A.weight', 'base_model.model.blocks.0.cross_attn.k.lora_B.weight', 'base_model.model.blocks.0.cross_attn.o.lora_A.weight']
+/root/m/plug/wan22-ti2v-5b-few-step.safetensors 600 ['F32'] ['base_model.model.blocks.0.cross_attn.k.lora_A.weight', 'base_model.model.blocks.0.cross_attn.k.lora_B.weight', 'base_model.model.blocks.0.cross_attn.o.lora_A.weight']
+copied in 11 s
+longlive-1.3b.safetensors: OK
+longlive-1.3b-lora.safetensors: OK
+longlive2-5b.safetensors: OK
+taew2_1.safetensors: OK
+taew2_2.safetensors: OK
+plug/wan22-ti2v-5b-cfg.safetensors: OK
+plug/wan22-ti2v-5b-few-step.safetensors: OK
+/workspace/weights/longlive-rs:
+total 16729633
+drwxrwxrwx  3 root root    3001774 Dec  6 17:19 .
+drwxrwxrwx 35 root root    4000111 Dec  6 17:19 ..
+-rw-rw-rw-  1 root root         34 Dec  6 17:19 .complete
+-rw-rw-rw-  1 root root         29 Dec  6 17:19 .fv-revision
+-rw-rw-rw-  1 root root         15 Dec  6 17:19 .fv-source
+-rw-rw-rw-  1 root root 1399915168 Dec  6 17:18 longlive-1.3b-lora.safetensors
+-rw-rw-rw-  1 root root 5676070904 Dec  6 17:18 longlive-1.3b.safetensors
+-rw-rw-rw-  1 root root 9999660192 Dec  6 17:18 longlive2-5b.safetensors
+drwxrwxrwx  2 root root    3000180 Dec  6 17:18 plug
+-rw-rw-rw-  1 root root        659 Dec  6 17:18 sha256.txt
+-rw-rw-rw-  1 root root   22642902 Dec  6 17:18 taew2_1.safetensors
+-rw-rw-rw-  1 root root   22848048 Dec  6 17:18 taew2_2.safetensors
+
+/workspace/weights/longlive-rs/plug:
+total 1895290
+drwxrwxrwx 2 root root    3000180 Dec  6 17:18 .
+drwxrwxrwx 3 root root    3001774 Dec  6 17:19 ..
+-rw-rw-rw- 1 root root  644949288 Dec  6 17:18 wan22-ti2v-5b-cfg.safetensors
+-rw-rw-rw- 1 root root 1289824400 Dec  6 17:18 wan22-ti2v-5b-few-step.safetensors
+644949288 /root/m/plug/wan22-ti2v-5b-cfg.safetensors
+1289824400 /root/m/plug/wan22-ti2v-5b-few-step.safetensors
+22642902 /root/m/taew2_1.safetensors
+22848048 /root/m/taew2_2.safetensors
+5676070904 /root/m/longlive-1.3b.safetensors
+1399915168 /root/m/longlive-1.3b-lora.safetensors
+9999660192 /root/m/longlive2-5b.safetensors
+659 /root/m/sha256.txt
+Filesystem                Size  Used Avail Use% Mounted on
+overlay                   300G   35G  266G  12% /
+mfs#euro.runpod.net:9421  2.3P  1.9P  430T  82% /workspace
+total 365 s
+exit 0
+

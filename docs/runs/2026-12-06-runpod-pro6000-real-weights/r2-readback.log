@@ -1,0 +1,40 @@
+	apiVersion         = 1.4.329
+	deviceName         = NVIDIA RTX PRO 6000 Blackwell Server Edition
+	driverName         = NVIDIA
+	apiVersion         = 1.4.318
+	deviceName         = llvmpipe (LLVM 20.1.2, 256 bits)
+	driverName         = llvmpipe
+tiny DiT, VSA 4 tiles, 3 DMD steps, int4-hqq-g32 (latent) rel 1.07e-4  ok
+all 83 checks pass (tolerance 2e-3)
+wgpu check wall 32 s
+== R2 read-back
+read back in 132 s
+R2 copy matches sha256.txt
+.:
+total 16729633
+drwxrwxrwx  3 root root    3001774 Dec  6 17:19 .
+drwxrwxrwx 35 root root    4000111 Dec  6 17:19 ..
+-rw-rw-rw-  1 root root         34 Dec  6 17:19 .complete
+-rw-rw-rw-  1 root root         29 Dec  6 17:19 .fv-revision
+-rw-rw-rw-  1 root root         15 Dec  6 17:19 .fv-source
+-rw-rw-rw-  1 root root 1399915168 Dec  6 17:18 longlive-1.3b-lora.safetensors
+-rw-rw-rw-  1 root root 5676070904 Dec  6 17:18 longlive-1.3b.safetensors
+-rw-rw-rw-  1 root root 9999660192 Dec  6 17:18 longlive2-5b.safetensors
+drwxrwxrwx  2 root root    3000180 Dec  6 17:18 plug
+-rw-rw-rw-  1 root root        659 Dec  6 17:18 sha256.txt
+-rw-rw-rw-  1 root root   22642902 Dec  6 17:18 taew2_1.safetensors
+-rw-rw-rw-  1 root root   22848048 Dec  6 17:18 taew2_2.safetensors
+
+plug:
+total 1895290
+drwxrwxrwx 2 root root    3000180 Dec  6 17:18 .
+drwxrwxrwx 3 root root    3001774 Dec  6 17:19 ..
+-rw-rw-rw- 1 root root  644949288 Dec  6 17:18 wan22-ti2v-5b-cfg.safetensors
+-rw-rw-rw- 1 root root 1289824400 Dec  6 17:18 wan22-ti2v-5b-few-step.safetensors
+h3-rs-longlive
+longlive-rs-564d3ef-20261206
+20261206T171906Z convert_longlive
+done
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         300G   64G  237G  22% /
+

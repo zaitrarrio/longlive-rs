@@ -36,9 +36,14 @@ and [MovieBench](https://github.com/showlab/MovieBench):
 **Status.** Every cache policy is held to a PyTorch transcription of
 LongLive's cache at ~3e-7, UniPC to the release's scheduler, the Plug merge
 to Plug's own script, and every LongLive rollout runs GPU-vs-CPU in `longlive
-check` (83 / 83 on the CPU and lavapipe). **Nothing has run on a GPU or on
-real LongLive weights yet**, and there are no LongLive speed numbers: see
-`docs/runs/` once there are.
+check` (83 / 83 on the CPU, lavapipe, and an RTX PRO 6000 Server Edition
+with CUDA and WebGPU). On that card with the real weights
+(`docs/runs/2026-12-06-runpod-pro6000-real-weights`), LongLive 1.0
+streams 832×480 at 20.8 fps (first frames in 0.38 s) and LongLive 2.0
+streams 1280×704 at 13.1 fps, decode included; multi-shot stories, anchor
+memory, prompt switches, Infinity-RoPE and Plug on Wan2.2-5B all make clean
+clips. Not yet run on real weights: I2V, History Forcing, Plug on
+Wan2.1-14B, MovieBench folders.
 
 ## Use
 
@@ -90,8 +95,10 @@ mode does. The Y4M streams out block by block (`ffmpeg -i fox.y4m fox.mp4`).
     --script shots.txt --out film.y4m
 ```
 
-Each shot after the first is a cut: "The scene transitions. " before its
-first block, a pinned shot sink and the RoPE gap of 8 frames. I2V: encode
+Every block is 8 latent frames, the first one included (the release's T2V
+`inference.yaml`). Each shot after the first is a cut: "The scene
+transitions. " before its first block, a pinned shot sink and the RoPE gap
+of 8 frames. I2V: encode
 the image with `scripts/encode_image_wan22.py` and pass `--image-latent`.
 `--guidance S --negative-prompt …` turns on CFG.
 

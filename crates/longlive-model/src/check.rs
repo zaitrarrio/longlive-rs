@@ -1352,6 +1352,7 @@ fn causal_longlive<B: Backend>(p: &mut Pair<'_, B>) {
             shift: 5.0,
         },
         shot_rope_offset: 1.5,
+        independent_first_frame: true,
         ..CausalConfig::longlive2()
     };
     let image = rng.normal(cfg.in_channels * 4 * 6);

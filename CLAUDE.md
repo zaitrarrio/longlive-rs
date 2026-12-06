@@ -18,13 +18,24 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `longlive check --backend <b>` passes on that hardware. 83 / 83 on the
   CPU and on lavapipe (WebGPU) at 2e-3, including the LongLive cases (1.0
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
-  sinks, I2V with CFG 3, anchor-memory prefills). **No LongLive rollout has
-  run on a GPU or on real weights yet**; the CUDA kernels only compile
-  (`cargo test -p longlive-cuda`, NVRTC).
+  sinks, I2V with CFG 3, anchor-memory prefills); 83 / 83 on an RTX PRO
+  6000 Server Edition (sm_120, 595.112.07) for CUDA at 3e-2 and WebGPU
+  (Vulkan on the NVIDIA card, not llvmpipe) at 2e-3. Real weights run clean
+  there (`docs/runs/2026-12-06-runpod-pro6000-real-weights`): LongLive 1.0
+  (30 s, prompt switches, 60 s Infinity-RoPE), LongLive 2.0 (single shot,
+  multi-shot cuts, stories with and without anchor memory), Plug on
+  Wan2.2-TI2V-5B. Not yet run on real weights: I2V, History Forcing, Plug on
+  Wan2.1-14B, `--moviebench`. Neither backend has run on AMD / Apple.
 - No speed claim without a measurement on named hardware (card, driver,
-  power limit) recorded under `docs/runs/` (empty: nothing measured here).
-  The kernel numbers in `docs/design.md` are fastwan-rs's (FastWan 1.3B on
-  an RTX 4090 / RTX PRO 6000), not LongLive's.
+  power limit) recorded under `docs/runs/`. RTX PRO 6000 Server Edition
+  (600 W, 595.112.07), CUDA, bf16 activations, TAEHV decode inside the
+  loop: LongLive 1.0 832×480 at 20.8 fps (477 frames in 23.0 s, first
+  frames 0.38 s; 0.47 s denoise + 0.11 s decode per 12-frame block);
+  LongLive 2.0 1280×704 at 12.9–13.2 fps (509 frames in 38.9 s, 2.25 s
+  denoise + 0.34 s decode per 32-frame block); Plug Wan2.2-5B 125 frames
+  at 1280×704 denoised in 6.9 s (4 × 1.73 s). WebGPU on the same card:
+  LongLive 2.0 ~12× slower than CUDA. The kernel numbers in
+  `docs/design.md` are fastwan-rs's, not LongLive's.
 - Variants (`longlive long --variant`, presets in `CausalConfig`):
   `self-forcing`, `history-forcing` (MemRoPE), `longlive` (1.0: Wan2.1-T2V-
   1.3B + rank-256 LoRA, 3-frame blocks, cache 12, sink 3, DMD 1000 / 750 /
@@ -32,8 +43,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
   Infinity-RoPE: `Memory::Relative`, keys stored unrotated and rotated at
   their rank in the cache every forward), `longlive2` (Wan2.2-TI2V-5B +
   rank-128 LoRA, 1280×704, 8-frame blocks, cache 32, sink 8, UniPC 4 steps
-  at shift 5, a one-frame first block for T2V, shot sinks, φ = 8 RoPE
-  frames per shot). A checkpoint's LoRA merges in f32 at load
+  at shift 5, whole blocks from frame 0, shot sinks, φ = 8 RoPE frames per
+  shot; I2V is `longlive2_i2v`, the release's `independent_first_frame`,
+  chosen by `--image-latent`). T2V never starts with a one-frame block:
+  the release's `inference.yaml` leaves `independent_first_frame` off, and
+  with it on every real-weight clip came out cartoon-like with speckles
+  building up block by block. A checkpoint's LoRA merges in f32 at load
   (`longlive_core::lora::Merged`, alpha / rank from the variant or the PEFT
   `adapter_config.json`); an unused adapter module is an error.
 - Cache policies are held to a PyTorch transcription of LongLive's
@@ -80,7 +95,16 @@ State and invariants only; the reasoning is in `docs/design.md`.
   config). I2V images become latents with `scripts/encode_image_wan22.py`
   (diffusers' Wan 2.2 VAE, `(μ − mean) / std`). Decode with TAEHV
   (`taew2_1` for Wan 2.1, `taew2_2` for 2.2). Large downloads need the
-  owner's approval.
+  owner's approval. Converted weights (add-only, sha256.txt):
+  EU volume `/workspace/weights/longlive-rs/` and R2
+  `fv-weights/weights/longlive-rs/564d3ef-20261206/` (`longlive-1.3b`,
+  `-1.3b-lora`, `longlive2-5b`, `taew2_{1,2}`, `plug/wan22-ti2v-5b-{few-
+  step,cfg}`); the Wan2.2 text encoder / tokenizer / dense DiT are the
+  volume's `wan22-ti2v-5b/`. Licences differ: LongLive-1.3B cc-by-nc-sa-4.0
+  (non-commercial), LongLive-2.0-5B the NVIDIA Open Model License, Plug
+  adapters apache-2.0; those trees' files carry a wrong `Apache-2.0`
+  metadata string from the old converter, which now writes `--license`
+  or a pointer to the model card.
 - `--synthetic` on `long` runs any variant on the tiny model
   (`WanConfig::tiny` / `tiny_wan22`, tiny TAEHV, hashed text embeddings):
   `crates/longlive-cli/tests/long.rs` drives stories, memory and switches

@@ -1,0 +1,78 @@
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+5 prompts encoded in 16.5s
+load 14.4s
+Longlive2: 16 blocks (8 latent frames each, the first one), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 3 shots
+block 0 (shot 0): denoise 0.19s  decode 0.03s  1 frames (1 total, 4.6 fps so far)
+block 1 (shot 0): denoise 1.33s  decode 0.31s  32 frames (33 total, 17.7 fps so far)
+block 2 (shot 0): denoise 1.67s  decode 0.32s  32 frames (65 total, 16.9 fps so far)
+block 3 (shot 0): denoise 2.01s  decode 0.32s  32 frames (97 total, 15.7 fps so far)
+block 4 (shot 0): denoise 2.26s  decode 0.33s  32 frames (129 total, 14.7 fps so far)
+block 5 (shot 0): denoise 2.24s  decode 0.34s  32 frames (161 total, 14.2 fps so far)
+block 6 (shot 1, cut): denoise 2.24s  decode 0.34s  32 frames (193 total, 13.8 fps so far)
+block 7 (shot 1): denoise 2.27s  decode 0.32s  32 frames (225 total, 13.6 fps so far)
+block 8 (shot 1): denoise 2.24s  decode 0.34s  32 frames (257 total, 13.4 fps so far)
+block 9 (shot 1): denoise 2.27s  decode 0.32s  32 frames (289 total, 13.3 fps so far)
+block 10 (shot 1): denoise 2.25s  decode 0.37s  32 frames (321 total, 13.2 fps so far)
+block 11 (shot 2, cut): denoise 2.27s  decode 0.35s  32 frames (353 total, 13.1 fps so far)
+block 12 (shot 2): denoise 2.25s  decode 0.34s  32 frames (385 total, 13.0 fps so far)
+block 13 (shot 2): denoise 2.25s  decode 0.34s  32 frames (417 total, 13.0 fps so far)
+block 14 (shot 2): denoise 2.25s  decode 0.34s  32 frames (449 total, 12.9 fps so far)
+block 15 (shot 2): denoise 2.25s  decode 0.36s  32 frames (481 total, 12.9 fps so far)
+481 frames (20.0 s at 24 fps) in 37.38s (12.9 fps, first frames at 0.22s)
+wrote ll2-shots.y4m
+ll2-shots exit 0 wall 72 s
+memory.used [MiB]
+0 MiB
+uploaded ll2-shots.mp4 11816776
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+5 prompts encoded in 26.3s
+load 15.5s
+Longlive2: 14 blocks (8 latent frames each, the first one), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 3 shots
+block 0 (shot 0): denoise 0.19s  decode 0.03s  1 frames (1 total, 4.6 fps so far)
+block 1 (shot 0): denoise 1.35s  decode 0.30s  32 frames (33 total, 17.7 fps so far)
+block 2 (shot 0): denoise 1.70s  decode 0.29s  32 frames (65 total, 16.8 fps so far)
+block 3 (shot 0): denoise 2.04s  decode 0.29s  32 frames (97 total, 15.6 fps so far)
+block 4 (shot 0): denoise 2.29s  decode 0.29s  32 frames (129 total, 14.7 fps so far)
+block 5: memory [shot 0, shot 0] (nothing matches: previous shot)
+block 5 (shot 1, cut): denoise 2.60s  decode 0.29s  32 frames (161 total, 13.8 fps so far)
+block 6 (shot 1): denoise 2.29s  decode 0.29s  32 frames (193 total, 13.5 fps so far)
+block 7 (shot 1): denoise 2.29s  decode 0.29s  32 frames (225 total, 13.4 fps so far)
+block 8 (shot 1): denoise 2.29s  decode 0.29s  32 frames (257 total, 13.2 fps so far)
+block 9: memory [shot 0, shot 0] (recalled shot 0, score 3)
+block 9 (shot 2, cut): denoise 2.61s  decode 0.30s  32 frames (289 total, 12.9 fps so far)
+block 10 (shot 2): denoise 2.29s  decode 0.29s  32 frames (321 total, 12.9 fps so far)
+block 11 (shot 2): denoise 2.30s  decode 0.30s  32 frames (353 total, 12.8 fps so far)
+block 12 (shot 2): denoise 2.30s  decode 0.29s  32 frames (385 total, 12.8 fps so far)
+block 13 (shot 2): denoise 2.30s  decode 0.30s  32 frames (417 total, 12.7 fps so far)
+417 frames (17.4 s at 24 fps) in 32.74s (12.7 fps, first frames at 0.22s)
+wrote ll2-story-memory.y4m
+ll2-story-memory exit 0 wall 78 s
+memory.used [MiB]
+0 MiB
+uploaded ll2-story-memory.mp4 10248433
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+5 prompts encoded in 26.3s
+load 16.5s
+Longlive2: 14 blocks (8 latent frames each, the first one), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 3 shots
+block 0 (shot 0): denoise 0.19s  decode 0.03s  1 frames (1 total, 4.6 fps so far)
+block 1 (shot 0): denoise 1.33s  decode 0.31s  32 frames (33 total, 17.7 fps so far)
+block 2 (shot 0): denoise 1.67s  decode 0.32s  32 frames (65 total, 16.9 fps so far)
+block 3 (shot 0): denoise 2.01s  decode 0.32s  32 frames (97 total, 15.7 fps so far)
+block 4 (shot 0): denoise 2.25s  decode 0.32s  32 frames (129 total, 14.7 fps so far)
+block 5 (shot 1, cut): denoise 2.23s  decode 0.34s  32 frames (161 total, 14.2 fps so far)
+block 6 (shot 1): denoise 2.24s  decode 0.34s  32 frames (193 total, 13.9 fps so far)
+block 7 (shot 1): denoise 2.26s  decode 0.33s  32 frames (225 total, 13.6 fps so far)
+block 8 (shot 1): denoise 2.24s  decode 0.35s  32 frames (257 total, 13.4 fps so far)
+block 9 (shot 2, cut): denoise 2.27s  decode 0.33s  32 frames (289 total, 13.3 fps so far)
+block 10 (shot 2): denoise 2.25s  decode 0.34s  32 frames (321 total, 13.2 fps so far)
+block 11 (shot 2): denoise 2.25s  decode 0.34s  32 frames (353 total, 13.1 fps so far)
+block 12 (shot 2): denoise 2.25s  decode 0.35s  32 frames (385 total, 13.0 fps so far)
+block 13 (shot 2): denoise 2.25s  decode 0.34s  32 frames (417 total, 13.0 fps so far)
+417 frames (17.4 s at 24 fps) in 32.12s (13.0 fps, first frames at 0.22s)
+wrote ll2-story-nomemory.y4m
+ll2-story-nomemory exit 0 wall 78 s
+memory.used [MiB]
+0 MiB
+uploaded ll2-story-nomemory.mp4 10731770
+exit 0
+
