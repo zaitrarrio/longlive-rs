@@ -167,6 +167,8 @@ def plug(a, out, release):
         sys.argv += ["--checkpoint", a.checkpoint]
     if a.model_dir:
         sys.argv += ["--model-dir", a.model_dir]
+    if a.steps:
+        sys.argv += ["--steps", str(a.steps)]
     runpy.run_path("inference.py", run_name="__main__")
     meta = json.load(open(os.path.join(video, "case_00.json")))
     import hashlib
@@ -189,6 +191,7 @@ def main():
     ap.add_argument("--image", help="2.0 I2V (with configs/inference_i2v.yaml): the conditioning image")
     ap.add_argument("--checkpoint", help="Plug: the generator LoRA (`inference.py --checkpoint`)")
     ap.add_argument("--model-dir", help="Plug: the original-format base model (`--model-dir`)")
+    ap.add_argument("--steps", type=int, help="Plug: sampling steps (`inference.py --steps`; 1 compares one forward)")
     a = ap.parse_args()
 
     out = os.path.abspath(a.out)

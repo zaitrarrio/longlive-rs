@@ -24,8 +24,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
   there (`docs/runs/2026-12-06-runpod-pro6000-real-weights`): LongLive 1.0
   (30 s, prompt switches, 60 s Infinity-RoPE), LongLive 2.0 (single shot,
   multi-shot cuts, stories with and without anchor memory), Plug on
-  Wan2.2-TI2V-5B. Not yet run on real weights: I2V, History Forcing, Plug on
-  Wan2.1-14B, `--moviebench`. Neither backend has run on AMD / Apple.
+  Wan2.2-TI2V-5B; and (`docs/runs/2026-12-06-runpod-pro6000-round2`) I2V,
+  History Forcing (60 s, MemRoPE), Plug on Wan2.1-14B (few-step alone and
+  with CFG ×0.5) and `--moviebench` (8 American Beauty shots: runs, but the
+  cuts from the office set to the exteriors do not take, with or without
+  memory). Not yet run on real weights: Plug on Wan2.1-1.3B. Neither
+  backend has run on AMD / Apple.
 - No speed claim without a measurement on named hardware (card, driver,
   power limit) recorded under `docs/runs/`. RTX PRO 6000 Server Edition
   (600 W, 595.112.07), CUDA, bf16 activations, TAEHV decode inside the
@@ -33,7 +37,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   frames 0.38 s; 0.47 s denoise + 0.11 s decode per 12-frame block);
   LongLive 2.0 1280×704 at 12.9–13.2 fps (509 frames in 38.9 s, 2.25 s
   denoise + 0.34 s decode per 32-frame block); Plug Wan2.2-5B 125 frames
-  at 1280×704 denoised in 6.9 s (4 × 1.73 s). WebGPU on the same card:
+  at 1280×704 denoised in 6.9 s (4 × 1.73 s); Plug Wan2.1-14B 81 frames at
+  832×480 in 20.9 s (4 × 5.2 s); History Forcing 832×480 at 19.7 fps (957
+  frames in 48.6 s); LongLive 2.0 I2V 12.9 fps. WebGPU on the same card:
   LongLive 2.0 ~12× slower than CUDA. The kernel numbers in
   `docs/design.md` are fastwan-rs's, not LongLive's.
 - Variants (`longlive long --variant`, presets in `CausalConfig`):
@@ -51,6 +57,19 @@ State and invariants only; the reasoning is in `docs/design.md`.
   building up block by block. A checkpoint's LoRA merges in f32 at load
   (`longlive_core::lora::Merged`, alpha / rank from the variant or the PEFT
   `adapter_config.json`); an unused adapter module is an error.
+- Side-by-side with the release (`scripts/reference/release_side_by_side.py`
+  runs NVlabs' own `inference.py` under observers that record its noise,
+  prompt embeddings, image latent and output latents; `long` / `plug
+  --noise-replay` consume the draws in order, `--latents-out` writes ours;
+  `compare_side_by_side.py`). Without flash-attn the script puts an SDPA
+  twin in place of the release's `flash_attention`, which asserts it.
+  Real weights, same noise and embeddings: one Plug DiT forward at cosine
+  0.9963 (40 dB), 4 steps 0.967; the rollouts' first blocks at 0.98–0.99,
+  drifting block by block; I2V frame 0 exact, frame 1 50 dB. Our own two
+  runs that differ only in prompt-embedding rounding drift as far apart,
+  and the decoded clips are the release's scene frame for frame
+  (`docs/runs/2026-12-06-runpod-pro6000-round2`). A replay of the seed's
+  own draws is byte-identical to the seeded run.
 - Cache policies are held to a PyTorch transcription of LongLive's
   token-buffer cache (`scripts/reference/make_longlive_fixture.py`, a tiny
   diffusers `WanTransformer3DModel`; `tests/longlive_parity.rs`, ~3e-7):
