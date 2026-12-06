@@ -1,0 +1,110 @@
++ ln -sfn /root/hf/Wan2.2-TI2V-5B /root/rel/LongLive-Plug/wan_models/Wan2.2-TI2V-5B
+++ date +%s
++ echo 'hf download in 21 s'
+hf download in 21 s
++ touch /root/out/py-setup.done
+release cfg5b try 1 exit 0 wall 301 s
+flash-attn missing: flash_attention -> SDPA in wan_5b.modules.attention
+/root/venv/lib/python3.12/site-packages/peft/import_utils.py:52: FutureWarning: Support for Transformers < 5.6 is deprecated in PEFT and will be removed in the next release, v1.0. You have Transformers 4.57.6. Please upgrade to Transformers >= 5.6.
+  warnings.warn(
+Saved case_00.mp4
+Plug: noise [1, 32, 48, 44, 80] (sha matches the release's), 1 prompts, latents -> /root/sbs/cfg5b
+uploaded rel-cfg5b 15748052
+uploaded sbs/cfg5b/release-latents.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 0.0s
+lora plug/wan22-ti2v-5b-cfg.safetensors ×1: 300 modules
+load 19.4s
+wrote /root/sbs/cfg5b/ours-embeds.safetensors
+total 90.08s  denoise 87.68s (["1.72", "1.73", "1.73", "1.74", "1.74", "1.74", "1.74", "1.74", "1.74", "1.74", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76"])  decode 0.34s
+wrote cfg5b-embeds.y4m (125 frames 1280x704)
+cfg5b-embeds exit 0 wall 113 s
+uploaded cfg5b-embeds 5441995
+uploaded sbs/cfg5b/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.8s
+lora plug/wan22-ti2v-5b-cfg.safetensors ×1: 300 modules
+load 14.6s
+wrote /root/sbs/cfg5b/ours-te.safetensors
+total 90.10s  denoise 87.73s (["1.72", "1.73", "1.74", "1.74", "1.74", "1.74", "1.74", "1.74", "1.75", "1.75", "1.75", "1.75", "1.76", "1.75", "1.75", "1.75", "1.75", "1.75", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76"])  decode 0.34s
+wrote cfg5b-te.y4m (125 frames 1280x704)
+cfg5b-te exit 0 wall 112 s
+uploaded cfg5b-te 5523902
+uploaded sbs/cfg5b/ours-te.safetensors
+release /root/sbs/cfg5b/latents.safetensors: [48, 32, 44, 80]
+/root/sbs/cfg5b/ours-embeds.safetensors: [48, 32, 44, 80]
+      0    0.1477  0.98905    36.22
+      1    0.1608  0.98700    35.18
+      2    0.1631  0.98662    34.12
+      3    0.1662  0.98610    34.62
+      4    0.1734  0.98485    34.36
+      5    0.1678  0.98583    34.53
+      6    0.1572  0.98757    35.58
+      7    0.1488  0.98887    35.57
+      8    0.1536  0.98813    35.89
+      9    0.1627  0.98667    35.25
+     10    0.1714  0.98520    34.75
+     11    0.1631  0.98662    34.95
+     12    0.1544  0.98800    34.88
+     13    0.1471  0.98913    35.30
+     14    0.1464  0.98924    35.29
+     15    0.1470  0.98915    35.32
+     16    0.1375  0.99052    35.79
+     17    0.1499  0.98873    35.35
+     18    0.1673  0.98592    34.43
+     19    0.1827  0.98323    33.97
+     20    0.1886  0.98213    34.24
+     21    0.1766  0.98431    34.24
+     22    0.1688  0.98567    34.83
+     23    0.1628  0.98667    35.27
+     24    0.1668  0.98602    35.13
+     25    0.1854  0.98269    33.97
+     26    0.2013  0.97956    33.07
+     27    0.2103  0.97767    32.80
+     28    0.2088  0.97798    32.75
+     29    0.1998  0.97987    33.07
+     30    0.1974  0.98033    32.96
+     31    0.1975  0.98032    33.33
+  block   rel_err   cosine   psnr_dB
+      0    0.1716  0.98518    35.58
+  all      0.1716  0.98518    35.58
+/root/sbs/cfg5b/ours-te.safetensors: [48, 32, 44, 80]
+      0    0.1992  0.98003    33.62
+      1    0.2114  0.97748    32.80
+      2    0.2127  0.97720    31.81
+      3    0.2122  0.97730    32.49
+      4    0.2266  0.97414    32.04
+      5    0.2301  0.97335    31.79
+      6    0.2294  0.97362    32.30
+      7    0.2315  0.97304    31.73
+      8    0.2356  0.97218    32.18
+      9    0.2407  0.97088    31.85
+     10    0.2441  0.97000    31.68
+     11    0.2389  0.97127    31.64
+     12    0.2330  0.97276    31.31
+     13    0.2143  0.97703    32.03
+     14    0.1861  0.98270    33.20
+     15    0.1851  0.98293    33.32
+     16    0.1833  0.98336    33.29
+     17    0.1887  0.98231    33.35
+     18    0.2128  0.97746    32.34
+     19    0.2402  0.97125    31.59
+     20    0.2495  0.96888    31.81
+     21    0.2590  0.96637    30.92
+     22    0.2597  0.96608    31.09
+     23    0.2586  0.96624    31.25
+     24    0.2490  0.96867    31.65
+     25    0.2573  0.96650    31.13
+     26    0.2561  0.96682    30.98
+     27    0.2564  0.96685    31.08
+     28    0.2627  0.96513    30.75
+     29    0.2607  0.96583    30.76
+     30    0.2703  0.96322    30.23
+     31    0.2663  0.96433    30.73
+  block   rel_err   cosine   psnr_dB
+      0    0.2352  0.97220    32.84
+  all      0.2352  0.97220    32.84
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         300G  153G  148G  51% /
+exit 0
+

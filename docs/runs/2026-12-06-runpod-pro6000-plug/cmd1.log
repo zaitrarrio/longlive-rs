@@ -1,0 +1,296 @@
+++ date +%s
++ T00=1796586328
++ nvidia-smi --query-gpu=name,driver_version,power.limit,clocks.max.sm,memory.total --format=csv
+name, driver_version, power.limit [W], clocks.max.sm [MHz], memory.total [MiB]
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 2430 MHz, 97887 MiB
++ nproc
+256
++ free -g
+               total        used        free      shared  buff/cache   available
+Mem:             755         192         301           0         266         563
+Swap:              0           0           0
++ df -h / /workspace
+Filesystem                Size  Used Avail Use% Mounted on
+overlay                   300G  823M  300G   1% /
+mfs#euro.runpod.net:9421  2.3P  1.9P  422T  82% /workspace
++ apt-get install -y -qq python3 python3-venv python3-pip
++ python3 --version
+Python 3.12.3
++ which ffmpeg
+/usr/bin/ffmpeg
++ mkdir -p /root/m/plug /root/m/wan21-14b/transformer /root/rel/ckpt /root/hf /root/out
++ cd /root
++ curl -sf --retry 3 -o /root/scripts.tgz '<url>'
++ tar xzf /root/scripts.tgz -C /root/m
++ ls /root/m/scripts/reference
+__pycache__
+compare_side_by_side.py
+make_causal_fixture.py
+make_fixtures.py
+make_longlive_fixture.py
+make_memrope_fixture.py
+make_plug_merge_fixture.py
+make_unipc_fixture.py
+release_side_by_side.py
++ curl -sf --retry 3 -o /root/release.tgz '<url>'
++ tar xzf /root/release.tgz -C /root/rel
++ ls /root/rel
+LongLive-Plug
+LongLive1.0
+LongLive2.0
+ckpt
++ P=
++ P=' 9415'
++ f '<url>' /root/m/wan21-14b/transformer/config.json
++ P=' 9415 9416'
++ P=' 9415 9416 9417'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00001-of-00012.safetensors
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00002-of-00012.safetensors
++ P=' 9415 9416 9417 9419'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00003-of-00012.safetensors
++ P=' 9415 9416 9417 9419 9421'
+++ date +%s
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00004-of-00012.safetensors
++ P=' 9415 9416 9417 9419 9421 9425'
+++ date +%s
+++ date +%s
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00005-of-00012.safetensors
++ P=' 9415 9416 9417 9419 9421 9425 9426'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00006-of-00012.safetensors
+++ date +%s
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00007-of-00012.safetensors
+++ date +%s
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431'
+++ date +%s
+++ date +%s
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00008-of-00012.safetensors
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00009-of-00012.safetensors
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00010-of-00012.safetensors
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436'
+++ date +%s
++ T0=1796586338
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00002-of-00012.safetensors '<url>'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00011-of-00012.safetensors
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438'
+++ date +%s
++ T0=1796586338
+++ date +%s
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/config.json '<url>'
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441'
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model-00012-of-00012.safetensors
++ f '<url>' /root/m/wan21-14b/transformer/diffusion_pytorch_model.safetensors.index.json
++ T0=1796586338
+++ date +%s
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00006-of-00012.safetensors '<url>'
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444'
+++ date +%s
++ T0=1796586338
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00003-of-00012.safetensors '<url>'
++ f '<url>' /root/m/plug/wan21-t2v-14b-few-step.safetensors
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444 9448'
+++ date +%s
++ T0=1796586338
++ f '<url>' /root/rel/ckpt/wan22-ti2v-5b-cfg.safetensors
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00001-of-00012.safetensors '<url>'
++ T0=1796586338
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444 9448 9452'
+++ date +%s
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00007-of-00012.safetensors '<url>'
++ T0=1796586338
+++ date +%s
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444 9448 9452 9455'
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00004-of-00012.safetensors '<url>'
++ f '<url>' /root/m/plug/wan21-t2v-14b-cfg.safetensors
+++ date +%s
++ c /workspace/weights/longlive-rs/. /root/m/
++ T0=1796586338
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444 9448 9452 9455 9457'
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00009-of-00012.safetensors '<url>'
++ mkdir -p /root/m/te
++ T0=1796586338
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444 9448 9452 9455 9457 9460'
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00011-of-00012.safetensors '<url>'
++ c /workspace/weights/wan22-ti2v-5b/tokenizer /root/m/te/
++ T0=1796586338
++ P=' 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444 9448 9452 9455 9457 9460 9464'
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00008-of-00012.safetensors '<url>'
++ wait 9415 9416 9417 9419 9421 9425 9426 9428 9431 9432 9434 9436 9438 9441 9444 9448 9452 9455 9457 9460 9464
+++ date +%s
++ T0=1796586338
++ c /workspace/weights/wan22-ti2v-5b/transformer /root/m/wan22-5b-dit
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00010-of-00012.safetensors '<url>'
+++ date +%s
++ T0=1796586338
+++ date +%s
++ T0=1796586338
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model.safetensors.index.json '<url>'
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00005-of-00012.safetensors '<url>'
++ T0=1796586338
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/plug/wan21-t2v-14b-few-step.safetensors '<url>'
++ T0=1796586338
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/wan21-14b/transformer/diffusion_pytorch_model-00012-of-00012.safetensors '<url>'
++ T0=1796586338
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/rel/ckpt/wan22-ti2v-5b-cfg.safetensors '<url>'
++ c /workspace/weights/wan22-ti2v-5b/text_encoder /root/m/te/
++ T0=1796586338
++ T0=1796586338
++ cp -r /workspace/weights/longlive-rs/. /root/m/
++ curl -sf --retry 3 --connect-timeout 30 --speed-limit 5000000 --speed-time 60 --max-time 3600 -o /root/m/plug/wan21-t2v-14b-cfg.safetensors '<url>'
++ T0=1796586338
+++ date +%s
++ cp -r /workspace/weights/wan22-ti2v-5b/tokenizer /root/m/te/
+++ date +%s
++ T0=1796586338
++ cp -r /workspace/weights/wan22-ti2v-5b/text_encoder /root/m/te/
++ T0=1796586338
++ cp -r /workspace/weights/wan22-ti2v-5b/transformer /root/m/wan22-5b-dit
+++ date +%s
++ echo 'staged /root/m/te/ in 0 s'
+staged /root/m/te/ in 0 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model.safetensors.index.json
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model.safetensors.index.json 97307 bytes in 1 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model.safetensors.index.json 97307 bytes in 1 s
+++ stat -c %s /root/m/wan21-14b/transformer/config.json
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/config.json 466 bytes in 1 s'
+got /root/m/wan21-14b/transformer/config.json 466 bytes in 1 s
+++ stat -c %s /root/m/plug/wan21-t2v-14b-few-step.safetensors
+++ date +%s
++ echo 'got /root/m/plug/wan21-t2v-14b-few-step.safetensors 1226922392 bytes in 7 s'
+got /root/m/plug/wan21-t2v-14b-few-step.safetensors 1226922392 bytes in 7 s
+++ stat -c %s /root/rel/ckpt/wan22-ti2v-5b-cfg.safetensors
+++ date +%s
++ echo 'got /root/rel/ckpt/wan22-ti2v-5b-cfg.safetensors 644949288 bytes in 11 s'
+got /root/rel/ckpt/wan22-ti2v-5b-cfg.safetensors 644949288 bytes in 11 s
+++ date +%s
++ echo 'staged /root/m/te/ in 21 s'
+staged /root/m/te/ in 21 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00002-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00002-of-00012.safetensors 4919594456 bytes in 29 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00002-of-00012.safetensors 4919594456 bytes in 29 s
+++ date +%s
++ echo 'staged /root/m/ in 34 s'
+staged /root/m/ in 34 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00009-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00009-of-00012.safetensors 4919465224 bytes in 35 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00009-of-00012.safetensors 4919465224 bytes in 35 s
+++ date +%s
++ echo 'staged /root/m/wan22-5b-dit in 35 s'
+staged /root/m/wan22-5b-dit in 35 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00001-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00001-of-00012.safetensors 4863171808 bytes in 37 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00001-of-00012.safetensors 4863171808 bytes in 37 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00012-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00012-of-00012.safetensors 3095607280 bytes in 39 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00012-of-00012.safetensors 3095607280 bytes in 39 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00005-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00005-of-00012.safetensors 4919465224 bytes in 40 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00005-of-00012.safetensors 4919465224 bytes in 40 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00003-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00003-of-00012.safetensors 4919465128 bytes in 41 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00003-of-00012.safetensors 4919465128 bytes in 41 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00010-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00010-of-00012.safetensors 4919594552 bytes in 45 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00010-of-00012.safetensors 4919594552 bytes in 45 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00004-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00004-of-00012.safetensors 4919594536 bytes in 51 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00004-of-00012.safetensors 4919594536 bytes in 51 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00007-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00007-of-00012.safetensors 4919465224 bytes in 54 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00007-of-00012.safetensors 4919465224 bytes in 54 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00011-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00011-of-00012.safetensors 4919465224 bytes in 56 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00011-of-00012.safetensors 4919465224 bytes in 56 s
+++ stat -c %s /root/m/plug/wan21-t2v-14b-cfg.safetensors
+++ date +%s
++ echo 'got /root/m/plug/wan21-t2v-14b-cfg.safetensors 2453769728 bytes in 62 s'
+got /root/m/plug/wan21-t2v-14b-cfg.safetensors 2453769728 bytes in 62 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00006-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00006-of-00012.safetensors 4919594552 bytes in 71 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00006-of-00012.safetensors 4919594552 bytes in 71 s
+++ stat -c %s /root/m/wan21-14b/transformer/diffusion_pytorch_model-00008-of-00012.safetensors
+++ date +%s
++ echo 'got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00008-of-00012.safetensors 4919594552 bytes in 76 s'
+got /root/m/wan21-14b/transformer/diffusion_pytorch_model-00008-of-00012.safetensors 4919594552 bytes in 76 s
++ set +x
+longlive-1.3b.safetensors: OK
+longlive-1.3b-lora.safetensors: OK
+longlive2-5b.safetensors: OK
+taew2_1.safetensors: OK
+taew2_2.safetensors: OK
+plug/wan22-ti2v-5b-cfg.safetensors: OK
+plug/wan22-ti2v-5b-few-step.safetensors: OK
+/root/m:
+total 16719908
+drwx------ 7 root root       4096 Dec  6 19:46 .
+drwx------ 1 root root       4096 Dec  6 19:46 ..
+-rw------- 1 root root         34 Dec  6 19:45 .complete
+-rw------- 1 root root         29 Dec  6 19:45 .fv-revision
+-rw------- 1 root root         15 Dec  6 19:45 .fv-source
+-rw------- 1 root root 1399915168 Dec  6 19:45 longlive-1.3b-lora.safetensors
+-rw------- 1 root root 5676070904 Dec  6 19:45 longlive-1.3b.safetensors
+-rw------- 1 root root 9999660192 Dec  6 19:46 longlive2-5b.safetensors
+drwx------ 2 root root        184 Dec  6 19:45 plug
+drwxr-xr-x 9 root root       4096 Dec  6 17:47 scripts
+-rw------- 1 root root        659 Dec  6 19:46 sha256.txt
+-rw------- 1 root root   22642902 Dec  6 19:46 taew2_1.safetensors
+-rw------- 1 root root   22848048 Dec  6 19:46 taew2_2.safetensors
+drwx------ 4 root root         55 Dec  6 19:45 te
+drwx------ 3 root root         33 Dec  6 19:45 wan21-14b
+drwx------ 2 root root       4096 Dec  6 19:46 wan22-5b-dit
+
+/root/m/plug:
+total 5483864
+drwx------ 2 root root        184 Dec  6 19:45 .
+drwx------ 7 root root       4096 Dec  6 19:46 ..
+-rw------- 1 root root 2453769728 Dec  6 19:46 wan21-t2v-14b-cfg.safetensors
+-rw------- 1 root root 1226922392 Dec  6 19:45 wan21-t2v-14b-few-step.safetensors
+-rw------- 1 root root  644949288 Dec  6 19:45 wan22-ti2v-5b-cfg.safetensors
+-rw------- 1 root root 1289824400 Dec  6 19:45 wan22-ti2v-5b-few-step.safetensors
+
+/root/m/wan21-14b/transformer:
+total 55814652
+drwx------ 2 root root       4096 Dec  6 19:45 .
+drwx------ 3 root root         33 Dec  6 19:45 ..
+-rw------- 1 root root        466 Dec  6 19:45 config.json
+-rw------- 1 root root 4863171808 Dec  6 19:46 diffusion_pytorch_model-00001-of-00012.safetensors
+-rw------- 1 root root 4919594456 Dec  6 19:46 diffusion_pytorch_model-00002-of-00012.safetensors
+-rw------- 1 root root 4919465128 Dec  6 19:46 diffusion_pytorch_model-00003-of-00012.safetensors
+-rw------- 1 root root 4919594536 Dec  6 19:46 diffusion_pytorch_model-00004-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 19:46 diffusion_pytorch_model-00005-of-00012.safetensors
+-rw------- 1 root root 4919594552 Dec  6 19:46 diffusion_pytorch_model-00006-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 19:46 diffusion_pytorch_model-00007-of-00012.safetensors
+-rw------- 1 root root 4919594552 Dec  6 19:46 diffusion_pytorch_model-00008-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 19:46 diffusion_pytorch_model-00009-of-00012.safetensors
+-rw------- 1 root root 4919594552 Dec  6 19:46 diffusion_pytorch_model-00010-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 19:46 diffusion_pytorch_model-00011-of-00012.safetensors
+-rw------- 1 root root 3095607280 Dec  6 19:46 diffusion_pytorch_model-00012-of-00012.safetensors
+-rw------- 1 root root      97307 Dec  6 19:45 diffusion_pytorch_model.safetensors.index.json
+
+/root/rel/ckpt:
+total 629836
+drwx------ 2 root root        51 Dec  6 19:45 .
+drwx------ 6 root root        97 Dec  6 19:45 ..
+-rw------- 1 root root 644949288 Dec  6 19:45 wan22-ti2v-5b-cfg.safetensors
+104G	/root/m
+643M	/root/rel
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         300G  153G  148G  51% /
+total 97 s
+exit 0
+
