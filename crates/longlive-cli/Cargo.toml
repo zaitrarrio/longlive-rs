@@ -1,0 +1,27 @@
+[package]
+name = "longlive-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
+longlive-core = { version = "0.1.0", path = "../longlive-core" }
+longlive-cpu = { version = "0.1.0", path = "../longlive-cpu" }
+longlive-cuda = { version = "0.1.0", path = "../longlive-cuda", optional = true }
+longlive-model = { version = "0.1.0", path = "../longlive-model" }
+longlive-text = { version = "0.1.0", path = "../longlive-text" }
+longlive-wgpu = { version = "0.1.0", path = "../longlive-wgpu" }
+safetensors = "0.8.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tiny_http = "0.12.0"
+ureq = "2"
+
+[features]
+default = []
+cuda = ["dep:longlive-cuda"]
+
+[[bin]]
+name = "longlive"
+path = "src/main.rs"
