@@ -1,0 +1,209 @@
+2
+release plug5b-s1 try 1 exit 0 wall 80 s
+flash-attn missing: flash_attention -> SDPA in wan_5b.modules.attention
+/root/venv/lib/python3.12/site-packages/peft/import_utils.py:52: FutureWarning: Support for Transformers < 5.6 is deprecated in PEFT and will be removed in the next release, v1.0. You have Transformers 4.57.6. Please upgrade to Transformers >= 5.6.
+  warnings.warn(
+Saved case_00.mp4
+Plug: noise [1, 32, 48, 44, 80] (sha matches the release's), 1 prompts, latents -> /root/sbs/plug5b-s1
+uploaded rel-plug5b-s1 13194513
+uploaded sbs/plug5b-s1/release-latents.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 0.0s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 18.7s
+wrote /root/sbs/plug5b-s1/ours-embeds.safetensors
+total 2.24s  denoise 1.73s (["1.73"])  decode 0.33s
+wrote plug5b-s1-embeds.y4m (125 frames 1280x704)
+plug5b-s1-embeds exit 0 wall 24 s
+uploaded plug5b-s1-embeds 4038383
+uploaded sbs/plug5b-s1/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 4.2s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 16.6s
+wrote /root/sbs/plug5b-s1/ours-te.safetensors
+total 2.19s  denoise 1.72s (["1.72"])  decode 0.33s
+wrote plug5b-s1-te.y4m (125 frames 1280x704)
+plug5b-s1-te exit 0 wall 26 s
+uploaded plug5b-s1-te 4065471
+uploaded sbs/plug5b-s1/ours-te.safetensors
+release /root/sbs/plug5b-s1/latents.safetensors: [48, 32, 44, 80]
+/root/sbs/plug5b-s1/ours-embeds.safetensors: [48, 32, 44, 80]
+      0    0.0738  0.99731    41.97
+      1    0.0826  0.99673    40.87
+      2    0.0832  0.99668    40.17
+      3    0.0860  0.99644    39.75
+      4    0.0846  0.99654    39.62
+      5    0.0874  0.99630    39.91
+      6    0.0874  0.99629    39.60
+      7    0.0874  0.99631    39.44
+      8    0.0892  0.99617    39.21
+      9    0.0904  0.99606    38.88
+     10    0.0894  0.99613    38.65
+     11    0.0894  0.99611    38.55
+     12    0.0900  0.99604    38.82
+     13    0.0903  0.99603    38.50
+     14    0.0878  0.99628    39.14
+     15    0.0888  0.99621    39.23
+     16    0.0914  0.99601    38.84
+     17    0.0880  0.99629    39.47
+     18    0.0906  0.99605    39.17
+     19    0.0876  0.99630    39.65
+     20    0.0880  0.99629    39.70
+     21    0.0903  0.99610    39.19
+     22    0.0906  0.99607    39.66
+     23    0.0911  0.99601    39.31
+     24    0.0904  0.99606    39.37
+     25    0.0888  0.99620    39.06
+     26    0.0890  0.99616    39.06
+     27    0.0867  0.99637    39.35
+     28    0.0865  0.99636    39.23
+     29    0.0838  0.99655    39.18
+     30    0.0821  0.99668    39.51
+     31    0.0741  0.99731    40.21
+  block   rel_err   cosine   psnr_dB
+      0    0.0875  0.99630    40.24
+  all      0.0875  0.99630    40.24
+/root/sbs/plug5b-s1/ours-te.safetensors: [48, 32, 44, 80]
+      0    0.0948  0.99562    39.79
+      1    0.0986  0.99528    39.33
+      2    0.0963  0.99551    38.90
+      3    0.0975  0.99540    38.66
+      4    0.0958  0.99556    38.53
+      5    0.0966  0.99548    39.04
+      6    0.0960  0.99553    38.78
+      7    0.0948  0.99563    38.73
+      8    0.0950  0.99562    38.66
+      9    0.0951  0.99561    38.44
+     10    0.0948  0.99564    38.14
+     11    0.0933  0.99576    38.18
+     12    0.0934  0.99575    38.50
+     13    0.0936  0.99573    38.19
+     14    0.0929  0.99583    38.65
+     15    0.0935  0.99578    38.78
+     16    0.0934  0.99581    38.66
+     17    0.0887  0.99621    39.40
+     18    0.0921  0.99589    39.03
+     19    0.0880  0.99625    39.61
+     20    0.0882  0.99623    39.68
+     21    0.0903  0.99607    39.19
+     22    0.0914  0.99597    39.59
+     23    0.0935  0.99577    39.09
+     24    0.0933  0.99577    39.09
+     25    0.0935  0.99576    38.61
+     26    0.0935  0.99576    38.64
+     27    0.0927  0.99584    38.77
+     28    0.0899  0.99607    38.90
+     29    0.0884  0.99617    38.71
+     30    0.0855  0.99646    39.15
+     31    0.0808  0.99685    39.47
+  block   rel_err   cosine   psnr_dB
+      0    0.0926  0.99584    39.75
+  all      0.0926  0.99584    39.75
+ours-vs-ours plug5b-s1  all      0.0733  0.99731    41.77
+release plug5b-s2 try 1 exit 0 wall 89 s
+flash-attn missing: flash_attention -> SDPA in wan_5b.modules.attention
+/root/venv/lib/python3.12/site-packages/peft/import_utils.py:52: FutureWarning: Support for Transformers < 5.6 is deprecated in PEFT and will be removed in the next release, v1.0. You have Transformers 4.57.6. Please upgrade to Transformers >= 5.6.
+  warnings.warn(
+Saved case_00.mp4
+Plug: noise [1, 32, 48, 44, 80] (sha matches the release's), 1 prompts, latents -> /root/sbs/plug5b-s2
+uploaded rel-plug5b-s2 10576001
+uploaded sbs/plug5b-s2/release-latents.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 0.0s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 19.9s
+wrote /root/sbs/plug5b-s2/ours-embeds.safetensors
+total 4.00s  denoise 3.46s (["1.73", "1.73"])  decode 0.33s
+wrote plug5b-s2-embeds.y4m (125 frames 1280x704)
+plug5b-s2-embeds exit 0 wall 27 s
+uploaded plug5b-s2-embeds 3857549
+uploaded sbs/plug5b-s2/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 4.1s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 17.2s
+wrote /root/sbs/plug5b-s2/ours-te.safetensors
+total 3.97s  denoise 3.45s (["1.72", "1.73"])  decode 0.33s
+wrote plug5b-s2-te.y4m (125 frames 1280x704)
+plug5b-s2-te exit 0 wall 29 s
+uploaded plug5b-s2-te 3885547
+uploaded sbs/plug5b-s2/ours-te.safetensors
+release /root/sbs/plug5b-s2/latents.safetensors: [48, 32, 44, 80]
+/root/sbs/plug5b-s2/ours-embeds.safetensors: [48, 32, 44, 80]
+      0    0.2661  0.96478    30.67
+      1    0.2343  0.97288    31.60
+      2    0.2248  0.97504    32.28
+      3    0.2212  0.97582    32.18
+      4    0.2154  0.97693    32.30
+      5    0.2097  0.97827    32.90
+      6    0.2060  0.97902    33.00
+      7    0.2028  0.97967    32.74
+      8    0.2065  0.97897    32.07
+      9    0.2100  0.97826    32.03
+     10    0.2139  0.97738    32.78
+     11    0.2147  0.97717    32.01
+     12    0.2118  0.97783    31.64
+     13    0.2076  0.97862    32.11
+     14    0.1950  0.98121    32.63
+     15    0.2009  0.98014    32.55
+     16    0.2071  0.97887    31.90
+     17    0.2156  0.97703    31.62
+     18    0.2133  0.97745    32.77
+     19    0.2111  0.97791    33.06
+     20    0.2054  0.97922    32.85
+     21    0.2194  0.97639    31.77
+     22    0.2218  0.97581    31.82
+     23    0.2254  0.97496    32.36
+     24    0.2296  0.97401    31.27
+     25    0.2326  0.97332    31.82
+     26    0.2418  0.97108    31.07
+     27    0.2434  0.97067    30.60
+     28    0.2340  0.97281    31.25
+     29    0.2342  0.97280    31.30
+     30    0.2271  0.97440    31.90
+     31    0.2166  0.97666    32.38
+  block   rel_err   cosine   psnr_dB
+      0    0.2183  0.97643    33.81
+  all      0.2183  0.97643    33.81
+/root/sbs/plug5b-s2/ours-te.safetensors: [48, 32, 44, 80]
+      0    0.2781  0.96172    30.29
+      1    0.2364  0.97249    31.53
+      2    0.2258  0.97481    32.24
+      3    0.2210  0.97589    32.18
+      4    0.2139  0.97736    32.36
+      5    0.2103  0.97819    32.88
+      6    0.2046  0.97934    33.05
+      7    0.2045  0.97937    32.66
+      8    0.2062  0.97901    32.09
+      9    0.2054  0.97914    32.21
+     10    0.2142  0.97741    32.77
+     11    0.2147  0.97720    32.01
+     12    0.2168  0.97681    31.44
+     13    0.2119  0.97774    31.93
+     14    0.1990  0.98041    32.45
+     15    0.1986  0.98058    32.65
+     16    0.1964  0.98096    32.36
+     17    0.2037  0.97954    32.12
+     18    0.1985  0.98049    33.40
+     19    0.1996  0.98029    33.55
+     20    0.1986  0.98053    33.15
+     21    0.2178  0.97659    31.83
+     22    0.2227  0.97554    31.79
+     23    0.2296  0.97396    32.20
+     24    0.2335  0.97312    31.13
+     25    0.2391  0.97178    31.58
+     26    0.2463  0.97000    30.91
+     27    0.2468  0.96983    30.48
+     28    0.2416  0.97104    30.97
+     29    0.2432  0.97068    30.97
+     30    0.2410  0.97129    31.39
+     31    0.2466  0.96985    31.26
+  block   rel_err   cosine   psnr_dB
+      0    0.2200  0.97609    33.74
+  all      0.2200  0.97609    33.74
+ours-vs-ours plug5b-s2  all      0.1662  0.98620    36.11
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         400G  213G  188G  54% /
+exit 0
+
