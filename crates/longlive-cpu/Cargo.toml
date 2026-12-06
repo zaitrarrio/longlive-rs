@@ -1,0 +1,9 @@
+[package]
+name = "longlive-cpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+half = "2.7.1"
+longlive-core = { version = "0.1.0", path = "../longlive-core" }
+rayon = "1.12.0"

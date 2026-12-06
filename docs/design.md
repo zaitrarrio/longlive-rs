@@ -1,0 +1,290 @@
+# longlive-rs design
+
+## Scope
+
+LongLive (NVlabs) is a family of causal, few-step Wan generators that make
+video of any length as a stream of blocks: each block of latent frames is
+denoised in a few steps while attending to a bounded K/V cache of the clean
+frames before it. longlive-rs runs that family:
+
+- **LongLive 1.0**: Wan2.1-T2V-1.3B, the Self-Forcing rollout (3-frame
+  blocks, 4 DMD steps) with a 12-frame window and a 3-frame global sink;
+  interactive prompt switches recache the window under the new prompt.
+  Its Infinity-RoPE variant stores keys unrotated and rotates them at their
+  rank in the cache, so no position grows with the video.
+- **LongLive 2.0**: Wan2.2-TI2V-5B (48-channel latents, 16× VAE), 8-frame
+  blocks over a 32-frame window, 4 UniPC steps per block, multi-shot: a
+  scene cut prefixes the text, pins the shot's first block as a sink and
+  adds a RoPE gap φ = 8 frames per shot; I2V clamps frame 0 to the image's
+  latent.
+- **LongLive-Plug**: the same distillation as adapters on dense Wan DiTs.
+- **Agentic LongLive**'s memory: blocks written clean into the cache before
+  a shot.
+
+and adds the long-form coherence layer described below. The runtime under
+it is fastwan-rs's, forked whole (the sections after this one are its
+design, with its measurements; `docs/runs/` paths there are fastwan-rs's).
+
+## The causal rollout (`causal.rs`)
+
+`KvCache` holds `[heads, cap · tokens_per_frame, head_dim]` per layer and
+maps video frames to slots. A block reserves its slots (`begin_block`),
+runs every denoising step with the same slots (each forward overwrites its
+own K/V, the cache sees the block's current state, as LongLive's
+`kv_cache` does with `current_start`), then one more forward on the clean
+result at t = 0, output unused, leaves the clean K/V there. When
+the window is full the oldest non-sink run of frames is evicted; sinks
+(the global one, and LongLive 2.0's pinned shot sink) never are.
+
+Every policy decision is a slot mapping, so all of them are checked the
+same way: a PyTorch transcription of LongLive's token-buffer cache
+(`global_end`, `local_end`, the pinned span, `effective_sink`) drives a
+tiny diffusers `WanTransformer3DModel`, and the Rust `KvCache` +
+`forward_causal` must reproduce its outputs block by block
+(`make_longlive_fixture.py`, `longlive_parity.rs`: switches, Infinity-RoPE,
+shots, I2V, memory). A cache bug shows up as a 1e-1 error there, not as a
+subtly drifting video.
+
+RoPE positions are `f64` and the table is built at a fractional start
+(`rope_table_at`), because LongLive 2.0's shot gap φ and Infinity-RoPE's
+ranks are not frame indices of the video.
+
+**Prompt switches (1.0)** rerun the last `min(cap, done)` clean frames at
+t = 0 under the new prompt (`_recache_after_switch`), so the window's K/V
+match the new text before the next block; the global sink is kept unless
+the recache starts at frame 0. **Cuts (2.0)** do not recache: the model was
+trained to read the prefix "The scene transitions. " and the RoPE gap as a
+cut, and the pinned shot sink gives the new shot its own anchor.
+
+**Shot planning** (`script.rs`) is LongLive 2.0's `_apply_shot_durations`,
+so a script means the same thing here and in the release: unsized shots
+share the remaining blocks by `divmod`, a script longer than the video is
+truncated, a shorter one extends its last shot.
+
+## Long-form coherence: stories and anchor memory
+
+LongLive keeps a shot coherent with itself; across shots it has only the
+global sink (the first frames) and whatever survives in the window. Google's
+coherent long-form work (Co-Director, CANVAS, A²RD) and MovieBench's
+character-bank setting point at what breaks next: a character described
+differently in each shot drifts, and a return to an earlier place has no
+memory of it once the window has moved on. Two pieces address that,
+both on mechanisms the model already has rather than new training:
+
+1. **Entity cards as text** (`story.rs`). CANVAS keeps structured state per
+   character, location and object and conditions each shot on it. The
+   generator's only per-shot input is text, so the state becomes text: each
+   shot's prompt is its action, then the card of every character and place
+   it names, verbatim, then camera and style. The same character is always
+   described with the same words (UMT5 is bidirectional, so the encoding of
+   a card still depends on the text around it; the words do not drift). MovieBench
+   annotations map onto the same structure (Plot → action, Characters →
+   cards, fixed at a character's first appearance so their identity does
+   not drift with each shot's description, Background → setting, Camera
+   Motion, Style Elements), with each shot's own duration.
+
+2. **Anchor memory** (`memory.rs`, `CausalRollout::prefill`). Agentic
+   LongLive shows that LongLive 2.0 accepts memory blocks written clean
+   into the cache before a shot (`write_block` / `load_blocks`: reset, one
+   clean forward per block at its memory position, the shot after them with
+   the cut's gap and pinned sink). A²RD's retrieve → synthesize → update
+   loop decides *what* to write: before each cut the cache holds `G`, the
+   video's first full block (the global anchor), and `M`, chosen by the new
+   shot's characters and location against every remembered shot (location
+   2, each shared character 1, ties to the most recent): interpolation to a
+   place or person already shown, or, when nothing matches, the previous
+   shot's last block, extrapolation. Each shot's first block (the one the
+   release pins) and the latest block are remembered as they are made.
+
+   Anchors are clean latents, not K/V: a 5B block's K/V are ~2.6 GB at
+   1280×704 (K and V × 30 layers × 7040 tokens (8 frames × 22 × 40) × 3072
+   × bf16), its latent ~5.4 MB (48 × 8 × 44 × 80 × f32).
+   Re-deriving K/V costs one forward per memory block per cut, a fraction
+   of a shot's denoising.
+
+What is not done, and why: Co-Director's planning bandit and VQQA's VLM
+critique / best-of-n selection need a VLM in the loop and a budget of
+regenerations, which is a serving decision more than a runtime one; the
+runtime already gives what they need (a seed per run, per-shot scripts, a
+cheap `--synthetic` dry run). Whether the anchor memory helps on real
+weights is **unmeasured**: nothing in this repo has run on a GPU yet. The
+recall's weights (2 / 1) are a first guess, recorded here so a measurement
+can replace them.
+
+## LongLive-Plug and UniPC
+
+Plug's recipe is a dense Wan DiT with two adapters merged at load, `W +=
+1.0·ΔW_few + 0.5·ΔW_cfg` (`(alpha / r)·B·A`, alpha = rank unless the
+adapter says otherwise), sampled with 4 UniPC steps at shift 5 and no CFG:
+the CFG adapter is the distilled guidance. The merge is held to Plug's
+`merge_lora.py` on tiny tensors; UniPC (order 2, bh2, flow sigmas) to the
+release's `FlowUniPCMultistepScheduler`, including LongLive 2.0's fresh
+scheduler per block.
+
+## Inherited from fastwan-rs
+
+fastvideo-rs runs ~30 model families on datacenter GPUs, with every
+experiment kept behind an env flag. fastwan-rs kept one path, FastWan 2.1
+1.3B, so each op could be a single fused kernel with no branches for other
+models; longlive-rs adds back exactly what LongLive needs (UniPC, CFG, I2V
+conditioning, the Wan 2.2 5B shapes) on those kernels. Everything below is
+fastwan-rs's design and measurements.
+
+## The op vocabulary
+
+`longlive_core::Backend` has 13 compute ops. Each is one kernel on a GPU.
+
+| op | what it fuses |
+|---|---|
+| `linear` | GEMM + bias + optional GELU-tanh; row offsets so the FFN runs in token chunks |
+| `layer_norm` | LN + AdaLN modulation |
+| `residual_norm` | `h += a·gate` (in place) + LN + affine or AdaLN |
+| `gate_residual` | `h += ffn·gate` |
+| `head_split` | q/k RMSNorm across heads + RoPE + `[S, H·d] → [H, S, d]` |
+| `attention` | flash attention (online softmax, no S×S matrix), writes merged heads |
+| `patchify` / `unpatchify` | Conv3d(1,2,2) as a gather, and its inverse |
+| `dmd_step` | `x0 = x − σv`, re-noise |
+| `conv2d` | implicit GEMM, with the concat and the ×2 upsample done in the address math |
+| `tanh_clamp` | TAEHV input clamp |
+
+A Wan block is 14 dispatches: 1 norm, 1 QKV GEMM, 3 head splits, 1
+attention, 1 GEMM, 1 residual+norm, 1 GEMM + 1 head split + 1 attention +
+1 GEMM (cross), 1 residual+norm, 2 FFN GEMMs per chunk, 1 gated residual.
+
+Work done once instead of per step or per block:
+
+- **Timestep conditioning on the host.** Only 3 timestep values exist. The
+  sinusoid → MLP → `time_proj` → `+ scale_shift_table` chain is a few
+  mat-vecs per step on the CPU, and the GPU gets finished `[6, dim]` tables.
+- **Cross-attention K/V once per prompt.** The text projection and all 30
+  blocks' K/V depend only on the prompt; they are computed once and reused
+  by all 3 steps.
+- **Fused QKV and KV weights**, so one GEMM replaces three (or two).
+- **RoPE table at `d/2`.** Both members of a rotated pair share one angle.
+
+TAEHV rewrites (exact; `chunked_decode_equals_one_shot` and the backend
+checks cover them):
+
+- TGrow (a 1×1 conv) runs *before* the ×2 upsample. A pointwise op commutes
+  with nearest upsampling, so this does ¼ of the work.
+- The upsample is folded into the next 3×3 conv's addressing, so the ×2
+  tensor never exists in memory.
+- The MemBlock `cat([x, past])` is read from two buffers by the conv.
+- Chunked decoding carries each MemBlock's last input frame, so memory
+  stays constant whatever the clip length.
+
+## Verified, and how
+
+| claim | evidence |
+|---|---|
+| Wan DiT = Diffusers `WanTransformer3DModel` | one forward on tiny random weights, rel 3.7e-7 (`longlive-model/tests/hf_parity.rs`, diffusers 0.42) |
+| UMT5 encoder = transformers `UMT5EncoderModel` | tiny random weights, rel 1.5e-6, reference run padded + masked as WanPipeline does it, Rust run on the real tokens only (`longlive-text/tests/hf_parity.rs`, transformers 5.22) |
+| a real FastWan clip looks right | yes: coherent, on-prompt 480p clips from the real checkpoint (`docs/runs/2026-11-03-vast-4090/*.mp4`) |
+| WebGPU kernels = CPU reference | 25 checks in `longlive-model::check`, worst rel. error 2.6e-4 (f16 weights), on wgpu/naga + lavapipe; 18 kernel checks in the test page on Chrome/Dawn + SwiftShader |
+| tiny DiT 3 DMD steps, WebGPU vs CPU | rel 1.6e-4 |
+| FFN chunking and TAEHV chunking change nothing | CPU tests, < 1e-6 |
+| CUDA kernels compile | NVRTC 12.9, compute_80/89/120, in `cargo test` when libnvrtc loads |
+| CUDA results | all 27 checks pass on an RTX 4090 (`docs/runs/2026-11-03-vast-4090`) |
+| WebGPU on a real GPU | all checks pass on the 4090 through NVIDIA Vulkan |
+| speed | RTX 4090, 832×480×81, CUDA: 1.35 s per DMD step with VSA (2.48 s dense), **6.9 s per clip** with TAEHV. WebGPU: 12.9 s per step with VSA, **42.7 s per clip** (`docs/runs/2026-11-03-vast-4090-webgpu-perf`) |
+| VSA = fastvideo-rs's host reference | CPU path is that oracle; wgpu and CUDA match it on 3 grids (rel ≤ 6e-7 / 5e-3) and end to end on a tiny model, on an RTX 4090 |
+
+## Cost model (480p, 81 frames, 32,760 tokens)
+
+Per DiT forward:
+
+- GEMMs: `30 · 2 · S · (6d² + 2·d·ffn)` ≈ **82 TFLOP**
+- self-attention: `30 · 4 · S² · d` ≈ **198 TFLOP**
+- cross-attention: ≈ 3 TFLOP
+
+So a clip is ~850 TFLOP with dense attention, and 70% of that is
+self-attention. That drives the next steps:
+
+1. ~~**Tensor-core attention on CUDA.**~~ Done (`fw_attention_mma`, bf16
+   `mma.sync` m16n8k16, FlashAttention-2 structure): 137 → 2.9 s per 480p step
+   on an RTX 4090.
+2. ~~**Video sparse attention (VSA).**~~ Done, on all three backends, the
+   default for FastWan: 1.83× on the CUDA denoise (2.48 → 1.35 s per step).
+3. **WebGPU throughput.** Unrolling the register blocks (named vec4
+   accumulators instead of arrays, which NVIDIA's Vulkan compiler kept in
+   local memory) took the GEMM to ≈ 11.6 TFLOP/s and a VSA 480p step from
+   83 s to 12.9 s (`docs/runs/2026-11-03-vast-4090-webgpu-perf`). Bigger
+   tiles alone were 38% slower. f16 math with `shader-f16` is implemented and
+   opt-in: same output (43.8 dB PSNR) but 8.5% slower on a 4090, where f16
+   has no rate advantage; it awaits an AMD / Intel / Apple measurement. Next:
+   subgroups / cooperative matrices where the adapter has them.
+4. **AMD fast path.** WebGPU (Vulkan) already runs on AMD. A HIP backend
+   would be a mechanical port of `kernels.cu` (hipRTC + hipBLASLt) for ROCm
+   cards.
+
+## Other known gaps
+
+- UMT5 runs on the CPU: about 4.6 GMAC per prompt token over 11.4 GB of
+  bf16 weights, so it is bound by memory bandwidth (expect a few seconds per
+  prompt on a desktop, unmeasured). A GPU path would need ~11.4 GB of VRAM on
+  top of the DiT. Wan's ftfy text fixing is not ported; whitespace and HTML
+  entities are cleaned.
+- On CUDA the latents are bf16; FastVideo keeps them f32. Move `dmd_step`'s
+  state to f32 if the 3-step drift shows.
+- `linear`'s bias/GELU on CUDA is a second pass; cuBLASLt epilogues would
+  fuse it.
+- TAEHV allocates per chunk; a buffer pool would remove that churn.
+- The full Wan VAE is not implemented (TAEHV only). fastvideo-rs measures the
+  full VAE at 2.91 s vs TAEHV 0.26 s on an RTX PRO 6000, with lower quality
+  for TAEHV.
+
+## Weight quantization
+
+`--weights int8` stores the block linears (97% of the DiT) as symmetric int8
+with an f32 scale per 128 input columns. It is weight-only: activations keep
+the backend's precision, and every backend computes `Σ x·(q·s)` with `q·s`
+formed in f32, so the CPU's dequantized weights are an exact reference. WebGPU
+unpacks codes inside the GEMM's tile load; CUDA expands one weight at a time
+into a bf16 scratch and keeps cuBLAS. Measured on a 4090: −1.3 / −1.5 GB of
+VRAM, no speed change (the GEMMs are compute bound at 32k tokens), and a
+smaller output change than the bf16-vs-f32 backend gap.
+
+Pruna was considered and not adopted: it transforms PyTorch modules at run
+time, its distillers cover text-to-image and text-to-text only, and its
+step caches (FasterCache, PAB) target 30–50-step samplers, not 3 DMD steps.
+Its HQQ quantizer remains the candidate for an offline int4 export if int8
+is not small enough.
+
+4-bit (HQQ ported, groups 32–128, FFN-only) gives weight SNR 20–22.5 dB vs
+int8's 43.6, and every variant changes the sample a seed produces, without
+visible artifacts (`docs/runs/2026-11-03-vast-4090-int4`). It is kept for the
+browser download: `longlive quantize` writes one safetensors file with packed
+codes plus f16 scales / zeros (format in `export.rs`), loaded as is by every
+backend (real int4 GEMMs: WebGPU unpacks nibbles in the tile load, CUDA
+dequantizes into the bf16 scratch). int4-hqq-g64-ffn is 1.18 GB; measured in
+`docs/runs/2026-11-03-vast-4090-q4-store`.
+
+Next for the browser: a wasm build that reads this file, and a text-encoder
+plan (UMT5-XXL is 11 GB).
+
+## The demo engine (`longlive serve`)
+
+One engine thread owns the backend and the resident models and runs jobs one
+at a time; the HTTP thread only reads a shared job table, so a page polling
+for progress never waits on the GPU. The pipeline reports `Prepared`, one
+`Step` per DMD step, and `Frames` per TAEHV chunk, so the page plays frames
+while the rest of the clip decodes. The server binds 127.0.0.1 and sends no
+CORS headers, so another website cannot queue work on your GPU. It keeps the
+last eight clips (their RGB frames are the memory cost).
+
+## Decode on tensor cores
+
+TAEHV's convs were a scalar implicit GEMM with four integer divisions per
+gathered element: 1.55 s per 81-frame 480p decode on an RTX PRO 6000.
+`fw_conv2d_mma` gathers one pixel row per thread with counted (ci, ky, kx),
+feeds bf16 `mma.sync` 128×64×32 tiles and prefetches the next K tile into
+registers: 0.56 s, the same output to bf16 rounding (58.5 dB). fastvideo-rs
+does it in 0.26 s; a double-buffered `cp.async` pipeline and channel-last
+activations are the obvious next steps, but the DiT step (3.80 s) is now
+the larger gap.
+
+## Reference numbers (fastvideo-rs, not this repo)
+
+`lab/gold/fastwan21-1.3b.toml`, RTX PRO 6000 Blackwell, 832×480×81, VSA:
+denoise 1.92 s, full-VAE decode 2.91 s, peak 27.1 GiB. With TAEHV and an
+MXFP8 DiT: gen 2.26 s, decode 0.26 s, peak 21.5 GiB.

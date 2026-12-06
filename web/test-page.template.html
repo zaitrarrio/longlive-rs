@@ -1,0 +1,547 @@
+<title>FastWan WebGPU Bench</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500&display=swap">
+<style>
+/* Layout: one instrument column; device readout, then conformance, throughput and the 480p estimate as stacked panels. */
+:root {
+  --bg: #f3f4f1; --panel: #ffffff; --ink: #1d2320; --muted: #5d6762; --rule: #d6dbd6;
+  --accent: #9a5b00; --accent-soft: #f3e6cf; --ok: #1f7a46; --ok-soft: #dcefe3; --bad: #b42318; --bad-soft: #f8dedb; --warn: #8a6100;
+  --f-display: "IBM Plex Sans Condensed", "Arial Narrow", sans-serif;
+  --f-body: "IBM Plex Sans", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #121614; --panel: #1a1f1c; --ink: #e4e9e5; --muted: #9aa59f; --rule: #2d3530;
+  --accent: #f0a640; --accent-soft: #3a2c15; --ok: #5cc98a; --ok-soft: #173325; --bad: #ff7b6e; --bad-soft: #3d1c19; --warn: #e8c15a; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #121614; --panel: #1a1f1c; --ink: #e4e9e5; --muted: #9aa59f; --rule: #2d3530;
+  --accent: #f0a640; --accent-soft: #3a2c15; --ok: #5cc98a; --ok-soft: #173325; --bad: #ff7b6e; --bad-soft: #3d1c19; --warn: #e8c15a; color-scheme: dark }
+body { background: var(--bg); color: var(--ink); font: 15px/1.55 var(--f-body); }
+.wrap { max-width: 980px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 28px 56px; display: grid; gap: 22px; }
+header { display: grid; gap: 6px; }
+h1 { font: 600 2rem/1.1 var(--f-display); letter-spacing: -0.01em; margin: 0; text-wrap: balance; }
+h2 { font: 600 1.15rem/1.2 var(--f-display); margin: 0; letter-spacing: 0.01em; }
+.lede { color: var(--muted); max-width: 68ch; margin: 0; }
+.panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 18px; display: grid; gap: 14px; min-width: 0; }
+.row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+.label { font: 500 0.72rem/1 var(--f-mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 20px; }
+.kv div { display: grid; gap: 4px; min-width: 0; }
+.kv b { font: 500 0.95rem/1.3 var(--f-mono); overflow-wrap: anywhere; }
+button { font: 500 0.9rem var(--f-body); padding: 8px 14px; border-radius: 4px; border: 1px solid var(--accent); background: var(--accent); color: var(--panel); cursor: pointer; }
+button.ghost { background: transparent; color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: progress; }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font: 0.86rem/1.4 var(--f-mono); font-variant-numeric: tabular-nums; }
+th { text-align: left; font: 500 0.7rem/1 var(--f-mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); padding: 8px 10px 8px 0; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+td.num, th.num { text-align: right; }
+.pill { display: inline-block; font: 500 0.72rem/1 var(--f-mono); padding: 4px 8px; border-radius: 99px; letter-spacing: 0.04em; }
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.wait { background: var(--accent-soft); color: var(--accent); }
+.summary { font: 500 0.95rem var(--f-mono); }
+.note { color: var(--muted); font-size: 0.86rem; max-width: 72ch; margin: 0; }
+.err { color: var(--bad); font: 0.9rem var(--f-mono); white-space: pre-wrap; }
+code { font: 0.85em var(--f-mono); background: var(--accent-soft); padding: 1px 5px; border-radius: 3px; }
+@media (prefers-reduced-motion: no-preference) { .pill.wait { animation: pulse 1.2s ease-in-out infinite; } }
+@keyframes pulse { 50% { opacity: 0.55; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <span class="label">longlive-rs · WebGPU backend</span>
+    <h1>FastWan WebGPU Bench</h1>
+    <p class="lede">Runs the WGSL kernels of the longlive-rs WebGPU backend on this machine's GPU, including video sparse attention (VSA), checks each one against an f32 JavaScript reference, measures throughput at Wan 2.1 1.3B shapes, and estimates how long a 3-step DMD clip would take here.</p>
+  </header>
+
+  <section class="panel" aria-labelledby="dev-h">
+    <div class="row"><h2 id="dev-h">Device</h2><span id="dev-state" class="pill wait">detecting</span></div>
+    <div class="kv" id="dev-kv"></div>
+    <p class="err" id="dev-err" hidden></p>
+  </section>
+
+  <section class="panel" aria-labelledby="chk-h">
+    <div class="row"><h2 id="chk-h">Kernel conformance</h2>
+      <div class="row"><span class="summary" id="chk-sum">waiting for the GPU</span><button id="chk-run" class="ghost" disabled>Run again</button></div></div>
+    <div class="scroll"><table><thead><tr><th>Kernel</th><th>Case</th><th class="num">Rel. error</th><th>Result</th></tr></thead><tbody id="chk-body"></tbody></table></div>
+    <p class="note">Pass means max |GPU − reference| / max |reference| ≤ 2·10⁻³. Weights go to the GPU as f16 pairs packed in u32, as the Rust backend stores them; the reference uses the unrounded f32 weights, so the f16 cases measure the real storage error.</p>
+  </section>
+
+  <section class="panel" aria-labelledby="bench-h">
+    <div class="row"><h2 id="bench-h">Throughput</h2><button id="bench-run" disabled>Run benchmarks</button></div>
+    <div class="scroll"><table><thead><tr><th>Kernel</th><th>Shape</th><th class="num">ms / call</th><th class="num">TFLOP/s</th></tr></thead><tbody id="bench-body">
+      <tr><td colspan="4" class="note">Not run yet. Takes 10–60 s on a desktop GPU; the tab may stutter while it runs. On a weak or software GPU, add <code>#quick</code> to the address for small shapes.</td></tr></tbody></table></div>
+  </section>
+
+  <section class="panel" aria-labelledby="est-h">
+    <div class="row"><h2 id="est-h">Clip estimate on this GPU</h2><span class="label">3 DMD steps · 30 layers · VSA 0.8</span></div>
+    <div class="scroll"><table><thead><tr><th>Geometry</th><th class="num">Tokens</th><th class="num">Largest buffer</th><th>Fits binding</th><th class="num">Per step, VSA</th><th class="num">Denoise, VSA</th><th class="num">Denoise, dense</th></tr></thead><tbody id="est-body"></tbody></table></div>
+    <p class="note">FastWan runs video sparse attention: each 4×4×4 tile of tokens attends to the 20% of tiles its coarse scores rank highest, plus a gated coarse term. Per-step time is the FLOP count of one DiT forward split into GEMM work and attention work, each divided by the rate measured above (VSA's measured at the 480p grid). It leaves out the norms, the decoder and dispatch overhead, so treat it as a lower bound. On an RTX 4090 the native engine measured about 65 s per 480p VSA step through Vulkan.</p>
+  </section>
+</div>
+
+<script>
+const SHADERS = /*SHADERS*/{};
+const $ = (id) => document.getElementById(id);
+const MAX_DIM = 65535;
+let device, adapter, dummy, attnBK = 16, flashOK = false;
+// Shared memory flash.wgsl declares: Q|K panel, S tile, row state.
+const FLASH_SHARED = 2048 * 4 + 4160 * 4 + 5 * 64 * 4;
+const pipes = new Map();
+
+// ---- f16 packing (round to nearest) ------------------------------------
+const f32b = new Float32Array(1), u32b = new Uint32Array(f32b.buffer);
+function toHalf(v) {
+  f32b[0] = v; const x = u32b[0];
+  const sign = (x >>> 16) & 0x8000; let e = ((x >>> 23) & 0xff) - 112; let m = x & 0x7fffff;
+  if (e >= 31) return sign | 0x7c00;
+  if (e <= 0) { if (e < -10) return sign; m = (m | 0x800000) >>> (1 - e); return sign | ((m + 0x1000) >>> 13); }
+  return sign | ((e << 10) + ((m + 0x1000) >>> 13));
+}
+function packHalf(a) { const o = new Uint32Array(a.length / 2); for (let i = 0; i < o.length; i++) o[i] = toHalf(a[2*i]) | (toHalf(a[2*i+1]) << 16); return o; }
+
+// ---- deterministic inputs -------------------------------------------------
+let seed = 42;
+function rnd() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+function normal(n) { const o = new Float32Array(n); for (let i = 0; i < n; i++) { const u = rnd() || 1e-9, v = rnd(); o[i] = Math.sqrt(-2 * Math.log(u)) * Math.cos(6.283185307 * v); } return o; }
+function uniform(n, a) { const o = new Float32Array(n); for (let i = 0; i < n; i++) o[i] = (rnd() * 2 - 1) * a; return o; }
+
+// ---- GPU plumbing (mirrors longlive-wgpu/src/lib.rs) ------------------------
+const USAGE = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+function upload(data) {
+  const b = device.createBuffer({ size: Math.max(16, data.byteLength), usage: USAGE(), mappedAtCreation: true });
+  new data.constructor(b.getMappedRange()).set(data); b.unmap(); return b;
+}
+function alloc(n) { return device.createBuffer({ size: Math.max(16, n * 4), usage: USAGE() }); }
+function weight(data, rows, cols) {
+  const f16 = cols % 2 === 0 && data.every((v) => Math.abs(v) <= 65000);
+  return { buf: upload(f16 ? packHalf(data) : data), rows, cols, f16 };
+}
+function weightSrc(src, f16) {
+  return f16 ? src.replace("{W_TYPE}", "u32").replace("{W_LOAD}", "let v = unpack2x16float(w[i >> 1u]); return select(v.x, v.y, (i & 1u) == 1u);")
+             : src.replace("{W_TYPE}", "f32").replace("{W_LOAD}", "return w[i];");
+}
+function pipeline(key, make) {
+  if (!pipes.has(key)) {
+    const module = device.createShaderModule({ label: key, code: SHADERS.common + "\n" + make() });
+    pipes.set(key, device.createComputePipeline({ label: key, layout: "auto", compute: { module, entryPoint: "main" } }));
+  }
+  return pipes.get(key);
+}
+function params(words) { // numbers are u32; {f: x} is an f32
+  const n = Math.ceil(words.length / 4) * 4, buf = new ArrayBuffer(n * 4), u = new Uint32Array(buf), f = new Float32Array(buf);
+  words.forEach((w, i) => { if (typeof w === "object") f[i] = w.f; else u[i] = w >>> 0; });
+  const b = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true });
+  new Uint32Array(b.getMappedRange()).set(u); b.unmap(); return b;
+}
+let enc = null;
+function dispatch(pipe, words, bufs, groups) {
+  const entries = [{ binding: 0, resource: { buffer: params(words) } }, ...bufs.map((b, i) => ({ binding: i + 1, resource: { buffer: b } }))];
+  const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
+  enc ??= device.createCommandEncoder();
+  const pass = enc.beginComputePass(); pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(...groups); pass.end();
+}
+function flush() { if (enc) { device.queue.submit([enc.finish()]); enc = null; } }
+async function download(buf, n) {
+  const st = device.createBuffer({ size: Math.max(16, n * 4), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  enc ??= device.createCommandEncoder(); enc.copyBufferToBuffer(buf, 0, st, 0, Math.max(16, n * 4)); flush();
+  await st.mapAsync(GPUMapMode.READ); const out = new Float32Array(st.getMappedRange().slice(0, n * 4)); st.unmap(); st.destroy(); return out;
+}
+const grid = (n) => { n = Math.max(1, n); if (n <= MAX_DIM) return [n, 1, 1]; const y = Math.ceil(n / MAX_DIM); return [Math.ceil(n / y), y, 1]; };
+
+// ---- ops ------------------------------------------------------------------
+const GPU = {
+  linear(x, xRow, rows, w, bias, act, y, yRow) {
+    // linear3: the engine's default GEMM (hand-unrolled vec4 accumulators).
+    const p = pipeline(w.f16 ? "linear3_f16" : "linear3_f32", () => weightSrc(SHADERS.linear3, w.f16));
+    dispatch(p, [rows, w.rows, w.cols, xRow, yRow, bias ? 1 : 0, act], [x, w.buf, bias ?? dummy, y], [Math.ceil(w.rows / 64), Math.ceil(rows / 64), 1]);
+  },
+  norm(h, a, rows, dim, mods, gate, norm, eps, out) {
+    const p = pipeline("norm", () => SHADERS.norm);
+    const aff = norm.w ? 1 : 0;
+    dispatch(p, [rows, dim, a ? 1 : 0, gate ?? 0, gate == null ? 0 : 1, aff, norm.scale ?? 0, norm.shift ?? 0, { f: eps }],
+      [h, a ?? dummy, mods, norm.w ?? dummy, norm.b ?? dummy, out], grid(rows));
+  },
+  headSplit(src, rows, stride, col, heads, hd, w, rope, eps, out) {
+    const p = pipeline("head_split", () => SHADERS.head_split);
+    dispatch(p, [rows, stride, col, heads, hd, w ? 1 : 0, rope ? 1 : 0, 0, { f: eps }], [src, w ?? dummy, rope?.[0] ?? dummy, rope?.[1] ?? dummy, out], grid(rows));
+  },
+  flash(mode, q, k, v, out, heads, sq, sk, d, scale, st, gate) {
+    const p = pipeline("flash", () => SHADERS.flash);
+    dispatch(p, [heads, sq, sk, d, { f: scale * Math.LOG2E }, mode, st ? st.nb : 0, st ? st.topk : 0],
+      [q, k, v, out, st ? st.slot : dummy, st ? st.sel : dummy, st ? st.coarse : dummy, gate ?? dummy],
+      [mode === 0 ? Math.ceil(sq / 64) : st.nb, heads, 1]);
+  },
+  vsaPrepare(spec) {
+    const { plan, heads, d, topk } = spec, nb = plan.bsz.length;
+    return { nb, topk, heads, d, seq: plan.seq, scale: spec.scale, slot: upload(plan.slot), bsz: upload(plan.bsz),
+             pooled: alloc(3 * heads * nb * d), coarse: alloc(heads * nb * d), sel: upload(new Uint32Array(heads * nb * topk)) };
+  },
+  vsa(q, k, v, gate, st, out) {
+    dispatch(pipeline("vsa_pool", () => SHADERS.vsa_pool), [st.heads, st.seq, st.d, st.nb], [q, k, v, st.slot, st.bsz, st.pooled], [st.nb, st.heads, 1]);
+    dispatch(pipeline("vsa_coarse", () => SHADERS.vsa_coarse), [st.heads, st.d, st.nb, st.topk, { f: st.scale }], [st.pooled, st.coarse, st.sel], [st.nb, st.heads, 1]);
+    GPU.flash(1, q, k, v, out, st.heads, st.seq, st.seq, st.d, st.scale, st, gate);
+  },
+  attention(q, k, v, heads, sq, sk, d, out) {
+    if (flashOK && d % 16 === 0) return GPU.flash(0, q, k, v, out, heads, sq, sk, d, 1 / Math.sqrt(d), null, null);
+    const p = pipeline("attention" + attnBK, () => SHADERS.attention.replaceAll("{BK_D}", String(attnBK * 128)).replaceAll("{BK}", String(attnBK)));
+    dispatch(p, [heads, sq, sk, d, { f: 1 / Math.sqrt(d) }], [q, k, v, out], [Math.ceil(sq / 64), heads, 1]);
+  },
+  elem(op, x, y, aux, n, extra, s0 = 0, s1 = 0) {
+    const p = pipeline("elementwise", () => SHADERS.elementwise);
+    dispatch(p, [n, op, ...extra, { f: s0 }, { f: s1 }], [x, y ?? dummy, aux ?? dummy], grid(Math.ceil(n / 256)));
+  },
+  conv(a, b, s, w, bias, ep, res, out) {
+    const p = pipeline(w.f16 ? "conv_f16" : "conv_f32", () => weightSrc(SHADERS.conv, w.f16));
+    const up = s.up ? 2 : 1, mt = Math.ceil(s.frames * s.h * up * s.w * up / 64);
+    const [gy, gz] = mt <= MAX_DIM ? [mt, 1] : [Math.ceil(mt / Math.ceil(mt / MAX_DIM)), Math.ceil(mt / MAX_DIM)];
+    dispatch(p, [s.frames, s.cinA, s.cinB, s.cout, s.h, s.w, up, s.k, b ? 1 : 0, bias ? 1 : 0, ep],
+      [a, b ?? dummy, w.buf, bias ?? dummy, res ?? dummy, out], [Math.ceil(s.cout / 64), gy, gz]);
+  },
+};
+
+// ---- VSA geometry (mirrors longlive-core::vsa) -------------------------------
+const PAD = 0xffffffff;
+function tilePlan([t, h, w]) {
+  const tiles = [Math.ceil(t / 4), Math.ceil(h / 4), Math.ceil(w / 4)], nb = tiles[0] * tiles[1] * tiles[2];
+  const slot = new Uint32Array(nb * 64).fill(PAD), bsz = new Uint32Array(nb);
+  let tile = 0;
+  for (let tt = 0; tt < tiles[0]; tt++) for (let hh = 0; hh < tiles[1]; hh++) for (let ww = 0; ww < tiles[2]; ww++, tile++) {
+    let s = tile * 64;
+    for (let z = tt * 4; z < Math.min(t, tt * 4 + 4); z++) for (let y = hh * 4; y < Math.min(h, hh * 4 + 4); y++) for (let x = ww * 4; x < Math.min(w, ww * 4 + 4); x++) slot[s++] = (z * h + y) * w + x;
+    bsz[tile] = s - tile * 64;
+  }
+  return { slot, bsz, seq: t * h * w };
+}
+function vsaSpec(grid, heads, d, sparsity) {
+  const plan = tilePlan(grid), nb = plan.bsz.length;
+  return { plan, heads, d, scale: 1 / Math.sqrt(d), topk: Math.min(nb, Math.max(1, Math.ceil((1 - sparsity) * nb))) };
+}
+
+// ---- f32 reference (mirrors longlive-cpu) -----------------------------------
+const gelu = (x) => 0.5 * x * (1 + Math.tanh(0.7978845608 * (x + 0.044715 * x * x * x)));
+const REF = {
+  linear(x, xRow, rows, w, n, k, b, act, yLen, yRow) {
+    const y = new Float32Array(yLen);
+    for (let i = 0; i < rows; i++) for (let o = 0; o < n; o++) {
+      let acc = 0; for (let j = 0; j < k; j++) acc += x[(xRow + i) * k + j] * w[o * k + j];
+      acc += b ? b[o] : 0; y[(yRow + i) * n + o] = act ? gelu(acc) : acc;
+    } return y;
+  },
+  normRow(src, dim, norm, mods, eps) {
+    let m = 0; for (const v of src) m += v; m /= dim; let q = 0; for (const v of src) q += (v - m) ** 2;
+    const inv = 1 / Math.sqrt(q / dim + eps);
+    return src.map((v, j) => norm.w ? (v - m) * inv * norm.w[j] + norm.b[j] : (v - m) * inv * (1 + mods[norm.scale * dim + j]) + mods[norm.shift * dim + j]);
+  },
+  headSplit(src, rows, stride, col, heads, hd, w, rope, eps) {
+    const out = new Float32Array(rows * heads * hd), width = heads * hd, half = hd / 2;
+    for (let r = 0; r < rows; r++) {
+      const x = src.slice(r * stride + col, r * stride + col + width);
+      let v = Float32Array.from(x);
+      if (w) { let s = 0; for (const a of x) s += a * a; const inv = 1 / Math.sqrt(s / width + eps); v = v.map((a, j) => a * inv * w[j]); }
+      if (rope) for (let h = 0; h < heads; h++) for (let i = 0; i < half; i++) {
+        const c = rope[0][r * half + i], s = rope[1][r * half + i], a = v[h * hd + 2 * i], b = v[h * hd + 2 * i + 1];
+        v[h * hd + 2 * i] = a * c - b * s; v[h * hd + 2 * i + 1] = a * s + b * c;
+      }
+      for (let h = 0; h < heads; h++) for (let c = 0; c < hd; c++) out[(h * rows + r) * hd + c] = v[h * hd + c];
+    } return out;
+  },
+  attention(q, k, v, heads, sq, sk, d) {
+    const out = new Float32Array(sq * heads * d), sc = 1 / Math.sqrt(d), p = new Float64Array(sk);
+    for (let h = 0; h < heads; h++) for (let i = 0; i < sq; i++) {
+      let mx = -Infinity;
+      for (let j = 0; j < sk; j++) { let s = 0; for (let c = 0; c < d; c++) s += q[(h * sq + i) * d + c] * k[(h * sk + j) * d + c]; p[j] = s * sc; mx = Math.max(mx, p[j]); }
+      let den = 0; for (let j = 0; j < sk; j++) { p[j] = Math.exp(p[j] - mx); den += p[j]; }
+      for (let c = 0; c < d; c++) { let a = 0; for (let j = 0; j < sk; j++) a += p[j] * v[(h * sk + j) * d + c]; out[(i * heads + h) * d + c] = a / den; }
+    } return out;
+  },
+  // fastvideo-rs's VSA host oracle: tile means, coarse attention + top-k
+  // (score desc, index asc), fine attention in the picked tiles, + coarse·gate.
+  vsa(q, k, v, gate, { plan, heads, d, scale, topk }) {
+    const { slot, bsz, seq } = plan, nb = bsz.length, out = new Float32Array(seq * heads * d);
+    for (let h = 0; h < heads; h++) {
+      const m = [q, k, v].map(() => new Float64Array(nb * d));
+      for (let t = 0; t < nb; t++) {
+        for (let i = 0; i < bsz[t]; i++) { const tok = slot[t * 64 + i]; [q, k, v].forEach((src, j) => { for (let c = 0; c < d; c++) m[j][t * d + c] += src[(h * seq + tok) * d + c]; }); }
+        for (const mm of m) for (let c = 0; c < d; c++) mm[t * d + c] /= bsz[t];
+      }
+      for (let qt = 0; qt < nb; qt++) {
+        const sc = new Float64Array(nb);
+        for (let kt = 0; kt < nb; kt++) { let s = 0; for (let c = 0; c < d; c++) s += Math.fround(m[0][qt * d + c]) * Math.fround(m[1][kt * d + c]); sc[kt] = Math.fround(s * scale); }
+        let mx = -Infinity; for (const x of sc) mx = Math.max(mx, x);
+        let z = 0; const e = sc.map((x) => { const y = Math.exp(x - mx); z += y; return y; });
+        const coarse = new Float64Array(d);
+        for (let kt = 0; kt < nb; kt++) for (let c = 0; c < d; c++) coarse[c] += e[kt] / z * Math.fround(m[2][kt * d + c]);
+        const picks = Array.from({ length: nb }, (_, i) => i).sort((a, b) => sc[b] - sc[a] || a - b).slice(0, topk);
+        for (let qs = 0; qs < bsz[qt]; qs++) {
+          const qtok = slot[qt * 64 + qs], acc = new Float64Array(d);
+          let mm = -Infinity, zz = 0;
+          for (const kt of picks) for (let ks = 0; ks < bsz[kt]; ks++) {
+            const ktok = slot[kt * 64 + ks];
+            let s = 0; for (let c = 0; c < d; c++) s += q[(h * seq + qtok) * d + c] * k[(h * seq + ktok) * d + c];
+            s *= scale;
+            if (s > mm) { const shrink = isFinite(mm) ? Math.exp(mm - s) : 0; zz *= shrink; for (let c = 0; c < d; c++) acc[c] *= shrink; mm = s; }
+            const w = Math.exp(s - mm); zz += w;
+            for (let c = 0; c < d; c++) acc[c] += w * v[(h * seq + ktok) * d + c];
+          }
+          for (let c = 0; c < d; c++) out[(qtok * heads + h) * d + c] = coarse[c] * gate[(h * seq + qtok) * d + c] + acc[c] / zz;
+        }
+      }
+    }
+    return out;
+  },
+  conv(a, b, s, w, bias, ep, res) {
+    const up = s.up ? 2 : 1, oh = s.h * up, ow = s.w * up, cin = s.cinA + s.cinB, pad = s.k >> 1;
+    const out = new Float32Array(s.frames * s.cout * oh * ow);
+    for (let f = 0; f < s.frames; f++) for (let co = 0; co < s.cout; co++) for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
+      let acc = bias ? bias[co] : 0;
+      for (let ci = 0; ci < cin; ci++) for (let ky = 0; ky < s.k; ky++) for (let kx = 0; kx < s.k; kx++) {
+        const yy = y + ky - pad, xx = x + kx - pad; if (yy < 0 || xx < 0 || yy >= oh || xx >= ow) continue;
+        const sy = Math.floor(yy / up), sx = Math.floor(xx / up);
+        const val = ci < s.cinA ? a[((f * s.cinA + ci) * s.h + sy) * s.w + sx] : b[((f * s.cinB + ci - s.cinA) * s.h + sy) * s.w + sx];
+        acc += w[(co * cin + ci) * s.k * s.k + ky * s.k + kx] * val;
+      }
+      const o = ((f * s.cout + co) * oh + y) * ow + x;
+      out[o] = ep === 1 ? Math.max(acc, 0) : ep === 2 ? Math.max(acc + res[o], 0) : acc;
+    } return out;
+  },
+};
+
+function relErr(a, b) {
+  let scale = 1e-6, worst = 0;
+  for (let i = 0; i < b.length; i++) { scale = Math.max(scale, Math.abs(b[i])); const d = Math.abs(a[i] - b[i]); worst = Number.isNaN(d) ? Infinity : Math.max(worst, d); }
+  return worst / scale;
+}
+
+// ---- conformance cases ----------------------------------------------------
+function cases() {
+  const out = [];
+  for (const [m, k, n, act, f32] of [[37, 70, 33, 0, false], [130, 96, 200, 1, false], [65, 256, 64, 0, false], [33, 48, 40, 0, true]]) {
+    out.push({ kernel: "linear", label: `${m}×${k}×${n}${act ? " gelu" : ""}${f32 ? " f32-w" : " f16-w"}`, run: async () => {
+      const x = normal((m + 3) * k), w = uniform(n * k, 0.2), b = normal(n);
+      const gw = f32 ? { buf: upload(w), rows: n, cols: k, f16: false } : weight(w, n, k), gy = alloc((m + 2) * n);
+      GPU.linear(upload(x), 3, m, gw, upload(b), act, gy, 2);
+      return [await download(gy, (m + 2) * n), REF.linear(x, 3, m, w, n, k, b, act, (m + 2) * n, 2)];
+    }});
+  }
+  const rows = 19, dim = 96;
+  for (const kind of ["adaln", "res+gate+affine", "res+mod"]) {
+    out.push({ kernel: kind === "adaln" ? "layer_norm" : "residual_norm", label: `${rows}×${dim} ${kind}`, run: async () => {
+      const h = normal(rows * dim), a = normal(rows * dim), mods = uniform(6 * dim, 0.5), nw = uniform(dim, 0.5).map((v) => v + 1), nb = uniform(dim, 0.5);
+      const gh = upload(h), go = alloc(rows * dim);
+      const norm = kind === "res+gate+affine" ? { w: upload(nw), b: upload(nb) } : kind === "adaln" ? { scale: 1, shift: 0 } : { scale: 4, shift: 3 };
+      GPU.norm(gh, kind === "adaln" ? null : upload(a), rows, dim, upload(mods), kind === "res+gate+affine" ? 2 : null, norm, 1e-6, go);
+      const g = await download(go, rows * dim), ref = new Float32Array(rows * dim);
+      for (let r = 0; r < rows; r++) {
+        let row = h.slice(r * dim, (r + 1) * dim);
+        if (kind !== "adaln") row = row.map((v, j) => v + a[r * dim + j] * (kind === "res+gate+affine" ? mods[2 * dim + j] : 1));
+        ref.set(REF.normRow(row, dim, kind === "res+gate+affine" ? { w: nw, b: nb } : norm, mods, 1e-6), r * dim);
+      }
+      return [g, ref];
+    }});
+  }
+  out.push({ kernel: "head_split", label: "23 rows, 3 heads × 12, rms + rope", run: async () => {
+    const s = 23, heads = 3, hd = 12, stride = 3 * heads * hd + 5;
+    const src = normal(s * stride), w = uniform(heads * hd, 0.3).map((v) => v + 1), ang = uniform(s * hd / 2, 3);
+    const cs = ang.map(Math.cos), sn = ang.map(Math.sin), go = alloc(s * heads * hd);
+    GPU.headSplit(upload(src), s, stride, 7, heads, hd, upload(w), [upload(cs), upload(sn)], 1e-6, go);
+    return [await download(go, s * heads * hd), REF.headSplit(src, s, stride, 7, heads, hd, w, [cs, sn], 1e-6)];
+  }});
+  for (const [heads, sq, sk, d] of [[3, 70, 70, 64], [2, 100, 13, 128], [1, 33, 129, 128], [12, 96, 96, 128]]) {
+    out.push({ kernel: "attention", label: `${heads} heads, ${sq}×${sk}, d ${d}`, run: async () => {
+      const q = normal(heads * sq * d), k = normal(heads * sk * d), v = normal(heads * sk * d), go = alloc(sq * heads * d);
+      GPU.attention(upload(q), upload(k), upload(v), heads, sq, sk, d, go);
+      return [await download(go, sq * heads * d), REF.attention(q, k, v, heads, sq, sk, d)];
+    }});
+  }
+  for (const [grid, heads, d, sp] of [[[5, 6, 9], 2, 128, 0.75], [[4, 8, 8], 3, 16, 0.5], [[9, 5, 7], 1, 64, 0.8]]) {
+    const spec = vsaSpec(grid, heads, d, sp);
+    out.push({ kernel: "vsa", label: `grid ${grid.join("×")}, ${heads} heads, d ${d}, top ${spec.topk}/${spec.plan.bsz.length} tiles`, run: async () => {
+      if (!flashOK) throw new Error("adapter shared memory too small for the flash kernel");
+      const n = heads * spec.plan.seq * d, [q, k, v, g] = [normal(n), normal(n), normal(n), normal(n)], go = alloc(n);
+      GPU.vsa(upload(q), upload(k), upload(v), upload(g), GPU.vsaPrepare(spec), go);
+      return [await download(go, n), REF.vsa(q, k, v, g, spec)];
+    }});
+  }
+  out.push({ kernel: "patchify", label: "3×2×6×10, p 2", run: async () => {
+    const [c, t, h, w, p] = [3, 2, 6, 10, 2], lat = normal(c * t * h * w), go = alloc(lat.length);
+    GPU.elem(3, go, upload(lat), null, lat.length, [0, 0, 0, c, t, h, w, p]);
+    const ref = new Float32Array(lat.length), gh = h / p, gw = w / p, f = c * p * p;
+    for (let tt = 0; tt < t; tt++) for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) for (let cc = 0; cc < c; cc++) for (let kh = 0; kh < p; kh++) for (let kw = 0; kw < p; kw++)
+      ref[((tt * gh + y) * gw + x) * f + cc * p * p + kh * p + kw] = lat[((cc * t + tt) * h + y * p + kh) * w + x * p + kw];
+    return [await download(go, lat.length), ref];
+  }});
+  out.push({ kernel: "dmd_step + tanh", label: "1001 elements", run: async () => {
+    const n = 1001, x = normal(n), v = normal(n), e = normal(n), gx = upload(x);
+    GPU.elem(1, gx, upload(v), upload(e), n, [0, 0, 1, 0, 0, 0, 0, 0], 0.757, 0.522);
+    GPU.elem(2, gx, null, null, n, [0, 0, 0, 0, 0, 0, 0, 0], 3);
+    const ref = x.map((xi, i) => { const x0 = xi - 0.757 * v[i]; const r = (1 - 0.522) * x0 + 0.522 * e[i]; return Math.tanh(r / 3) * 3; });
+    return [await download(gx, n), ref];
+  }});
+  const convs = [
+    [{ frames: 2, cinA: 5, cinB: 3, cout: 7, h: 9, w: 11, up: false, k: 3 }, 0, "concat"],
+    [{ frames: 3, cinA: 4, cinB: 0, cout: 6, h: 5, w: 7, up: true, k: 3 }, 1, "upsample + relu"],
+    [{ frames: 1, cinA: 6, cinB: 0, cout: 6, h: 8, w: 8, up: false, k: 3 }, 2, "residual + relu"],
+    [{ frames: 2, cinA: 8, cinB: 0, cout: 16, h: 6, w: 5, up: false, k: 1 }, 0, "1×1"],
+  ];
+  for (const [s, ep, what] of convs) {
+    out.push({ kernel: "conv2d", label: `${s.k}×${s.k} ${what}`, run: async () => {
+      const up = s.up ? 2 : 1, on = s.frames * s.cout * s.h * up * s.w * up, kl = (s.cinA + s.cinB) * s.k * s.k;
+      const a = normal(s.frames * s.cinA * s.h * s.w), b = normal(s.frames * s.cinB * s.h * s.w), w = uniform(s.cout * kl, 0.3), bias = normal(s.cout), res = normal(on), go = alloc(on);
+      GPU.conv(upload(a), s.cinB ? upload(b) : null, s, weight(w, s.cout, kl), upload(bias), ep, ep === 2 ? upload(res) : null, go);
+      return [await download(go, on), REF.conv(a, b, s, w, bias, ep, res)];
+    }});
+  }
+  return out;
+}
+
+async function runChecks() {
+  $("chk-run").disabled = true; seed = 42;
+  const body = $("chk-body"); body.textContent = "";
+  let pass = 0, total = 0;
+  for (const c of cases()) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${c.kernel}</td><td>${c.label}</td><td class="num">…</td><td><span class="pill wait">running</span></td>`;
+    body.append(tr); total++;
+    try {
+      const [g, r] = await c.run(); const e = relErr(g, r), ok = e <= 2e-3; pass += ok;
+      tr.children[2].textContent = e.toExponential(2);
+      tr.children[3].innerHTML = `<span class="pill ${ok ? "ok" : "bad"}">${ok ? "pass" : "fail"}</span>`;
+    } catch (err) { tr.children[3].innerHTML = `<span class="pill bad">error</span>`; tr.children[2].textContent = String(err.message ?? err).slice(0, 60); }
+    $("chk-sum").textContent = `${pass} / ${total} pass`;
+  }
+  $("chk-sum").textContent = pass === total ? `all ${total} kernels pass` : `${total - pass} of ${total} failed`;
+  $("chk-run").disabled = false;
+}
+
+// ---- throughput -------------------------------------------------------------
+const RATES = {};
+async function timeIt(fn, iters) {
+  fn(); flush(); await device.queue.onSubmittedWorkDone();
+  const t0 = performance.now();
+  for (let i = 0; i < iters; i++) fn();
+  flush(); await device.queue.onSubmittedWorkDone();
+  return (performance.now() - t0) / iters;
+}
+async function runBench() {
+  $("bench-run").disabled = true; $("bench-run").textContent = "Running…";
+  const body = $("bench-body"); body.textContent = "";
+  const row = (k, shape) => { const tr = document.createElement("tr"); tr.innerHTML = `<td>${k}</td><td>${shape}</td><td class="num">…</td><td class="num">…</td>`; body.append(tr); return tr; };
+  const fill = (tr, ms, flops) => { tr.children[2].textContent = ms.toFixed(2); tr.children[3].textContent = (flops / ms / 1e9).toPrecision(3); };
+  try {
+    // `#quick` (append to the URL) shrinks every shape 16-64x: for weak or software GPUs.
+    const Q = location.hash === "#quick";
+    const d = 1536, M = Q ? 256 : 4096;
+    const x = alloc(M * 8960), y = alloc(M * 8960);
+    const gemm = [];
+    for (const [name, k, n] of [["linear · fused QKV", d, 3 * d], ["linear · FFN up + GELU", d, 8960], ["linear · FFN down", 8960, d]]) {
+      const w = weight(uniform(n * k, 0.05), n, k), tr = row(name, `${M}×${k}→${n}, f16 weights`);
+      const ms = await timeIt(() => GPU.linear(x, 0, M, w, null, name.includes("GELU") ? 1 : 0, y, 0), 5);
+      fill(tr, ms, 2 * M * n * k); gemm.push([2 * M * n * k, ms]);
+    }
+    RATES.gemm = gemm.reduce((a, [f]) => a + f, 0) / gemm.reduce((a, [, t]) => a + t, 0);
+    const att = [];
+    for (const [name, sq, sk] of Q ? [["attention · dense self", 512, 512], ["attention · cross", 512, 512]] : [["attention · dense self", 4096, 4096], ["attention · cross", 8192, 512]]) {
+      const H = 12, hd = 128, q = alloc(H * sq * hd), k = alloc(H * sk * hd), v = alloc(H * sk * hd), o = alloc(sq * H * hd);
+      const tr = row(name, `${H} heads, ${sq}×${sk}, d 128`);
+      const ms = await timeIt(() => GPU.attention(q, k, v, H, sq, sk, hd, o), 3);
+      fill(tr, ms, 4 * sq * sk * hd * H); if (name.includes("self")) att.push([4 * sq * sk * hd * H, ms]);
+    }
+    RATES.attn = att[0][0] / att[0][1];
+    if (flashOK) {
+      // VSA at the 480p grid (21×30×52 tokens, 624 tiles, top 125), or fewer
+      // frames if this adapter's binding limit cannot hold a full q/k/v.
+      const H = 12, hd = 128, lim = device.limits.maxStorageBufferBindingSize;
+      let t = Q ? 5 : 21;
+      while (t > 1 && H * t * 30 * 52 * hd * 4 > lim) t -= 4;
+      const spec = vsaSpec(Q ? [5, 8, 13] : [t, 30, 52], H, hd, 0.8), S = spec.plan.seq, n = H * S * hd;
+      const [q, k, v, g, o] = [alloc(n), alloc(n), alloc(n), alloc(n), alloc(n)], st = GPU.vsaPrepare(spec);
+      const tr = row("attention · VSA 0.8", `${H} heads, ${S.toLocaleString()} tokens, ${spec.topk}/${spec.plan.bsz.length} tiles, d 128`);
+      const ms = await timeIt(() => GPU.vsa(q, k, v, g, st, o), 3);
+      const flops = 4 * S * spec.topk * 64 * hd * H;
+      fill(tr, ms, flops);
+      RATES.vsa = flops / ms;
+    }
+    {
+      const [hh, ww] = Q ? [30, 52] : [240, 416];
+      const s = { frames: 1, cinA: 64, cinB: 0, cout: 64, h: hh, w: ww, up: true, k: 3 };
+      const a = alloc(64 * hh * ww), o = alloc(64 * 4 * hh * ww), w = weight(uniform(64 * 576, 0.05), 64, 576);
+      const tr = row("conv2d · TAEHV last stage", `1 frame, 64→64, 3×3, ×2 upsample → ${2 * ww}×${2 * hh}`);
+      const ms = await timeIt(() => GPU.conv(a, null, s, w, null, 1, null, o), 3);
+      fill(tr, ms, 2 * 4 * hh * ww * 64 * 576);
+    }
+    renderEstimate();
+  } catch (err) {
+    const tr = document.createElement("tr"); tr.innerHTML = `<td colspan="4" class="err"></td>`; tr.firstChild.textContent = "Benchmark failed: " + (err.message ?? err); body.append(tr);
+  }
+  $("bench-run").disabled = false; $("bench-run").textContent = "Run again";
+}
+
+// ---- estimate ---------------------------------------------------------------
+const dur = (s) => s < 120 ? s.toFixed(1) + " s" : s < 7200 ? (s / 60).toFixed(0) + " min" : (s / 3600).toFixed(1) + " h";
+const GEOMS = [[832, 480, 81, "FastWan default, 5 s"], [832, 480, 33, "2 s"], [640, 352, 49, "3 s"], [480, 272, 33, "2 s"]];
+function renderEstimate() {
+  const body = $("est-body"); body.textContent = "";
+  const lim = device ? device.limits.maxStorageBufferBindingSize : 0;
+  const d = 1536, f = 8960, L = 30, text = 512;
+  for (const [w, h, fr, note] of GEOMS) {
+    const S = ((fr - 1) / 4 + 1) * (h / 16) * (w / 16);
+    const gemmF = L * 2 * S * (6 * d * d + 2 * d * f), attnF = L * (4 * S * S * d + 4 * S * text * d);
+    const largest = Math.max(S * 3 * d, S * f) * 4; // f32: fused QKV or the unchunked FFN hidden
+    const fits = largest <= lim;
+    const dense = RATES.gemm ? gemmF / RATES.gemm / 1e3 + attnF / RATES.attn / 1e3 : null;
+    // VSA: each tile attends to ceil(20% of tiles) tiles of 64 tokens; cross attention stays dense.
+    const nb = Math.ceil(((fr - 1) / 4 + 1) / 4) * Math.ceil(h / 64) * Math.ceil(w / 64), topk = Math.ceil(0.2 * nb);
+    const vsaF = L * 4 * S * topk * 64 * d, crossF = L * 4 * S * text * d;
+    const step = RATES.gemm && RATES.vsa ? gemmF / RATES.gemm / 1e3 + vsaF / RATES.vsa / 1e3 + crossF / RATES.attn / 1e3 : null;
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${w}×${h}×${fr} <span class="note">${note}</span></td><td class="num">${S.toLocaleString()}</td><td class="num">${(largest / 2 ** 20).toFixed(0)} MiB</td>`
+      + `<td><span class="pill ${fits ? "ok" : "bad"}">${fits ? "yes" : "chunk FFN"}</span></td>`
+      + `<td class="num">${step == null ? "run benchmarks" : dur(step)}</td><td class="num">${step == null ? "–" : dur(3 * step)}</td>`
+      + `<td class="num">${dense == null ? "–" : dur(3 * dense)}</td>`;
+    body.append(tr);
+  }
+}
+
+// ---- boot -------------------------------------------------------------------
+function kv(label, value) { const d = document.createElement("div"); d.innerHTML = `<span class="label"></span><b></b>`; d.children[0].textContent = label; d.children[1].textContent = value; $("dev-kv").append(d); }
+async function boot() {
+  renderEstimate();
+  if (!navigator.gpu) {
+    $("dev-state").className = "pill bad"; $("dev-state").textContent = "no WebGPU";
+    $("dev-err").hidden = false;
+    $("dev-err").textContent = "This browser does not expose WebGPU here. Use a current Chrome, Edge or Firefox on Windows, macOS or Linux, and open the page over https or localhost. On Linux Chrome you may need chrome://flags/#enable-unsafe-webgpu and Vulkan enabled.";
+    $("chk-sum").textContent = "no GPU"; return;
+  }
+  try {
+    adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) throw new Error("navigator.gpu.requestAdapter returned no adapter (GPU blocklisted or disabled)");
+    const want = ["maxStorageBufferBindingSize", "maxBufferSize", "maxComputeWorkgroupStorageSize", "maxComputeInvocationsPerWorkgroup", "maxComputeWorkgroupSizeX", "maxComputeWorkgroupSizeY"];
+    const requiredLimits = {}; for (const k of want) requiredLimits[k] = adapter.limits[k];
+    device = await adapter.requestDevice({ requiredLimits });
+    device.lost.then((i) => { $("dev-state").className = "pill bad"; $("dev-state").textContent = "device lost"; $("dev-err").hidden = false; $("dev-err").textContent = i.message; });
+    attnBK = device.limits.maxComputeWorkgroupStorageSize >= 32768 ? 32 : 16;
+    flashOK = device.limits.maxComputeWorkgroupStorageSize >= FLASH_SHARED;
+    dummy = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
+    const info = adapter.info ?? {};
+    kv("Vendor", info.vendor || "unknown"); kv("Architecture", info.architecture || "unknown");
+    kv("Device", info.description || info.device || "not exposed by the browser");
+    kv("Max binding", (device.limits.maxStorageBufferBindingSize / 2 ** 20).toFixed(0) + " MiB");
+    kv("Max buffer", (device.limits.maxBufferSize / 2 ** 20).toFixed(0) + " MiB");
+    kv("Workgroup memory", (device.limits.maxComputeWorkgroupStorageSize / 1024) + " KiB → " + (flashOK ? "flash attention + VSA" : "fallback attention, no VSA (needs " + Math.ceil(FLASH_SHARED / 1024) + " KiB)"));
+    $("dev-state").className = "pill ok"; $("dev-state").textContent = "ready";
+    renderEstimate();
+    $("bench-run").disabled = false;
+    await runChecks();
+  } catch (err) {
+    $("dev-state").className = "pill bad"; $("dev-state").textContent = "failed";
+    $("dev-err").hidden = false; $("dev-err").textContent = String(err.message ?? err);
+  }
+}
+$("chk-run").addEventListener("click", runChecks);
+$("bench-run").addEventListener("click", runBench);
+boot();
+</script>

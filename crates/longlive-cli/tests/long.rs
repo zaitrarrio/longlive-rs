@@ -1,0 +1,112 @@
+//! `longlive long --synthetic`: the whole CLI path (story, shot plan, anchor
+//! memory, streamed Y4M) on the tiny models with the CPU backend.
+
+use std::process::Command;
+
+fn run(args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_longlive"))
+        .args(["long", "--synthetic", "--backend", "cpu"])
+        .args(args)
+        .output()
+        .expect("run longlive");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "longlive long failed:\n{text}");
+    text
+}
+
+/// Y4M frames in a file.
+fn frames(path: &std::path::Path) -> usize {
+    let b = std::fs::read(path).unwrap();
+    b.windows(6).filter(|w| w == b"FRAME\n").count()
+}
+
+#[test]
+fn story_with_anchor_memory() {
+    let dir = std::env::temp_dir().join(format!("longlive-long-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let story = dir.join("story.json");
+    std::fs::write(
+        &story,
+        r#"{"characters": {"Anna": "short red hair", "Bo": "grey suit"},
+            "locations": {"kitchen": "blue tiles", "street": "rain at night"},
+            "shots": [
+              {"prompt": "Anna pours coffee", "characters": ["Anna"], "location": "kitchen", "blocks": 3},
+              {"prompt": "Bo walks", "characters": ["Bo"], "location": "street", "blocks": 2},
+              {"prompt": "Anna sits", "characters": ["Anna"], "location": "kitchen", "blocks": 2},
+              {"prompt": "Bo waits", "characters": ["Bo"], "blocks": 1},
+              {"prompt": "A tram passes", "blocks": 1}
+            ]}"#,
+    )
+    .unwrap();
+    let out = dir.join("mem.y4m");
+    let log = run(&[
+        "--variant",
+        "longlive2",
+        "--story",
+        story.to_str().unwrap(),
+        "--memory",
+        "anchors",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    // 9 blocks: one frame, then 8 blocks of 8 latent frames (32 video frames).
+    assert_eq!(frames(&out), 1 + 8 * 32, "{log}");
+    assert!(
+        log.contains("block 3: memory [shot 0, shot 0] (nothing matches"),
+        "{log}"
+    );
+    assert!(
+        log.contains("block 5: memory [shot 0, shot 0] (recalled shot 0, score 3)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("block 7: memory [shot 0, shot 1] (recalled shot 1, score 1)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("block 8: memory [shot 0, shot 3] (nothing matches"),
+        "{log}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn longlive1_switches_and_memory_refusal() {
+    let dir = std::env::temp_dir().join(format!("longlive-long1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("switch.y4m");
+    let log = run(&[
+        "--variant",
+        "longlive",
+        "--prompt",
+        "a cat",
+        "--prompt",
+        "~ a dog",
+        "--frames",
+        "45",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    // 45 frames = 12 latent frames = 4 blocks of 3.
+    assert_eq!(frames(&out), 45, "{log}");
+    assert!(log.contains("prompt switch, recache"), "{log}");
+    let refused = Command::new(env!("CARGO_BIN_EXE_longlive"))
+        .args([
+            "long",
+            "--synthetic",
+            "--backend",
+            "cpu",
+            "--prompt",
+            "a",
+            "--memory",
+            "anchors",
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
