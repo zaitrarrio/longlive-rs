@@ -32,7 +32,7 @@ fw_profile_dir() {
 
 # Path cargo will write. Ignores BIN.
 fw_built_bin() {
-  printf '%s/%s/fastwan\n' "$(fw_target_dir "$1")" "$(fw_profile_dir)"
+  printf '%s/%s/longlive\n' "$(fw_target_dir "$1")" "$(fw_profile_dir)"
 }
 
 # Binary to run. BIN overrides the path just built.
@@ -49,7 +49,7 @@ fw_need_bin() {
   if [[ -x "$bin" ]]; then
     return 0
   fi
-  echo "fastwan binary not found: $bin" >&2
+  echo "longlive binary not found: $bin" >&2
   if [[ -n "${FEATURES:-}" ]]; then
     echo "run: task build FEATURES=${FEATURES}" >&2
   elif [[ "${PROFILE:-release}" == "debug" || "${PROFILE:-release}" == "dev" ]]; then

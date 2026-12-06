@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release build by default. FEATURES=cuda writes target/feat-cuda so it does
-# not replace target/release/fastwan. PROFILE=debug is an unoptimized build.
+# not replace target/release/longlive. PROFILE=debug is an unoptimized build.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=lib.sh

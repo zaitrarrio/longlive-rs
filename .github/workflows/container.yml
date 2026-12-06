@@ -1,13 +1,12 @@
-# Build the fastwan container (Dockerfile), smoke-test it on the runner
+# Build the longlive container (Dockerfile), smoke-test it on the runner
 # (no GPU: --help, the CPU-reference check, a memory plan; cuda without a
 # GPU must fail), then push it to ghcr.io/<owner>/<repo>:
 #   sha-<commit>, <branch>, and latest on the default branch, <tag> on v* tags.
 #
 # Mirrors h3-rs's container workflow, adapted: the RunPod worker is
 # smoke-tested with `worker --test-input` on one local job (below); there is
-# no serve smoke test here — CLI generate in a pod is the test route. The default branch of this repo
-# is claude/amazing-goldberg-k1pfhn (not main); the push trigger below
-# covers it, and `latest` is tagged only on the default branch.
+# no serve smoke test here — CLI generate in a pod is the test route.
+# `latest` is tagged only on the default branch (main).
 name: container
 
 on:

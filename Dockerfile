@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# The `fastwan` binary (CUDA + CPU/WebGPU backends) and the three CUDA
+# The `longlive` binary (CUDA + CPU/WebGPU backends) and the three CUDA
 # libraries it loads at run time; nothing else. The driver (libcuda) comes
 # from the host through the NVIDIA container runtime.
 #
@@ -19,7 +19,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p longlive-cli --no-default-features --features cuda \
-    && install -D target/release/fastwan /out/fastwan
+    && install -D target/release/longlive /out/longlive
 
 # cuBLAS / cuBLASLt (GEMMs) and NVRTC (kernels are compiled at run time) at
 # the CUDA version cudarc is built for (12.8: sm_120 needs it). The driver
@@ -35,7 +35,7 @@ RUN apt-get update \
 
 FROM debian:bookworm-slim
 COPY --from=cudalibs /out/ /opt/longlive/lib/
-COPY --from=build /out/fastwan /usr/local/bin/longlive
+COPY --from=build /out/longlive /usr/local/bin/longlive
 ENV LD_LIBRARY_PATH=/opt/longlive/lib \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
