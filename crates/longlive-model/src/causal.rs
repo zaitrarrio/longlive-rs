@@ -122,6 +122,10 @@ pub struct CausalConfig {
     pub shot_clean_recache: bool,
     /// Classifier-free guidance scale; 1 runs one forward per step.
     pub guidance_scale: f32,
+    /// A new shot without a cut recaches the window under the new prompt
+    /// ([`CausalRollout::switch_prompt`], LongLive 1.0's interactive mode);
+    /// LongLive 2.0 marks shots with cuts instead and only switches the text.
+    pub switch_recache: bool,
 }
 
 impl CausalConfig {
@@ -150,6 +154,7 @@ impl CausalConfig {
             shot_rope_offset: 0.0,
             shot_clean_recache: false,
             guidance_scale: 1.0,
+            switch_recache: true,
         }
     }
 
@@ -191,6 +196,7 @@ impl CausalConfig {
             shot_rope_offset: 8.0,
             shot_clean_recache: false,
             guidance_scale: 1.0,
+            switch_recache: false,
         }
     }
 
@@ -205,6 +211,8 @@ impl CausalConfig {
                 alpha_long: 0.01,
                 alpha_short: 0.1,
             },
+            // A MemRoPE cache holds averages, not frames: nothing to recache.
+            switch_recache: false,
             ..Self::self_forcing()
         }
     }
@@ -749,7 +757,8 @@ pub struct BlockInput<'p, B: Backend> {
     pub prompt: &'p Prompt<B>,
     /// The negative prompt for CFG (`guidance_scale != 1`).
     pub negative: Option<&'p Prompt<B>>,
-    /// The block starts a new shot (LongLive 2.0's `[SCENE_CUT]` prompts):
+    /// The block starts a new shot (LongLive 2.0's scene-cut prompts,
+    /// [`crate::script::SCENE_CUT_PREFIX`]):
     /// the shot RoPE offset advances and, with `shot_sink`, the block is
     /// pinned after its clean rewrite. Ignored on the first block.
     pub scene_cut: bool,

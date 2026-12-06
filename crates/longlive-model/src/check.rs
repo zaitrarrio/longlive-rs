@@ -185,6 +185,7 @@ pub fn run_all<B: Backend>(be: &B, tol: f32) -> Vec<CheckResult> {
     upscaler(&mut p);
     causal(&mut p);
     causal_memrope(&mut p);
+    causal_longlive(&mut p);
     pack(&mut p, &mut rng);
     unpack(&mut p, &mut rng);
     model_vsa(&mut p, WeightQuant::Native);
@@ -1281,6 +1282,140 @@ fn causal_memrope_with<B: Backend>(p: &mut Pair<'_, B>, cfg: WanConfig, half_kv:
         gl,
         cl,
     );
+}
+
+/// LongLive's rollouts on the tiny model, GPU latents vs the CPU's, block
+/// by block:
+/// - 1.0 interactive: 2-frame blocks through a 5-frame cache with a 1-frame
+///   sink; prompt switches recache after block 1 (from frame 0) and after
+///   block 3 (the full window, the sink kept);
+/// - the same with Infinity-RoPE;
+/// - 2.0 T2V: UniPC, a one-frame first block, scene cuts at blocks 2 and 4
+///   (pinned shot sinks, RoPE offset 1.5 per shot);
+/// - 2.0 I2V with CFG 3: the first block's frame 0 held at an image latent
+///   at t = 0, a second cache for the negative prompt.
+fn causal_longlive<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::causal::{BlockInput, CausalConfig, CausalRollout, Memory, Sampler};
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = WanConfig::tiny();
+    let src = Synthetic { seed: 3 };
+    let mut rng = Rng::new(5);
+    let texts: Vec<Vec<f32>> = (0..3)
+        .map(|_| rng.normal(cfg.text_len * cfg.text_dim))
+        .collect();
+    let gd = WanDit::load(be, cfg.clone(), &src).unwrap();
+    let cd = WanDit::load(cpu, cfg.clone(), &src).unwrap();
+    let gp: Vec<_> = texts.iter().map(|e| gd.prepare_prompt(be, e)).collect();
+    let cp: Vec<_> = texts.iter().map(|e| cd.prepare_prompt(cpu, e)).collect();
+    let v1 = CausalConfig {
+        block_frames: 2,
+        cap_frames: 5,
+        sink_frames: 1,
+        ..CausalConfig::longlive()
+    };
+    let v2 = CausalConfig {
+        block_frames: 2,
+        cap_frames: 6,
+        sink_frames: 2,
+        sampler: Sampler::UniPc {
+            steps: 3,
+            shift: 5.0,
+        },
+        shot_rope_offset: 1.5,
+        ..CausalConfig::longlive2()
+    };
+    let image = rng.normal(cfg.in_channels * 4 * 6);
+    type Step = (usize, bool, bool);
+    // (prompt, switch before the block, scene cut)
+    let interactive: Vec<Step> = vec![
+        (0, false, false),
+        (0, false, false),
+        (1, true, false),
+        (1, false, false),
+        (2, true, false),
+        (2, false, false),
+    ];
+    let shots: Vec<Step> = vec![
+        (0, false, false),
+        (0, false, false),
+        (1, false, true),
+        (1, false, false),
+        (2, false, true),
+        (2, false, false),
+    ];
+    let cases: Vec<(String, CausalConfig, &Vec<Step>, bool)> = vec![
+        (
+            "tiny LongLive 1.0 rollout, prompt switches with recache (latent)".into(),
+            v1.clone(),
+            &interactive,
+            false,
+        ),
+        (
+            "tiny LongLive 1.0 Infinity-RoPE rollout with switches (latent)".into(),
+            CausalConfig {
+                memory: Memory::Relative,
+                ..v1
+            },
+            &interactive,
+            false,
+        ),
+        (
+            "tiny LongLive 2.0 rollout, UniPC, scene cuts, pinned sinks (latent)".into(),
+            v2.clone(),
+            &shots,
+            false,
+        ),
+        (
+            "tiny LongLive 2.0 I2V rollout, CFG 3 (latent)".into(),
+            CausalConfig {
+                guidance_scale: 3.0,
+                ..v2
+            },
+            &shots,
+            true,
+        ),
+    ];
+    for (name, ccfg, steps, i2v) in cases {
+        let cfg_on = ccfg.guidance_scale != 1.0;
+        let mut g = CausalRollout::new(be, &gd, ccfg.clone(), (4, 6), 7, 21).unwrap();
+        let mut c = CausalRollout::new(cpu, &cd, ccfg, (4, 6), 7, 21).unwrap();
+        if i2v {
+            g.set_image(be, &image).unwrap();
+            c.set_image(cpu, &image).unwrap();
+        }
+        let (mut gl, mut cl) = (Vec::new(), Vec::new());
+        for &(pi, switch, cut) in steps.iter() {
+            if switch {
+                g.switch_prompt(be, &gp[pi], None).unwrap();
+                c.switch_prompt(cpu, &cp[pi], None).unwrap();
+            }
+            let nf = g.next_block_frames();
+            let n = cfg.in_channels * nf * 4 * 6;
+            let x = g
+                .next_block_with(
+                    be,
+                    &BlockInput {
+                        prompt: &gp[pi],
+                        negative: cfg_on.then_some(&gp[2]),
+                        scene_cut: cut,
+                    },
+                )
+                .unwrap();
+            gl.extend(&be.download(x)[..n]);
+            let x = c
+                .next_block_with(
+                    cpu,
+                    &BlockInput {
+                        prompt: &cp[pi],
+                        negative: cfg_on.then_some(&cp[2]),
+                        scene_cut: cut,
+                    },
+                )
+                .unwrap();
+            cl.extend(&cpu.download(x)[..n]);
+        }
+        p.record(name, gl, cl);
+    }
 }
 
 /// The tiny ×2 upscaler on two noise frames (raw network output, before the

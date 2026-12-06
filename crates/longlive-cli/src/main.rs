@@ -19,6 +19,7 @@ use longlive_model::{
 use std::path::{Path, PathBuf};
 
 mod gallery;
+mod long;
 mod serve;
 mod upscale;
 mod worker;
@@ -251,29 +252,10 @@ enum Cmd {
         /// the GPU; about the same cost, a quarter of the pixels).
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(2..=4))]
         upscale_x: u8,
-        /// Causal rollout: 3-latent-frame blocks over a rolling K/V cache, any
-        /// --frames, streamed to --out as each block decodes. Needs a
-        /// causally-trained checkpoint as --transformer (NOT the dense FastVideo
-        /// DMD weights: never trained for causal attention, the rollout
-        /// degenerates to noise, then black, while returning 0). Window:
-        /// gdhe17/Self-Forcing checkpoints/self_forcing_dmd.pt; memrope:
-        /// xzxxntxdy/History-Forcing dmd/model.pt; convert either with
-        /// `python3 -I scripts/convert_self_forcing.py <model.pt> <out.safetensors>`.
-        #[arg(long, default_value_t = false)]
-        causal: bool,
-        /// Causal: latent frames the K/V cache holds (sink and block included).
-        #[arg(long, default_value_t = 12)]
-        cache_frames: usize,
-        /// Causal: first latent frames kept in the cache for the whole video.
-        #[arg(long, default_value_t = 3)]
-        sink_frames: usize,
-        /// Causal: what the full cache keeps. `memrope` is History Forcing's
-        /// memory (its checkpoint: xzxxntxdy/History-Forcing dmd/model.pt,
-        /// converted with scripts/convert_self_forcing.py): 2 EMA frames after
-        /// the sink, unrotated keys rotated at their slot (block-relative RoPE).
-        #[arg(long, value_enum, default_value_t = CausalMemory::Window)]
-        memory: CausalMemory,
     },
+    /// Causal rollout of any length, streamed to --out block by block:
+    /// LongLive 1.0 / 2.0, Self-Forcing, History Forcing.
+    Long(Box<long::LongArgs>),
     /// RunPod serverless worker: take jobs (`{"args": [...], "uploads": {...}}`),
     /// run `longlive <args>` for each, PUT the named outputs, post the result.
     Worker {
@@ -284,15 +266,6 @@ enum Cmd {
         #[arg(long, default_value = "/tmp/longlive-jobs")]
         work_dir: PathBuf,
     },
-}
-
-/// `generate --causal --memory`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum CausalMemory {
-    /// Sink + rolling window (Self-Forcing, LongLive).
-    Window,
-    /// MemRoPE: sink + long / short EMA memory frames + recent window.
-    Memrope,
 }
 
 /// Run `f` with the selected backend.
@@ -534,10 +507,6 @@ fn main() -> Result<()> {
             tae_chunk,
             upscale,
             upscale_x,
-            causal,
-            cache_frames,
-            sink_frames,
-            memory,
         } => {
             let g = shape.geometry()?;
             let cfg = WanConfig::wan21_1_3b();
@@ -562,31 +531,6 @@ fn main() -> Result<()> {
                 (None, Some(path)) => gallery::load_embeds(&path, &cfg)?,
                 (None, None) => bail!("give --prompt or --embeds"),
             };
-            if causal {
-                if runs > 1 {
-                    bail!("--causal does not take --runs");
-                }
-                let mut ccfg = match memory {
-                    CausalMemory::Window => longlive_model::causal::CausalConfig::self_forcing(),
-                    CausalMemory::Memrope => {
-                        longlive_model::causal::CausalConfig::history_forcing()
-                    }
-                };
-                ccfg.cache_frames(cache_frames, sink_frames);
-                return with_backend!(backend, |be| generate_causal(
-                    &be,
-                    &g,
-                    &transformer,
-                    &tae,
-                    &e,
-                    seed,
-                    &out,
-                    ffn_chunk,
-                    ccfg,
-                    attn.weights,
-                    upscale.as_deref().map(|p| (p, upscale_x as usize)),
-                ));
-            }
             with_backend!(backend, |be| generate(
                 &be,
                 &g,
@@ -603,6 +547,7 @@ fn main() -> Result<()> {
                 upscale.as_deref().map(|p| (p, upscale_x as usize))
             )?)
         }
+        Cmd::Long(args) => with_backend!(args.backend, |be| long::run(&be, &args))?,
         Cmd::Worker {
             test_input,
             work_dir,
@@ -836,157 +781,14 @@ fn generate<B: Backend>(
     Ok(())
 }
 
-/// Causal generation: blocks are denoised one after another and each block's
-/// latent frames are decoded by the streaming TAEHV as soon as it is done, so
-/// frames reach --out while later blocks are still being generated.
-#[allow(clippy::too_many_arguments)]
-fn generate_causal<B: Backend>(
-    be: &B,
-    g: &Geometry,
-    transformer: &Path,
-    tae: &Path,
-    e: &[f32],
-    seed: u64,
-    out: &Path,
-    ffn_chunk: Option<usize>,
-    ccfg: longlive_model::causal::CausalConfig,
-    quant: longlive_core::quant::WeightQuant,
-    upscale: Option<(&Path, usize)>,
-) -> Result<()> {
-    use longlive_model::causal::CausalRollout;
-    let cfg = WanConfig::wan21_1_3b();
-    let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
-    println!("{}", be.name());
-    // The stock FastVideo download is a directory holding
-    // `diffusion_pytorch_model.safetensors`: the dense DMD weights, never
-    // trained for causal attention. A causal rollout on them degenerates
-    // (noise, then black) while still returning 0, so say so loudly. This
-    // stays a warning, not an error: a converted causal checkpoint can
-    // legitimately live in a directory too, and a researcher may want the
-    // degraded output on purpose.
-    let dense_download = (transformer.is_dir()
-        && transformer
-            .join("diffusion_pytorch_model.safetensors")
-            .exists())
-        || transformer
-            .file_name()
-            .is_some_and(|n| n == "diffusion_pytorch_model.safetensors");
-    if dense_download {
-        eprintln!(
-            "WARNING: --causal is running on the stock FastVideo dense DMD transformer \
-            (diffusion_pytorch_model.safetensors). Those weights were never trained for \
-            causal attention: the rollout degenerates to noise, then black, while still \
-            returning 0. Use a causally-trained checkpoint instead -- convert \
-            gdhe17/Self-Forcing checkpoints/self_forcing_dmd.pt (window) or \
-            xzxxntxdy/History-Forcing dmd/model.pt (memrope) with \
-            `python3 -I scripts/convert_self_forcing.py <model.pt> <out.safetensors>` \
-            and pass the output as --transformer."
-        );
-    }
-    let t0 = std::time::Instant::now();
-    let wsrc = SafetensorsDir::open(transformer)?;
-    let miss = missing(&wsrc, &wan_manifest(&cfg));
-    if !miss.is_empty() {
-        bail!(
-            "{} tensors missing from {}, e.g. {:?}",
-            miss.len(),
-            transformer.display(),
-            &miss[..miss.len().min(3)]
-        );
-    }
-    let tsrc = SafetensorsDir::open(tae)?;
-    let dit = WanDit::load_with(be, cfg.clone(), &wsrc, quant)?;
-    let taehv = TaeHv::load(be, tcfg, &tsrc)?;
-    let up = upscale.map(|(p, x)| upscale::load(be, p, x)).transpose()?;
-    be.sync();
-    println!("load {:.1}s", t0.elapsed().as_secs_f64());
-    let (lt, lh, lw) = g.latent_for(&cfg);
-    let bf = ccfg.block_frames;
-    let blocks = lt.div_ceil(bf);
-    println!(
-        "causal: {blocks} blocks of {bf} latent frames, cache {} (sink {}, {:?}), timesteps {:?}",
-        ccfg.cap_frames, ccfg.sink_frames, ccfg.memory, ccfg.timesteps
-    );
-    let t0 = std::time::Instant::now();
-    let prompt = dit.prepare_prompt(be, e);
-    let mut roll = CausalRollout::new(
-        be,
-        &dit,
-        ccfg,
-        (lh, lw),
-        ffn_chunk.unwrap_or(usize::MAX),
-        seed,
-    )?;
-    let mut st = taehv.state();
-    let mut y4m: Option<Y4m> = None;
-    let mut frames = 0;
-    let mut first_frame = None;
-    for b in 0..blocks {
-        let tb = std::time::Instant::now();
-        // The latent stays on the device: the decoder reads the block as is.
-        let x = roll.next_block(be, &prompt)?;
-        let chunk = taehv.launch_chunk_dev(be, &mut st, x, bf, lh, lw);
-        let den = tb.elapsed().as_secs_f64();
-        let packed = chunk.pack(be);
-        let (n, h, w) = chunk.dims();
-        let tu = std::time::Instant::now();
-        // The decoded block goes into the upscaler on the device; only the
-        // upscaled frames come back.
-        let (rgb, h, w) = match &up {
-            Some(up) => {
-                let s = up.output_scale();
-                (upscale::frames(be, up, &packed, n, h, w), h * s, w * s)
-            }
-            None => {
-                let raw = be.download_rgba8(&packed);
-                (
-                    longlive_core::backend::rgba_to_rgb(&raw[..n * h * w * 4]),
-                    h,
-                    w,
-                )
-            }
-        };
-        let up_s = if up.is_some() {
-            tu.elapsed().as_secs_f64()
-        } else {
-            0.0
-        };
-        let y = match y4m.as_mut() {
-            Some(y) => y,
-            None => y4m.insert(Y4m::create(out, w, h, 16)?),
-        };
-        y.frames(&rgb)?;
-        frames += n;
-        first_frame.get_or_insert(t0.elapsed().as_secs_f64());
-        println!(
-            "block {b}: denoise {den:.2}s  decode {:.2}s{}  {n} frames ({frames} total, {:.1} fps so far)",
-            tb.elapsed().as_secs_f64() - den - up_s,
-            if up.is_some() {
-                format!("  upscale {up_s:.2}s")
-            } else {
-                String::new()
-            },
-            frames as f64 / t0.elapsed().as_secs_f64()
-        );
-    }
-    let total = t0.elapsed().as_secs_f64();
-    println!(
-        "causal: {frames} frames in {total:.2}s ({:.1} fps, first frames at {:.2}s)",
-        frames as f64 / total,
-        first_frame.unwrap_or(0.0)
-    );
-    println!("wrote {}", out.display());
-    Ok(())
-}
-
 /// A YUV4MPEG2 file written frame by frame (see [`write_y4m`]).
-struct Y4m {
+pub(crate) struct Y4m {
     f: std::io::BufWriter<std::fs::File>,
     px: usize,
 }
 
 impl Y4m {
-    fn create(path: &Path, w: usize, h: usize, fps: u32) -> Result<Self> {
+    pub(crate) fn create(path: &Path, w: usize, h: usize, fps: u32) -> Result<Self> {
         use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
         writeln!(
@@ -997,7 +799,7 @@ impl Y4m {
     }
 
     /// Append frames given as packed RGB.
-    fn frames(&mut self, rgb: &[u8]) -> Result<()> {
+    pub(crate) fn frames(&mut self, rgb: &[u8]) -> Result<()> {
         use std::io::Write;
         let px = self.px;
         let mut planes = vec![0u8; 3 * px];
