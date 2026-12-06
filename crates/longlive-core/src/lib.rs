@@ -14,6 +14,7 @@ pub mod rng;
 pub mod rope;
 pub mod schedule;
 pub mod timestep;
+pub mod unipc;
 pub mod vsa;
 pub mod weights;
 
