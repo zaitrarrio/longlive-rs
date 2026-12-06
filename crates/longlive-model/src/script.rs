@@ -27,6 +27,11 @@ pub struct Shot {
     /// recaches the window under the new prompt, LongLive 2.0 just conditions
     /// the next blocks on it. Ignored for the first shot.
     pub cut: bool,
+    /// Characters / objects the shot shows (story scripts, MovieBench's
+    /// `Characters`): what the anchor memory matches shots on.
+    pub entities: Vec<String>,
+    /// The place the shot is set in, if named.
+    pub location: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -57,6 +62,8 @@ impl Script {
                 prompt: prompt.to_string(),
                 blocks: None,
                 cut: false,
+                entities: Vec::new(),
+                location: None,
             }],
             negative: None,
         }
@@ -96,6 +103,8 @@ impl Script {
                 prompt: prompt.to_string(),
                 blocks,
                 cut,
+                entities: Vec::new(),
+                location: None,
             });
         }
         if shots.is_empty() {

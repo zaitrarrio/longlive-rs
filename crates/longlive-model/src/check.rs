@@ -1399,7 +1399,7 @@ fn causal_longlive<B: Backend>(p: &mut Pair<'_, B>) {
             "tiny LongLive 2.0 I2V rollout, CFG 3 (latent)".into(),
             CausalConfig {
                 guidance_scale: 3.0,
-                ..v2
+                ..v2.clone()
             },
             &shots,
             true,
@@ -1446,6 +1446,71 @@ fn causal_longlive<B: Backend>(p: &mut Pair<'_, B>) {
         }
         p.record(name, gl, cl);
     }
+
+    // Anchor memory (Agentic LongLive's prefill): shot 0 in three blocks,
+    // then two cut shots, each after a reset cache refilled with the first
+    // full block and a remembered one. Both backends get the CPU's memory
+    // latents, so only the prefill path differs.
+    let mut g = CausalRollout::new(be, &gd, v2.clone(), (4, 6), 7, 21).unwrap();
+    let mut c = CausalRollout::new(cpu, &cd, v2, (4, 6), 7, 21).unwrap();
+    let (mut gl, mut cl): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+    let mut kept: Vec<(Vec<f32>, usize)> = Vec::new();
+    // (prompt, memory blocks as indices into `kept`, scene cut)
+    let plan: Vec<(usize, Vec<usize>, bool)> = vec![
+        (0, vec![], false),
+        (0, vec![], false),
+        (0, vec![], false),
+        (1, vec![0, 1], true),
+        (1, vec![], false),
+        (2, vec![0, 2], true),
+    ];
+    for (pi, mem, cut) in plan {
+        if !mem.is_empty() {
+            let gm: Vec<_> = mem
+                .iter()
+                .map(|&i| (kept[i].0.as_slice(), &gp[kept[i].1]))
+                .collect();
+            let cm: Vec<_> = mem
+                .iter()
+                .map(|&i| (kept[i].0.as_slice(), &cp[kept[i].1]))
+                .collect();
+            g.prefill(be, &gm, None).unwrap();
+            c.prefill(cpu, &cm, None).unwrap();
+        }
+        let nf = g.next_block_frames();
+        let n = cfg.in_channels * nf * 4 * 6;
+        let x = g
+            .next_block_with(
+                be,
+                &BlockInput {
+                    prompt: &gp[pi],
+                    negative: None,
+                    scene_cut: cut,
+                },
+            )
+            .unwrap();
+        gl.extend(&be.download(x)[..n]);
+        let x = c
+            .next_block_with(
+                cpu,
+                &BlockInput {
+                    prompt: &cp[pi],
+                    negative: None,
+                    scene_cut: cut,
+                },
+            )
+            .unwrap();
+        let z = cpu.download(x)[..n].to_vec();
+        cl.extend(&z);
+        if nf == 2 {
+            kept.push((z, pi));
+        }
+    }
+    p.record(
+        "tiny LongLive 2.0 rollout with anchor-memory prefills (latent)",
+        gl,
+        cl,
+    );
 }
 
 /// The tiny ×2 upscaler on two noise frames (raw network output, before the

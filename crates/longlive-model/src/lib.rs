@@ -5,6 +5,7 @@
 pub mod causal;
 pub mod check;
 pub mod dit;
+pub mod memory;
 pub mod pipeline;
 pub mod script;
 pub mod taehv;

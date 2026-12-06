@@ -67,6 +67,10 @@ fn run(scenario: &str, cap: usize, sink: usize, memory: Memory) {
                 cache.pin(start, nf);
                 continue;
             }
+            3 => {
+                cache.reset();
+                continue;
+            }
             _ => unreachable!(),
         }
         let rope = match memory {
@@ -145,4 +149,12 @@ fn multi_shot_pins_match_reference() {
 #[test]
 fn per_frame_timesteps_match_reference() {
     run("i2v", 6, 2, Memory::Window);
+}
+
+/// Agentic LongLive's memory: the cache reset, two memory blocks written
+/// clean at frames 0 and 2, then a cut shot after them at φ with its first
+/// chunk pinned.
+#[test]
+fn memory_prefill_matches_reference() {
+    run("memory", 6, 2, Memory::Window);
 }

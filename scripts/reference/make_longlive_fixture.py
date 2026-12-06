@@ -35,12 +35,19 @@ Scenarios (all on the 8×12 latent, 24 tokens per frame):
            2, scene cuts at chunks 2, 4, 6 (pins of 2 frames), φ = 1.5.
   i2v      2-frame blocks, cache 6, sink 2; the first block's frame 0 at
            t = 0 while frame 1 denoises.
+  memory   Agentic LongLive (`backends/longlive.py`: `write_block`,
+           `load_blocks`, `generate`): a 2-block shot, then the cache reset
+           and two memory blocks (the shot's first and last latents) written
+           clean at frames 0 and 2 under their texts, then a cut shot of three
+           blocks from frame 4 at RoPE offset φ = 1.5 with its first chunk
+           pinned (cache 6, global sink 2).
 
 Writes crates/longlive-model/tests/fixtures/longlive_tiny.safetensors: the
 weights, `input.context.{a,b}`, and per forward k of scenario s
 `{s}.{k}.x`, `{s}.{k}.v` (expected) and `{s}.{k}.meta` =
 [kind, start_frame, frames, prompt, rope_t0, t_frame0, t_rest] with kind 0 =
-block, 1 = recache, 2 = pin (start, frames = len; no x / v).
+block, 1 = recache, 2 = pin (start, frames = len; no x / v), 3 = reset (no
+x / v).
 """
 import math
 import pathlib
@@ -252,6 +259,15 @@ class Run:
         x = torch.cat([self.latents[f] for f in range(start, done)], dim=2)
         self.forward(1, x, [0.0] * n, prompt, start, start)
 
+    def reset(self):
+        for c in self.caches:
+            c.global_end = c.local_end = 0
+            c.pinned_start, c.pinned_len = -1, 0
+        self.record(3, 0, 0, "a", 0.0, 0.0, 0.0)
+
+    def memory_block(self, start, latent, prompt):
+        self.forward(0, latent, [0.0] * latent.shape[2], prompt, start, start)
+
     def pin(self, start, nf, sink_frames):
         ln = min(sink_frames, nf) * TPF
         for c in self.caches:
@@ -298,6 +314,20 @@ with torch.no_grad():
     r = Run("i2v", 6, 2, {"v2": True, "relative": False, "rope": rope})
     for b in range(4):
         r.block(2 * b, 2, "a", first_t0=(b == 0))
+
+    # memory: Agentic LongLive's sink prefill between shots.
+    r = Run("memory", 6, 2, {"v2": True, "relative": False, "rope": rope})
+    r.block(0, 2, "a")
+    r.block(2, 2, "a")
+    g = torch.cat([r.latents[0], r.latents[1]], dim=2)
+    m = torch.cat([r.latents[2], r.latents[3]], dim=2)
+    r.reset()
+    r.memory_block(0, g, "a")
+    r.memory_block(2, m, "a")
+    for j, start in enumerate((4, 6, 8)):
+        r.block(start, 2, "b", t0=start + 1.5)
+        if j == 0:
+            r.pin(start, 2, 2)
 
 sd = {k: v.detach().float().contiguous().clone() for k, v in dit.state_dict().items()}
 sd.update({k: v.detach().float().contiguous() for k, v in out.items()})

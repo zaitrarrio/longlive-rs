@@ -10,11 +10,12 @@ use longlive_core::{
     geometry::Geometry,
     lora::{Adapter, Merged},
     quant::WeightQuant,
-    weights::{SafetensorsDir, WeightSource, missing, tae_manifest, wan_manifest},
+    weights::{SafetensorsDir, Synthetic, WeightSource, missing, tae_manifest, wan_manifest},
 };
 use longlive_model::{
     causal::{BlockInput, CausalConfig, CausalRollout},
     dit::WanDit,
+    memory::{Anchor, AnchorBank, Recall},
     script::{SCENE_CUT_PREFIX, Script},
     taehv::TaeHv,
 };
@@ -88,6 +89,15 @@ impl Variant {
     }
 }
 
+/// Cross-shot memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum MemoryMode {
+    /// The rollout's own cache only (the release's behaviour).
+    None,
+    /// Anchor memory: `[global anchor, recalled anchor]` prefilled per cut.
+    Anchors,
+}
+
 #[derive(clap::Args)]
 pub struct LongArgs {
     #[arg(long, value_enum, default_value_t = crate::BackendKind::Auto)]
@@ -96,8 +106,8 @@ pub struct LongArgs {
     pub variant: Variant,
     /// The converted base generator (`scripts/convert_longlive.py`,
     /// `scripts/convert_self_forcing.py`): a safetensors file or directory.
-    #[arg(long)]
-    pub transformer: PathBuf,
+    #[arg(long, required_unless_present = "synthetic")]
+    pub transformer: Option<PathBuf>,
     /// An adapter merged into the DiT at load, `FILE[:STRENGTH]` (repeat to
     /// stack): LongLive's `lora.pt` converted with
     /// `scripts/convert_longlive.py --state generator_lora`.
@@ -105,8 +115,14 @@ pub struct LongArgs {
     pub loras: Vec<String>,
     /// TAEHV decoder: `taew2_1.safetensors` (Wan 2.1 variants) or
     /// `taew2_2.safetensors` (LongLive 2.0).
+    #[arg(long, required_unless_present = "synthetic")]
+    pub tae: Option<PathBuf>,
+    /// The variant's rollout on the tiny model (`WanConfig::tiny`, or
+    /// `tiny_wan22` for LongLive 2.0) with synthetic weights, a tiny TAEHV
+    /// and one deterministic embedding per block text: the whole CLI path
+    /// (scripts, stories, memory, the Y4M) without checkpoints.
     #[arg(long)]
-    pub tae: PathBuf,
+    pub synthetic: bool,
     #[arg(long)]
     pub width: Option<usize>,
     #[arg(long)]
@@ -122,6 +138,26 @@ pub struct LongArgs {
     /// blocks, `~ prompt` for a switch without a cut (see `script.rs`).
     #[arg(long)]
     pub script: Option<PathBuf>,
+    /// A structured story (JSON: character / location cards, shots with
+    /// lengths and cameras; see `story.rs`).
+    #[arg(long)]
+    pub story: Option<PathBuf>,
+    /// A MovieBench movie folder (`Annotation_Shot_Desc_*/<movie>/`): its
+    /// shot annotations in time order, each a cut of its own length.
+    #[arg(long)]
+    pub moviebench: Option<PathBuf>,
+    /// First MovieBench shot to render (in time order).
+    #[arg(long, default_value_t = 0)]
+    pub moviebench_first: usize,
+    /// MovieBench shots to render (all by default; --frames then follows them).
+    #[arg(long)]
+    pub moviebench_shots: Option<usize>,
+    /// Cross-shot memory (LongLive 2.0): `anchors` refills the cache before
+    /// every cut with the video's first block and the remembered block that
+    /// best matches the new shot's characters / location (else the previous
+    /// shot's last block), Agentic LongLive's memory prefill.
+    #[arg(long, value_enum, default_value_t = MemoryMode::None)]
+    pub memory: MemoryMode,
     /// Precomputed UMT5 embeddings instead of prompts, one file per shot.
     #[arg(long = "embeds")]
     pub embeds: Vec<PathBuf>,
@@ -239,16 +275,49 @@ pub fn open_dit_source(
     Ok(Box::new(Merged::new(base, adapters, &linear_modules(cfg))?))
 }
 
-/// The script from --script / --prompt / --embeds.
-fn script(a: &LongArgs) -> Result<Script> {
-    let mut s = match (&a.script, a.prompts.is_empty(), a.embeds.is_empty()) {
-        (Some(p), true, true) => Script::parse_text(
-            &std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
-        )
-        .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?,
-        (None, false, true) => Script::parse_text(&a.prompts.join("\n"))
-            .map_err(|e| anyhow::anyhow!("--prompt: {e}"))?,
-        (None, true, false) => Script {
+/// A deterministic stand-in for a text's UMT5 embedding (`--synthetic`).
+fn synthetic_embedding(text: &str, cfg: &WanConfig) -> Vec<f32> {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in text.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    longlive_core::rng::Rng::new(h).normal(cfg.text_len * cfg.text_dim)
+}
+
+/// The script from --script / --story / --moviebench / --prompt / --embeds.
+fn script(a: &LongArgs, fps: usize, block_frames: usize) -> Result<Script> {
+    let given = [
+        a.script.is_some(),
+        a.story.is_some(),
+        a.moviebench.is_some(),
+        !a.prompts.is_empty(),
+        !a.embeds.is_empty(),
+    ];
+    if given.iter().filter(|g| **g).count() != 1 {
+        bail!(
+            "give exactly one of --script, --story, --moviebench, --prompt (repeatable), \
+             --embeds (repeatable)"
+        );
+    }
+    let read =
+        |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+    let mut s = if let Some(p) = &a.script {
+        Script::parse_text(&read(p)?).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?
+    } else if let Some(p) = &a.story {
+        crate::story::parse_story(&read(p)?, fps, block_frames)
+            .with_context(|| p.display().to_string())?
+    } else if let Some(d) = &a.moviebench {
+        crate::story::parse_moviebench(
+            d,
+            fps,
+            block_frames,
+            a.moviebench_first,
+            a.moviebench_shots,
+        )?
+    } else if !a.prompts.is_empty() {
+        Script::parse_text(&a.prompts.join("\n")).map_err(|e| anyhow::anyhow!("--prompt: {e}"))?
+    } else {
+        Script {
             // Placeholder texts: one shot per embeddings file.
             shots: a
                 .embeds
@@ -257,18 +326,28 @@ fn script(a: &LongArgs) -> Result<Script> {
                     prompt: p.display().to_string(),
                     blocks: None,
                     cut: true,
+                    entities: Vec::new(),
+                    location: None,
                 })
                 .collect(),
             negative: None,
-        },
-        _ => bail!("give exactly one of --script, --prompt (repeatable), --embeds (repeatable)"),
+        }
     };
-    s.negative = a.negative_prompt.clone();
+    if a.negative_prompt.is_some() {
+        s.negative = a.negative_prompt.clone();
+    }
     Ok(s)
 }
 
 pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
-    let cfg = a.variant.model();
+    let cfg = if a.synthetic {
+        match a.variant {
+            Variant::Longlive2 => WanConfig::tiny_wan22(),
+            _ => WanConfig::tiny(),
+        }
+    } else {
+        a.variant.model()
+    };
     let mut ccfg = a.variant.rollout();
     if let Some(c) = a.cache_frames {
         ccfg.cap_frames = c;
@@ -279,28 +358,60 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
     if let Some(g) = a.guidance {
         ccfg.guidance_scale = g;
     }
-    let (dw, dh, df) = a.variant.default_shape();
+    let script = script(a, cfg.fps, ccfg.block_frames)?;
+    let (dw, dh, df) = if a.synthetic {
+        (96, 64, a.variant.default_shape().2)
+    } else {
+        a.variant.default_shape()
+    };
+    // A script whose every shot has a length sets the video's length.
+    let scripted = script
+        .shots
+        .iter()
+        .map(|s| s.blocks)
+        .sum::<Option<usize>>()
+        .map(|b| {
+            let first = if ccfg.independent_first_frame && a.image_latent.is_none() {
+                1
+            } else {
+                ccfg.block_frames
+            };
+            // b blocks: `first` latent frames, then b − 1 whole blocks.
+            4 * (first + (b.max(1) - 1) * ccfg.block_frames - 1) + 1
+        });
     let g = Geometry {
         width: a.width.unwrap_or(dw),
         height: a.height.unwrap_or(dh),
-        frames: a.frames.unwrap_or(df),
+        frames: a.frames.or(scripted).unwrap_or(df),
     };
     g.validate(&cfg)?;
-    let tcfg = TaeConfig::from_file_name(&a.tae.to_string_lossy())
-        .unwrap_or_else(|| a.variant.default_tae());
+    if a.memory == MemoryMode::Anchors && ccfg.switch_recache {
+        bail!(
+            "--memory anchors needs scene cuts (--variant longlive2); {:?} switches prompts",
+            a.variant
+        );
+    }
+    let tcfg = match &a.tae {
+        _ if a.synthetic => TaeConfig {
+            latent_channels: cfg.out_channels,
+            ..TaeConfig::tiny()
+        },
+        Some(t) => TaeConfig::from_file_name(&t.to_string_lossy())
+            .unwrap_or_else(|| a.variant.default_tae()),
+        None => bail!("--tae is required"),
+    };
     if tcfg.latent_channels != cfg.out_channels {
         bail!(
             "{} decodes {}-channel latents; {:?} makes {} (taew2_1 for Wan 2.1, taew2_2 for 2.2)",
-            a.tae.display(),
+            a.tae.as_deref().unwrap_or(Path::new("the TAE")).display(),
             tcfg.latent_channels,
             a.variant,
             cfg.out_channels
         );
     }
-    if ccfg.guidance_scale != 1.0 && a.negative_prompt.is_none() && a.embeds.is_empty() {
-        bail!("--guidance needs --negative-prompt");
+    if ccfg.guidance_scale != 1.0 && script.negative.is_none() && a.embeds.is_empty() {
+        bail!("--guidance needs --negative-prompt (or a story's \"negative\")");
     }
-    let script = script(a)?;
     let (lt, lh, lw) = g.latent_for(&cfg);
     // Blocks: the one-frame first block of T2V LongLive 2.0, then whole blocks.
     let first = if ccfg.independent_first_frame && a.image_latent.is_none() {
@@ -320,7 +431,12 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         }
     }
     let t0 = std::time::Instant::now();
-    let (embeds, negative): (Vec<Vec<f32>>, Option<Vec<f32>>) = if a.embeds.is_empty() {
+    let (embeds, negative): (Vec<Vec<f32>>, Option<Vec<f32>>) = if a.synthetic {
+        let fake = |t: &str| synthetic_embedding(t, &cfg);
+        let n =
+            (ccfg.guidance_scale != 1.0).then(|| fake(script.negative.as_deref().unwrap_or("")));
+        (texts.iter().map(|t| fake(t)).collect(), n)
+    } else if a.embeds.is_empty() {
         let (Some(tok), Some(te)) = (&a.tokenizer, &a.text_encoder) else {
             bail!("prompts need --text-encoder and --tokenizer (or give --embeds)");
         };
@@ -359,20 +475,29 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
     );
 
     let t0 = std::time::Instant::now();
-    let src = open_dit_source(&cfg, &a.transformer, &a.loras, a.variant.lora_alpha_rank())?;
-    let dit = WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?;
-    drop(src);
-    let tsrc = SafetensorsDir::open(&a.tae)?;
-    let miss = missing(&tsrc, &tae_manifest(&tcfg));
-    if !miss.is_empty() {
-        bail!(
-            "{} tensors missing from {}, e.g. {:?}",
-            miss.len(),
-            a.tae.display(),
-            &miss[..miss.len().min(3)]
-        );
-    }
-    let taehv = TaeHv::load(be, tcfg, &tsrc)?;
+    let (dit, taehv) = match (&a.transformer, &a.tae) {
+        _ if a.synthetic => (
+            WanDit::load_with(be, cfg.clone(), &Synthetic { seed: 1 }, a.weights)?,
+            TaeHv::load(be, tcfg, &Synthetic { seed: 2 })?,
+        ),
+        (Some(tr), Some(tae)) => {
+            let src = open_dit_source(&cfg, tr, &a.loras, a.variant.lora_alpha_rank())?;
+            let dit = WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?;
+            drop(src);
+            let tsrc = SafetensorsDir::open(tae)?;
+            let miss = missing(&tsrc, &tae_manifest(&tcfg));
+            if !miss.is_empty() {
+                bail!(
+                    "{} tensors missing from {}, e.g. {:?}",
+                    miss.len(),
+                    tae.display(),
+                    &miss[..miss.len().min(3)]
+                );
+            }
+            (dit, TaeHv::load(be, tcfg, &tsrc)?)
+        }
+        _ => bail!("--transformer and --tae are required without --synthetic"),
+    };
     let up = a
         .upscale
         .as_deref()
@@ -417,6 +542,7 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         roll.set_image(be, &z)?;
     }
     let fps = cfg.fps as u32;
+    let mut bank = AnchorBank::default();
     let mut st = taehv.state();
     let mut y4m: Option<crate::Y4m> = None;
     let (mut frames, mut first_frame) = (0, None);
@@ -430,6 +556,43 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
             roll.switch_prompt(be, &prompts[pi], neg.as_ref())?;
             println!("block {b}: shot {} (prompt switch, recache)", p.shot);
         }
+        // Anchor memory: refill the cache before every cut.
+        if p.cut && a.memory == MemoryMode::Anchors {
+            let shot = &script.shots[p.shot];
+            let mut mem: Vec<&Anchor> = Vec::new();
+            if let Some(g) = bank.global() {
+                mem.push(g);
+            }
+            let (m, why) = bank.recall(&shot.entities, shot.location.as_deref());
+            if let Some(m) = m.or(bank.last.as_ref())
+                && !mem
+                    .iter()
+                    .any(|g| std::ptr::eq(*g, m) || g.latent == m.latent)
+            {
+                mem.push(m);
+            }
+            let blocks: Vec<(&[f32], &longlive_model::dit::Prompt<B>)> = mem
+                .iter()
+                .map(|m| {
+                    let i = texts.iter().position(|t| *t == m.text).expect("encoded");
+                    (m.latent.as_slice(), &prompts[i])
+                })
+                .collect();
+            roll.prefill(be, &blocks, neg.as_ref())?;
+            println!(
+                "block {b}: memory [{}] ({})",
+                mem.iter()
+                    .map(|m| format!("shot {}", m.shot))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                match why {
+                    Recall::Interpolate { shot, score } => {
+                        format!("recalled shot {shot}, score {score}")
+                    }
+                    Recall::Extrapolate => "nothing matches: previous shot".into(),
+                }
+            );
+        }
         let nf = roll.next_block_frames();
         let x = roll.next_block_with(
             be,
@@ -439,6 +602,23 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
                 scene_cut: p.cut && !ccfg.switch_recache,
             },
         )?;
+        if a.memory == MemoryMode::Anchors && nf == ccfg.block_frames {
+            let n = cfg.out_channels * nf * lh * lw;
+            let mut latent = be.download(x);
+            latent.truncate(n);
+            let shot = &script.shots[p.shot];
+            let anchor = Anchor {
+                shot: p.shot,
+                latent,
+                text: p.text.clone(),
+                entities: shot.entities.clone(),
+                location: shot.location.clone(),
+            };
+            if bank.anchors.last().is_none_or(|l| l.shot != p.shot) {
+                bank.remember_first(anchor.clone());
+            }
+            bank.remember_last(anchor);
+        }
         let chunk = taehv.launch_chunk_dev(be, &mut st, x, nf, lh, lw);
         let den = tb.elapsed().as_secs_f64();
         let packed = chunk.pack(be);

@@ -421,6 +421,20 @@ impl<B: Backend> KvCache<B> {
         self.runs.clear();
     }
 
+    /// Empty the cache (Agentic LongLive's `reset_cache`): every slot, the
+    /// pin, MemRoPE's memory.
+    pub fn reset(&mut self) {
+        self.slot_frame.iter_mut().for_each(|f| *f = None);
+        self.pin = None;
+        self.last_start = None;
+        self.runs.clear();
+        self.block_frames = 0;
+        self.valid = 0;
+        self.block_slot = 0;
+        self.ema_ready = false;
+        self.rel_ranks = vec![None; self.cap];
+    }
+
     /// Latent frames currently cached, sorted.
     pub fn cached_frames(&self) -> Vec<usize> {
         let mut v: Vec<usize> = self.slot_frame.iter().filter_map(|f| *f).collect();
@@ -787,6 +801,9 @@ pub struct CausalRollout<'a, B: Backend> {
     next_frame: usize,
     blocks_done: usize,
     shot: usize,
+    /// Temporal RoPE offset of the current shot (`rope_temporal_offset`):
+    /// `shot · φ` in one rollout, φ after a memory prefill.
+    rope_offset: f64,
     /// The I2V image latent, `[C, h, w]` (normalised).
     image: Option<B::Buf>,
     /// The last `cap` clean latent frames, `[C, h, w]` each, for a recache.
@@ -886,6 +903,7 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
             next_frame: 0,
             blocks_done: 0,
             shot: 0,
+            rope_offset: 0.0,
             image: None,
             history: Vec::new(),
             latent_hw,
@@ -967,8 +985,7 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
     fn rope(&self, be: &B, start: usize, frames: usize) -> (B::Buf, B::Buf) {
         let c = &self.dit.cfg;
         let (lh, lw) = self.latent_hw;
-        let t0 = self.cache.query_frame(start) as f64
-            + self.shot as f64 * self.cfg.shot_rope_offset as f64;
+        let t0 = self.cache.query_frame(start) as f64 + self.rope_offset;
         let rope = rope_table_at(c, (frames, lh / c.patch, lw / c.patch), t0);
         (be.upload_table(&rope.cos), be.upload_table(&rope.sin))
     }
@@ -1047,6 +1064,7 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
         let scene_cut = input.scene_cut && self.blocks_done > 0;
         if scene_cut && self.cfg.shot_rope_offset != 0.0 {
             self.shot += 1;
+            self.rope_offset += self.cfg.shot_rope_offset as f64;
         }
         self.cache.begin_block(be, start, nf)?;
         if let Some(neg) = self.neg.as_mut() {
@@ -1162,6 +1180,88 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
             }
             self.history.push((start + j, buf));
         }
+    }
+
+    /// Start a new shot from memory (Agentic LongLive's `load_blocks` after
+    /// `write_block`): the cache is emptied, then each memory block
+    /// (`[C, block_frames, h, w]` clean latent, its text) is written at frame
+    /// `j · block_frames`, at t = 0 with RoPE offset 0, attending to the
+    /// blocks before it. The next block starts right after them; give it
+    /// `scene_cut` to add the shot gap φ and pin its first chunk, as the
+    /// release does after a prefill. The first memory block falls in the
+    /// global sink when `sink_frames ≤ block_frames`.
+    pub fn prefill(
+        &mut self,
+        be: &B,
+        blocks: &[(&[f32], &Prompt<B>)],
+        negative: Option<&Prompt<B>>,
+    ) -> Result<()> {
+        let c = &self.dit.cfg;
+        let (lh, lw) = self.latent_hw;
+        let f = self.cfg.block_frames;
+        let n = c.in_channels * f * lh * lw;
+        if (blocks.len() + 1) * f > self.cfg.cap_frames {
+            return Err(Error::Geometry(format!(
+                "{} memory blocks and the next block do not fit a {}-frame cache",
+                blocks.len(),
+                self.cfg.cap_frames
+            )));
+        }
+        if self.cfg.guidance_scale != 1.0 && negative.is_none() {
+            return Err(Error::Geometry(
+                "a CFG prefill needs the negative prompt".into(),
+            ));
+        }
+        self.cache.reset();
+        if let Some(neg) = self.neg.as_mut() {
+            neg.reset();
+        }
+        self.rope_offset = 0.0;
+        self.history.clear();
+        for (j, (latent, prompt)) in blocks.iter().enumerate() {
+            if latent.len() != n {
+                return Err(Error::Geometry(format!(
+                    "memory block {j} has {} values, expected {n}",
+                    latent.len()
+                )));
+            }
+            let start = j * f;
+            be.write(&self.x, latent);
+            self.cache.begin_block(be, start, f)?;
+            if let Some(neg) = self.neg.as_mut() {
+                neg.begin_block(be, start, f)?;
+            }
+            let (cos, sin) = self.rope(be, start, f);
+            self.workspace(be, f);
+            let ws = &self.ws[&f];
+            self.dit.forward_causal(
+                be,
+                ws,
+                &self.x,
+                &self.clean_mods,
+                prompt,
+                &self.v,
+                (&cos, &sin),
+                &self.cache,
+            );
+            if let (Some(neg), Some(np)) = (&self.neg, negative) {
+                self.dit.forward_causal(
+                    be,
+                    ws,
+                    &self.x,
+                    &self.clean_mods,
+                    np,
+                    &self.v_neg,
+                    (&cos, &sin),
+                    neg,
+                );
+            }
+            self.remember(be, start, f);
+        }
+        self.next_frame = blocks.len() * f;
+        // A prefilled cache counts as a started video: the next block may cut.
+        self.blocks_done = self.blocks_done.max(1);
+        Ok(())
     }
 
     /// Switch prompts between blocks (LongLive 1.0's interactive mode,

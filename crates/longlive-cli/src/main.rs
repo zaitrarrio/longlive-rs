@@ -22,6 +22,7 @@ mod gallery;
 mod long;
 mod plug;
 mod serve;
+mod story;
 mod upscale;
 mod worker;
 
