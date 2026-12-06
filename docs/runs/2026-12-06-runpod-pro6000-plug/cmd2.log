@@ -1,0 +1,141 @@
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 4.1s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 19.5s
+wrote /root/lat/p5-fewstep.safetensors
+total 7.59s  denoise 6.89s (["1.71", "1.72", "1.72", "1.73"])  decode 0.33s
+wrote p5-fewstep.y4m (125 frames 1280x704)
+p5-fewstep exit 0 wall 37 s
+uploaded p5-fewstep 4841709
+uploaded lat/p5-fewstep.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.8s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+lora plug/wan22-ti2v-5b-cfg.safetensors ×0.5: 300 modules
+load 19.6s
+wrote /root/lat/p5-fewstep-cfg05.safetensors
+total 7.57s  denoise 6.89s (["1.71", "1.72", "1.73", "1.73"])  decode 0.33s
+wrote p5-fewstep-cfg05.y4m (125 frames 1280x704)
+p5-fewstep-cfg05 exit 0 wall 34 s
+uploaded p5-fewstep-cfg05 4947756
+uploaded lat/p5-fewstep-cfg05.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.8s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+lora plug/wan22-ti2v-5b-cfg.safetensors ×1: 300 modules
+load 17.2s
+wrote /root/lat/p5-fewstep-cfg10.safetensors
+total 7.57s  denoise 6.90s (["1.72", "1.72", "1.73", "1.73"])  decode 0.33s
+wrote p5-fewstep-cfg10.y4m (125 frames 1280x704)
+p5-fewstep-cfg10 exit 0 wall 32 s
+uploaded p5-fewstep-cfg10 5010371
+uploaded lat/p5-fewstep-cfg10.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.8s
+lora plug/wan22-ti2v-5b-cfg.safetensors ×1: 300 modules
+load 14.8s
+wrote /root/lat/p5-cfg-50.safetensors
+total 90.05s  denoise 87.62s (["1.71", "1.72", "1.73", "1.73", "1.73", "1.73", "1.74", "1.74", "1.74", "1.74", "1.74", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76"])  decode 0.33s
+wrote p5-cfg-50.y4m (125 frames 1280x704)
+p5-cfg-50 exit 0 wall 112 s
+uploaded p5-cfg-50 4218636
+uploaded lat/p5-cfg-50.safetensors
+note: no adapter given: the downstream model runs as is at 50 steps
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.7s
+load 12.7s
+wrote /root/lat/p5-base-g1-50.safetensors
+total 90.20s  denoise 87.75s (["1.72", "1.73", "1.74", "1.74", "1.74", "1.74", "1.74", "1.74", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.75", "1.76", "1.75", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76", "1.76"])  decode 0.34s
+wrote p5-base-g1-50.y4m (125 frames 1280x704)
+p5-base-g1-50 exit 0 wall 110 s
+uploaded p5-base-g1-50 3787305
+uploaded lat/p5-base-g1-50.safetensors
+note: no adapter given: the downstream model runs as is at 50 steps
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 15.8s
+load 14.6s
+wrote /root/lat/p5-base-g5-50.safetensors
+total 178.40s  denoise 175.97s (["3.45", "3.46", "3.47", "3.48", "3.49", "3.49", "3.50", "3.50", "3.51", "3.51", "3.51", "3.52", "3.52", "3.52", "3.52", "3.52", "3.52", "3.52", "3.52", "3.52", "3.52", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53", "3.53"])  decode 0.34s
+wrote p5-base-g5-50.y4m (125 frames 1280x704)
+p5-base-g5-50 exit 0 wall 212 s
+uploaded p5-base-g5-50 4358763
+uploaded lat/p5-base-g5-50.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.9s
+lora plug/wan21-t2v-14b-few-step.safetensors ×1: 400 modules
+load 66.4s
+wrote /root/lat/p14-fewstep.safetensors
+total 21.82s  denoise 20.96s (["5.20", "5.24", "5.25", "5.27"])  decode 0.29s
+wrote p14-fewstep.y4m (81 frames 832x480)
+p14-fewstep exit 0 wall 95 s
+uploaded p14-fewstep 2713027
+uploaded lat/p14-fewstep.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.9s
+lora plug/wan21-t2v-14b-few-step.safetensors ×1: 400 modules
+lora plug/wan21-t2v-14b-cfg.safetensors ×0.5: 400 modules
+load 61.9s
+wrote /root/lat/p14-fewstep-cfg05.safetensors
+total 21.78s  denoise 20.92s (["5.19", "5.22", "5.24", "5.26"])  decode 0.29s
+wrote p14-fewstep-cfg05.y4m (81 frames 832x480)
+p14-fewstep-cfg05 exit 0 wall 90 s
+uploaded p14-fewstep-cfg05 2547325
+uploaded lat/p14-fewstep-cfg05.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.8s
+lora plug/wan21-t2v-14b-few-step.safetensors ×1: 400 modules
+lora plug/wan21-t2v-14b-cfg.safetensors ×1: 400 modules
+load 64.0s
+wrote /root/lat/p14-fewstep-cfg10.safetensors
+total 21.82s  denoise 20.95s (["5.20", "5.23", "5.25", "5.27"])  decode 0.30s
+wrote p14-fewstep-cfg10.y4m (81 frames 832x480)
+p14-fewstep-cfg10 exit 0 wall 93 s
+uploaded p14-fewstep-cfg10 2499571
+uploaded lat/p14-fewstep-cfg10.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.9s
+lora plug/wan21-t2v-14b-cfg.safetensors ×1: 400 modules
+load 51.9s
+wrote /root/lat/p14-cfg-50.safetensors
+total 271.85s  denoise 266.06s (["5.19", "5.22", "5.25", "5.27", "5.29", "5.30", "5.30", "5.31", "5.32", "5.32", "5.31", "5.32", "5.32", "5.32", "5.32", "5.33", "5.34", "5.34", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.34", "5.34", "5.34", "5.34", "5.34", "5.33", "5.34", "5.34", "5.33", "5.33", "5.34", "5.33", "5.34", "5.33", "5.33", "5.34", "5.34", "5.34", "5.33", "5.33", "5.33", "5.33", "5.33"])  decode 0.29s
+wrote p14-cfg-50.y4m (81 frames 832x480)
+p14-cfg-50 exit 0 wall 330 s
+uploaded p14-cfg-50 1907572
+uploaded lat/p14-cfg-50.safetensors
+note: no adapter given: the downstream model runs as is at 50 steps
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.9s
+load 45.5s
+wrote /root/lat/p14-base-g1-50.safetensors
+total 271.64s  denoise 265.71s (["5.19", "5.22", "5.24", "5.26", "5.27", "5.29", "5.29", "5.30", "5.31", "5.31", "5.31", "5.31", "5.31", "5.32", "5.32", "5.32", "5.32", "5.32", "5.33", "5.32", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.33", "5.32", "5.32"])  decode 0.29s
+wrote p14-base-g1-50.y4m (81 frames 832x480)
+p14-base-g1-50 exit 0 wall 324 s
+uploaded p14-base-g1-50 2615125
+uploaded lat/p14-base-g1-50.safetensors
+note: no adapter given: the downstream model runs as is at 50 steps
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 15.6s
+load 47.5s
+wrote /root/lat/p14-base-g5-50.safetensors
+total 538.22s  denoise 532.32s (["10.40", "10.50", "10.56", "10.59", "10.62", "10.63", "10.63", "10.64", "10.65", "10.66", "10.66", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.67", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.66", "10.65", "10.65", "10.65", "10.65", "10.65", "10.65", "10.65", "10.65", "10.65", "10.65"])  decode 0.30s
+wrote p14-base-g5-50.y4m (81 frames 832x480)
+p14-base-g5-50 exit 0 wall 604 s
+uploaded p14-base-g5-50 1985086
+uploaded lat/p14-base-g5-50.safetensors
+p5 gap ratio cfg-50 / base-g1-50 = 0.8900  (closure 11.0 %)
+  base-g1-50     vs teacher: rel 0.6744 cos 0.73943 psnr 22.06
+  cfg-50         vs teacher: rel 0.6002 cos 0.80006 psnr 23.08
+  fewstep        vs teacher: rel 1.1349 cos 0.19472 psnr 17.54
+  fewstep-cfg05  vs teacher: rel 1.1190 cos 0.21832 psnr 17.67
+  fewstep-cfg10  vs teacher: rel 1.1044 cos 0.23732 psnr 17.78
+p14 gap ratio cfg-50 / base-g1-50 = 0.6866  (closure 31.3 %)
+  base-g1-50     vs teacher: rel 0.8139 cos 0.58190 psnr 19.56
+  cfg-50         vs teacher: rel 0.5589 cos 0.84081 psnr 22.83
+  fewstep        vs teacher: rel 1.0762 cos 0.41161 psnr 17.14
+  fewstep-cfg05  vs teacher: rel 1.1421 cos 0.39092 psnr 16.62
+  fewstep-cfg10  vs teacher: rel 1.2089 cos 0.36013 psnr 16.13
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         300G  153G  148G  51% /
+exit 0
+

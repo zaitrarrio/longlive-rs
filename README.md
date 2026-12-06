@@ -12,7 +12,7 @@ Real-ESRGAN decode), in the layout of h3-rs.
 | **LongLive 1.0** (Wan2.1-T2V-1.3B + rank-256 LoRA) | 3-frame blocks, 12-frame K/V window with a 3-frame sink, 4 DMD steps; interactive prompt switches with KV recache | `long --variant longlive` |
 | LongLive 1.0 Infinity-RoPE | keys rotated at their rank in the cache, so no position grows with the video | `long --variant longlive-infinity` |
 | **LongLive 2.0** (Wan2.2-TI2V-5B + rank-128 LoRA) | 1280×704, 8-frame blocks, 32-frame window, 4 UniPC steps; multi-shot scene cuts with pinned shot sinks and a RoPE gap per shot; I2V; CFG | `long --variant longlive2` |
-| **LongLive-Plug** | few-step + distilled-CFG adapters merged into a dense Wan DiT (Wan2.1-14B, Wan2.2-TI2V-5B, 1.3B), 4 UniPC steps | `plug` |
+| **LongLive-Plug** | few-step + distilled-CFG adapters merged into a dense Wan DiT (Wan2.1-14B, Wan2.2-TI2V-5B; no 1.3B adapters are published), 4 UniPC steps | `plug` |
 | Agentic LongLive memory | memory blocks written clean into the cache before a shot | `long --memory anchors` |
 | Self-Forcing, History Forcing (MemRoPE) | the causal bases LongLive builds on | `long --variant self-forcing \| history-forcing` |
 
@@ -51,6 +51,15 @@ release's own PyTorch pipeline on the same noise and prompt embeddings:
   about as far as our own runs drift when only the prompt-embedding rounding
   changes;
 - the decoded clips are the release's scene frame for frame.
+
+Round 3 (`docs/runs/2026-12-06-runpod-pro6000-plug`) runs Plug's CFG adapter
+on its own (50 steps, one forward per step). On both Wan families it lands
+between the base model at guidance 1 and the guidance-5 teacher it was
+distilled from, nearer the teacher. On the 14B its latent sits 31 % closer
+to the teacher than the base's (the model card reports 23 % over its held-out
+prompts), and the 5B run agrees with the release's own at cosine 0.985. The
+round also sweeps the CFG weight on the 4-step recipe: it acts like a guidance
+scale, and the release's 0.5 is a middle setting.
 
 ## Use
 

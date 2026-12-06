@@ -28,8 +28,14 @@ State and invariants only; the reasoning is in `docs/design.md`.
   History Forcing (60 s, MemRoPE), Plug on Wan2.1-14B (few-step alone and
   with CFG ×0.5) and `--moviebench` (8 American Beauty shots: runs, but the
   cuts from the office set to the exteriors do not take, with or without
-  memory). Not yet run on real weights: Plug on Wan2.1-1.3B. Neither
-  backend has run on AMD / Apple.
+  memory); and (`docs/runs/2026-12-06-runpod-pro6000-plug`) Plug's CFG
+  adapter alone (50 steps, guidance 1: between the base at guidance 1 and
+  the guidance-5 teacher, gap ratio 0.69 on the 14B against the card's
+  0.77, 0.89 on the 5B; the release's own run at cosine 0.985) and the CFG
+  weight 0 / 0.5 / 1.0 on the 4-step recipe (acts like a guidance scale;
+  the 14B clips byte-identical across pods). Plug on Wan2.1-1.3B cannot
+  run: no 1.3B adapters are published. Neither backend has run on AMD /
+  Apple.
 - No speed claim without a measurement on named hardware (card, driver,
   power limit) recorded under `docs/runs/`. RTX PRO 6000 Server Edition
   (600 W, 595.112.07), CUDA, bf16 activations, TAEHV decode inside the
@@ -38,8 +44,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   LongLive 2.0 1280×704 at 12.9–13.2 fps (509 frames in 38.9 s, 2.25 s
   denoise + 0.34 s decode per 32-frame block); Plug Wan2.2-5B 125 frames
   at 1280×704 denoised in 6.9 s (4 × 1.73 s); Plug Wan2.1-14B 81 frames at
-  832×480 in 20.9 s (4 × 5.2 s); History Forcing 832×480 at 19.7 fps (957
-  frames in 48.6 s); LongLive 2.0 I2V 12.9 fps. WebGPU on the same card:
+  832×480 in 20.9 s (4 × 5.2 s), 50 steps 266 s (5.3 s a step; real CFG
+  10.6 s), Wan2.2-5B 50 steps 87.6 s (1.75 s; real CFG 3.52 s); History
+  Forcing 832×480 at 19.7 fps (957 frames in 48.6 s); LongLive 2.0 I2V 12.9 fps. WebGPU on the same card:
   LongLive 2.0 ~12× slower than CUDA. The kernel numbers in
   `docs/design.md` are fastwan-rs's, not LongLive's.
 - Variants (`longlive long --variant`, presets in `CausalConfig`):
@@ -101,8 +108,8 @@ State and invariants only; the reasoning is in `docs/design.md`.
   when shot 0 wins; else the latest block). Anchors are latents (~5 MB a
   block at 704p), never K/V (~2.6 GB a block).
 - LongLive-Plug (`longlive plug`): a dense Wan DiT (Wan2.1-14B, Wan2.2-TI2V-
-  5B, Wan2.1-1.3B) with `W += 1.0·ΔW_few + 0.5·ΔW_cfg`, ΔW = (alpha / r)·B·A,
-  UniPC 4 steps at shift 5 after a shift-1 scheduler, guidance 1. The merge
+  5B; Wan2.1-1.3B has no published adapters) with `W += 1.0·ΔW_few +
+  0.5·ΔW_cfg`, ΔW = (alpha / r)·B·A, UniPC 4 steps at shift 5 after a shift-1 scheduler, guidance 1. The merge
   matches Plug's `merge_lora.py` (`crates/longlive-core/tests/plug_merge.rs`).
 - UniPC (`Sampler::UniPc`, order 2, bh2, a fresh scheduler per block) is
   held to the release's `FlowUniPCMultistepScheduler`
