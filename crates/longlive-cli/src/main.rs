@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 mod gallery;
 mod long;
+mod plug;
 mod serve;
 mod upscale;
 mod worker;
@@ -256,6 +257,9 @@ enum Cmd {
     /// Causal rollout of any length, streamed to --out block by block:
     /// LongLive 1.0 / 2.0, Self-Forcing, History Forcing.
     Long(Box<long::LongArgs>),
+    /// LongLive-Plug: few-step + CFG adapters merged into a dense Wan DiT
+    /// (Wan2.1-14B or Wan2.2-TI2V-5B families), 4 UniPC steps.
+    Plug(Box<plug::PlugArgs>),
     /// RunPod serverless worker: take jobs (`{"args": [...], "uploads": {...}}`),
     /// run `longlive <args>` for each, PUT the named outputs, post the result.
     Worker {
@@ -547,6 +551,7 @@ fn main() -> Result<()> {
                 upscale.as_deref().map(|p| (p, upscale_x as usize))
             )?)
         }
+        Cmd::Plug(args) => with_backend!(args.backend, |be| plug::run(&be, &args))?,
         Cmd::Long(args) => with_backend!(args.backend, |be| long::run(&be, &args))?,
         Cmd::Worker {
             test_input,

@@ -134,11 +134,7 @@ def main(src, dst, prefer=("generator_ema", "generator", "model", "state_dict"),
     for k, v in state.items():
         # PEFT LoRA keys (`<module>.lora_A.default.weight`) keep the plain
         # `<module>.lora_A.weight` form; the module part is renamed below.
-        nk = k.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
-        for old, new in RENAMES:
-            if old in nk:
-                nk = nk.replace(old, new)
-        out[nk] = v
+        out[rename(k)] = v
     header, off = {"__metadata__": {"source": src.rsplit("/", 1)[-1], "license": license}}, 0
     names = sorted(out)
     for k in names:
@@ -166,5 +162,67 @@ def main(src, dst, prefer=("generator_ema", "generator", "model", "state_dict"),
         print(" ", k, header[k]["shape"], header[k]["dtype"])
 
 
+def rename(k):
+    """One native Wan (or PEFT LoRA) key in Diffusers form."""
+    nk = k.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
+    for old, new in RENAMES:
+        if old in nk:
+            nk = nk.replace(old, new)
+    return nk
+
+
+def strip_prefixes(keys):
+    """The common wrapper prefix of `keys` (repeatedly), as `{old: new}`."""
+    m = {k: k for k in keys}
+    changed = True
+    while changed:
+        changed = False
+        for p in PREFIXES:
+            if m and all(v.startswith(p) for v in m.values()):
+                m = {k: v[len(p):] for k, v in m.items()}
+                changed = True
+                break
+    return m
+
+
+def convert_safetensors(srcs, dst, license=None):
+    """Native-named safetensors shards (or a PEFT adapter) -> one Diffusers-named
+    file, bytes copied as they are (no torch)."""
+    tensors = []
+    for src in srcs:
+        with open(src, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(n))
+        header.pop("__metadata__", None)
+        for k, v in header.items():
+            tensors.append((k, v, src, 8 + n))
+    names = strip_prefixes([t[0] for t in tensors])
+    out_header = {"__metadata__": {"source": ",".join(s.rsplit("/", 1)[-1] for s in srcs)}}
+    if license:
+        out_header["__metadata__"]["license"] = license
+    off, order = 0, []
+    for k, v, src, base in sorted(tensors, key=lambda t: rename(names[t[0]])):
+        nk = rename(names[k])
+        if nk in out_header:
+            raise SystemExit(f"two tensors map to {nk}")
+        a, b = v["data_offsets"]
+        out_header[nk] = {"dtype": v["dtype"], "shape": v["shape"], "data_offsets": [off, off + b - a]}
+        order.append((src, base + a, b - a))
+        off += b - a
+    h = json.dumps(out_header, separators=(",", ":")).encode()
+    h += b" " * (-len(h) % 8)
+    with open(dst, "wb") as f:
+        f.write(struct.pack("<Q", len(h)) + h)
+        for src, start, length in order:
+            with open(src, "rb") as s:
+                s.seek(start)
+                f.write(s.read(length))
+    print(f"wrote {dst}: {len(order)} tensors, {off / 1e9:.2f} GB")
+
+
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    if sys.argv[1].endswith(".safetensors"):
+        # convert_self_forcing.py IN.safetensors [IN2.safetensors ...] OUT.safetensors
+        convert_safetensors(sys.argv[1:-1], sys.argv[-1])
+    else:
+        main(*sys.argv[1:3])

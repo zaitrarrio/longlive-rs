@@ -1,4 +1,4 @@
-//! Prompt embeddings → DMD denoise → TAEHV decode → RGB frames.
+//! Prompt embeddings → DMD or UniPC denoise → TAEHV decode → RGB frames.
 
 use crate::{dit::WanDit, taehv::TaeHv};
 use longlive_core::{
@@ -127,6 +127,88 @@ impl<B: Backend> Pipeline<B> {
                 total: mods.len(),
                 secs: t0.elapsed().as_secs_f64(),
             });
+        }
+        Ok(be.download(&x))
+    }
+
+    /// The full-sequence UniPC denoise of LongLive-Plug's `inference.py`:
+    /// `steps` sigmas shifted by `shift` (FlowUniPCMultistepScheduler, order
+    /// 2, bh2), CFG `u + s(c − u)` against `negative` when `guidance ≠ 1`
+    /// (the released recipe merges the CFG LoRA instead and runs at 1).
+    /// [`Pipeline::schedule`] (DMD) is not used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_unipc(
+        &self,
+        be: &B,
+        embeds: &[f32],
+        negative: Option<&[f32]>,
+        steps: usize,
+        shift: f64,
+        guidance: f32,
+        opt: &Options,
+        t: &mut Timings,
+        on: &mut dyn FnMut(Event<'_>),
+    ) -> Result<Vec<f32>> {
+        use longlive_core::unipc::{UniPc, UniPcSchedule};
+        let cfg = &self.dit.cfg;
+        opt.geometry.validate(cfg)?;
+        let n = opt.geometry.latent_len(cfg);
+        let cfg_on = guidance != 1.0;
+        if cfg_on && negative.is_none() {
+            return Err(longlive_core::Error::Geometry(
+                "CFG needs a negative prompt".into(),
+            ));
+        }
+        let mut rng = Rng::new(opt.seed);
+        let t0 = Instant::now();
+        let prompt = self.dit.prepare_prompt(be, embeds);
+        let neg = negative
+            .filter(|_| cfg_on)
+            .map(|e| self.dit.prepare_prompt(be, e));
+        let sched = UniPcSchedule::new(steps, shift);
+        let mods: Vec<_> = sched
+            .timesteps
+            .iter()
+            .map(|&ts| self.dit.step_mods(be, ts))
+            .collect();
+        let ws = self.dit.workspace(
+            be,
+            opt.geometry.latent_for(cfg),
+            opt.ffn_chunk,
+            opt.attention,
+        );
+        let mut u = UniPc::new(be, sched, n);
+        be.sync();
+        t.prompt_s = t0.elapsed().as_secs_f64();
+        on(Event::Prepared { secs: t.prompt_s });
+
+        let x = be.upload(&rng.normal(n));
+        let v = be.alloc(n);
+        let (vn, mix) = if cfg_on {
+            (be.alloc(n), be.alloc(n))
+        } else {
+            (be.alloc(1), be.alloc(1))
+        };
+        let mut i = 0;
+        while !u.done() {
+            let t0 = Instant::now();
+            self.dit.forward(be, &ws, &x, &mods[i], &prompt, &v);
+            let flow = if let Some(np) = &neg {
+                self.dit.forward(be, &ws, &x, &mods[i], np, &vn);
+                be.lincomb(&mix, &[(1.0 - guidance, &vn), (guidance, &v)], n);
+                &mix
+            } else {
+                &v
+            };
+            u.step_n(be, flow, &x, n);
+            be.sync();
+            t.steps_s.push(t0.elapsed().as_secs_f64());
+            on(Event::Step {
+                index: i,
+                total: mods.len(),
+                secs: t0.elapsed().as_secs_f64(),
+            });
+            i += 1;
         }
         Ok(be.download(&x))
     }

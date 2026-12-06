@@ -182,6 +182,25 @@ pub fn parse_lora(spec: &str) -> Result<(PathBuf, f32)> {
     Ok((PathBuf::from(spec), 1.0))
 }
 
+/// `lora_alpha` / `r` from a PEFT `adapter_config.json` beside the adapter
+/// (LongLive-Plug's `adapter_model.safetensors`), if there is one.
+pub fn peft_alpha_rank(adapter: &Path) -> Result<Option<(f32, usize)>> {
+    let Some(cfg) = adapter.parent().map(|d| d.join("adapter_config.json")) else {
+        return Ok(None);
+    };
+    if !cfg.is_file() {
+        return Ok(None);
+    }
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg)?)
+        .with_context(|| format!("parsing {}", cfg.display()))?;
+    let alpha = v.get("lora_alpha").and_then(|x| x.as_f64());
+    let r = v.get("r").and_then(|x| x.as_u64());
+    Ok(match (alpha, r) {
+        (Some(a), Some(r)) if r > 0 => Some((a as f32, r as usize)),
+        _ => None,
+    })
+}
+
 /// The base checkpoint with every adapter merged.
 pub fn open_dit_source(
     cfg: &WanConfig,
@@ -207,12 +226,8 @@ pub fn open_dit_source(
         .iter()
         .map(|spec| {
             let (path, strength) = parse_lora(spec)?;
-            let a = Adapter::open(
-                &path,
-                alpha_rank.map(|x| x.0),
-                alpha_rank.map(|x| x.1),
-                strength,
-            )?;
+            let ar = peft_alpha_rank(&path)?.or(alpha_rank);
+            let a = Adapter::open(&path, ar.map(|x| x.0), ar.map(|x| x.1), strength)?;
             println!(
                 "lora {} ×{strength}: {} modules",
                 path.display(),

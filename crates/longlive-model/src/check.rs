@@ -1054,6 +1054,36 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
     let gl = gp.denoise(be, &embeds, &opt, &mut t1).unwrap();
     let cl = cp.denoise(cpu, &embeds, &opt, &mut t2).unwrap();
     p.record("tiny DiT, 3 DMD steps (latent)", gl.clone(), cl.clone());
+    // LongLive-Plug's dense sampler: 4 UniPC steps at shift 5, CFG 3.
+    let neg = Rng::new(6).normal(cfg.text_len * cfg.text_dim);
+    let (mut t3, mut t4) = (Timings::default(), Timings::default());
+    let gu = gp
+        .denoise_unipc(
+            be,
+            &embeds,
+            Some(&neg),
+            4,
+            5.0,
+            3.0,
+            &opt,
+            &mut t3,
+            &mut |_| {},
+        )
+        .unwrap();
+    let cu = cp
+        .denoise_unipc(
+            cpu,
+            &embeds,
+            Some(&neg),
+            4,
+            5.0,
+            3.0,
+            &opt,
+            &mut t4,
+            &mut |_| {},
+        )
+        .unwrap();
+    p.record("tiny DiT, 4 UniPC steps, CFG 3 (latent)", gu, cu);
     // Decode the *same* latent on both (float frames, not 8-bit: a one-level
     // rounding flip is not an error), so decoder error is not compounded.
     let (lt, lh, lw) = g.latent_for(&cfg);
