@@ -2,11 +2,133 @@
 
 ## Scope
 
+LongLive (NVlabs) is a family of causal, few-step Wan generators that make
+video of any length as a stream of blocks: each block of latent frames is
+denoised in a few steps while attending to a bounded K/V cache of the clean
+frames before it. longlive-rs runs that family:
+
+- **LongLive 1.0**: Wan2.1-T2V-1.3B, the Self-Forcing rollout (3-frame
+  blocks, 4 DMD steps) with a 12-frame window and a 3-frame global sink;
+  interactive prompt switches recache the window under the new prompt.
+  Its Infinity-RoPE variant stores keys unrotated and rotates them at their
+  rank in the cache, so no position grows with the video.
+- **LongLive 2.0**: Wan2.2-TI2V-5B (48-channel latents, 16× VAE), 8-frame
+  blocks over a 32-frame window, 4 UniPC steps per block, multi-shot: a
+  scene cut prefixes the text, pins the shot's first block as a sink and
+  adds a RoPE gap φ = 8 frames per shot; I2V clamps frame 0 to the image's
+  latent.
+- **LongLive-Plug**: the same distillation as adapters on dense Wan DiTs.
+- **Agentic LongLive**'s memory: blocks written clean into the cache before
+  a shot.
+
+and adds the long-form coherence layer described below. The runtime under
+it is fastwan-rs's, forked whole (the sections after this one are its
+design, with its measurements; `docs/runs/` paths there are fastwan-rs's).
+
+## The causal rollout (`causal.rs`)
+
+`KvCache` holds `[heads, cap · tokens_per_frame, head_dim]` per layer and
+maps video frames to slots. A block reserves its slots (`begin_block`),
+runs every denoising step with the same slots (each forward overwrites its
+own K/V, the cache sees the block's current state, as LongLive's
+`kv_cache` does with `current_start`), then one more forward on the clean
+result at t = 0, output unused, leaves the clean K/V there. When
+the window is full the oldest non-sink run of frames is evicted; sinks
+(the global one, and LongLive 2.0's pinned shot sink) never are.
+
+Every policy decision is a slot mapping, so all of them are checked the
+same way: a PyTorch transcription of LongLive's token-buffer cache
+(`global_end`, `local_end`, the pinned span, `effective_sink`) drives a
+tiny diffusers `WanTransformer3DModel`, and the Rust `KvCache` +
+`forward_causal` must reproduce its outputs block by block
+(`make_longlive_fixture.py`, `longlive_parity.rs`: switches, Infinity-RoPE,
+shots, I2V, memory). A cache bug shows up as a 1e-1 error there, not as a
+subtly drifting video.
+
+RoPE positions are `f64` and the table is built at a fractional start
+(`rope_table_at`), because LongLive 2.0's shot gap φ and Infinity-RoPE's
+ranks are not frame indices of the video.
+
+**Prompt switches (1.0)** rerun the last `min(cap, done)` clean frames at
+t = 0 under the new prompt (`_recache_after_switch`), so the window's K/V
+match the new text before the next block; the global sink is kept unless
+the recache starts at frame 0. **Cuts (2.0)** do not recache: the model was
+trained to read the prefix "The scene transitions. " and the RoPE gap as a
+cut, and the pinned shot sink gives the new shot its own anchor.
+
+**Shot planning** (`script.rs`) is LongLive 2.0's `_apply_shot_durations`,
+so a script means the same thing here and in the release: unsized shots
+share the remaining blocks by `divmod`, a script longer than the video is
+truncated, a shorter one extends its last shot.
+
+## Long-form coherence: stories and anchor memory
+
+LongLive keeps a shot coherent with itself; across shots it has only the
+global sink (the first frames) and whatever survives in the window. Google's
+coherent long-form work (Co-Director, CANVAS, A²RD) and MovieBench's
+character-bank setting point at what breaks next: a character described
+differently in each shot drifts, and a return to an earlier place has no
+memory of it once the window has moved on. Two pieces address that,
+both on mechanisms the model already has rather than new training:
+
+1. **Entity cards as text** (`story.rs`). CANVAS keeps structured state per
+   character, location and object and conditions each shot on it. The
+   generator's only per-shot input is text, so the state becomes text: each
+   shot's prompt is its action, then the card of every character and place
+   it names, verbatim, then camera and style. The same character is always
+   described with the same words (UMT5 is bidirectional, so the encoding of
+   a card still depends on the text around it; the words do not drift). MovieBench
+   annotations map onto the same structure (Plot → action, Characters →
+   cards, fixed at a character's first appearance so their identity does
+   not drift with each shot's description, Background → setting, Camera
+   Motion, Style Elements), with each shot's own duration.
+
+2. **Anchor memory** (`memory.rs`, `CausalRollout::prefill`). Agentic
+   LongLive shows that LongLive 2.0 accepts memory blocks written clean
+   into the cache before a shot (`write_block` / `load_blocks`: reset, one
+   clean forward per block at its memory position, the shot after them with
+   the cut's gap and pinned sink). A²RD's retrieve → synthesize → update
+   loop decides *what* to write: before each cut the cache holds `G`, the
+   video's first full block (the global anchor), and `M`, chosen by the new
+   shot's characters and location against every remembered shot (location
+   2, each shared character 1, ties to the most recent): interpolation to a
+   place or person already shown, or, when nothing matches, the previous
+   shot's last block, extrapolation. Each shot's first block (the one the
+   release pins) and the latest block are remembered as they are made.
+
+   Anchors are clean latents, not K/V: a 5B block's K/V are ~2.6 GB at
+   1280×704 (K and V × 30 layers × 7040 tokens (8 frames × 22 × 40) × 3072
+   × bf16), its latent ~5.4 MB (48 × 8 × 44 × 80 × f32).
+   Re-deriving K/V costs one forward per memory block per cut, a fraction
+   of a shot's denoising.
+
+What is not done, and why: Co-Director's planning bandit and VQQA's VLM
+critique / best-of-n selection need a VLM in the loop and a budget of
+regenerations, which is a serving decision more than a runtime one; the
+runtime already gives what they need (a seed per run, per-shot scripts, a
+cheap `--synthetic` dry run). Whether the anchor memory helps on real
+weights is **unmeasured**: nothing in this repo has run on a GPU yet. The
+recall's weights (2 / 1) are a first guess, recorded here so a measurement
+can replace them.
+
+## LongLive-Plug and UniPC
+
+Plug's recipe is a dense Wan DiT with two adapters merged at load, `W +=
+1.0·ΔW_few + 0.5·ΔW_cfg` (`(alpha / r)·B·A`, alpha = rank unless the
+adapter says otherwise), sampled with 4 UniPC steps at shift 5 and no CFG:
+the CFG adapter is the distilled guidance. The merge is held to Plug's
+`merge_lora.py` on tiny tensors; UniPC (order 2, bh2, flow sigmas) to the
+release's `FlowUniPCMultistepScheduler`, including LongLive 2.0's fresh
+scheduler per block.
+
+## Inherited from fastwan-rs
+
 fastvideo-rs runs ~30 model families on datacenter GPUs, with every
-experiment kept behind an env flag. longlive-rs keeps one path: FastWan 2.1
-1.3B, DMD 3-step, batch 1, TAEHV decode. Everything the distilled model
-doesn't need (CFG, UniPC, MoE, I2V, TeaCache, sequence parallelism) is gone,
-so each op can be a single fused kernel with no branches for other models.
+experiment kept behind an env flag. fastwan-rs kept one path, FastWan 2.1
+1.3B, so each op could be a single fused kernel with no branches for other
+models; longlive-rs adds back exactly what LongLive needs (UniPC, CFG, I2V
+conditioning, the Wan 2.2 5B shapes) on those kernels. Everything below is
+fastwan-rs's design and measurements.
 
 ## The op vocabulary
 
