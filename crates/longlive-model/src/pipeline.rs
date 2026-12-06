@@ -149,17 +149,45 @@ impl<B: Backend> Pipeline<B> {
         t: &mut Timings,
         on: &mut dyn FnMut(Event<'_>),
     ) -> Result<Vec<f32>> {
+        opt.geometry.validate(&self.dit.cfg)?;
+        let noise = Rng::new(opt.seed).normal(opt.geometry.latent_len(&self.dit.cfg));
+        self.denoise_unipc_from(
+            be, noise, embeds, negative, steps, shift, guidance, opt, t, on,
+        )
+    }
+
+    /// [`Self::denoise_unipc`] from a given starting noise `[C, F, h, w]`
+    /// (a recorded draw, for comparing with another implementation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_unipc_from(
+        &self,
+        be: &B,
+        noise: Vec<f32>,
+        embeds: &[f32],
+        negative: Option<&[f32]>,
+        steps: usize,
+        shift: f64,
+        guidance: f32,
+        opt: &Options,
+        t: &mut Timings,
+        on: &mut dyn FnMut(Event<'_>),
+    ) -> Result<Vec<f32>> {
         use longlive_core::unipc::{UniPc, UniPcSchedule};
         let cfg = &self.dit.cfg;
         opt.geometry.validate(cfg)?;
         let n = opt.geometry.latent_len(cfg);
+        if noise.len() != n {
+            return Err(longlive_core::Error::Geometry(format!(
+                "starting noise has {} values, the latent {n}",
+                noise.len()
+            )));
+        }
         let cfg_on = guidance != 1.0;
         if cfg_on && negative.is_none() {
             return Err(longlive_core::Error::Geometry(
                 "CFG needs a negative prompt".into(),
             ));
         }
-        let mut rng = Rng::new(opt.seed);
         let t0 = Instant::now();
         let prompt = self.dit.prepare_prompt(be, embeds);
         let neg = negative
@@ -182,7 +210,7 @@ impl<B: Backend> Pipeline<B> {
         t.prompt_s = t0.elapsed().as_secs_f64();
         on(Event::Prepared { secs: t.prompt_s });
 
-        let x = be.upload(&rng.normal(n));
+        let x = be.upload(&noise);
         let v = be.alloc(n);
         let (vn, mix) = if cfg_on {
             (be.alloc(n), be.alloc(n))
