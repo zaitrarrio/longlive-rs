@@ -47,7 +47,7 @@ RENAMES = [
     ("cross_attn.norm_q", "attn2.norm_q"),
     ("cross_attn.norm_k", "attn2.norm_k"),
 ]
-PREFIXES = ["model._fsdp_wrapped_module.", "generator.model.", "generator.", "_fsdp_wrapped_module.",
+PREFIXES = ["base_model.model.", "model._fsdp_wrapped_module.", "generator.model.", "generator.", "_fsdp_wrapped_module.",
             "_orig_mod.", "module.", "diffusion_model.", "model.", "dit."]
 
 
@@ -109,13 +109,14 @@ class Unpickler(pickle.Unpickler):
         return (cls, key)
 
 
-def main(src, dst):
+def main(src, dst, prefer=("generator_ema", "generator", "model", "state_dict"),
+         license="Apache-2.0 (gdhe17/Self-Forcing)"):
     z = zipfile.ZipFile(src)
     pkl = next(n for n in z.namelist() if n.endswith("data.pkl"))
     prefix = pkl[: -len("/data.pkl")]
     obj = Unpickler(io.BytesIO(z.read(pkl))).load()
     print("top-level keys:", list(obj)[:10])
-    for key in ("generator_ema", "generator", "model", "state_dict"):
+    for key in prefer:
         if isinstance(obj, dict) and isinstance(obj.get(key), dict):
             print("using", key)
             obj = obj[key]
@@ -131,12 +132,14 @@ def main(src, dst):
                 break
     out = {}
     for k, v in state.items():
-        nk = k
+        # PEFT LoRA keys (`<module>.lora_A.default.weight`) keep the plain
+        # `<module>.lora_A.weight` form; the module part is renamed below.
+        nk = k.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
         for old, new in RENAMES:
             if old in nk:
                 nk = nk.replace(old, new)
         out[nk] = v
-    header, off = {"__metadata__": {"source": src.rsplit("/", 1)[-1], "license": "Apache-2.0 (gdhe17/Self-Forcing)"}}, 0
+    header, off = {"__metadata__": {"source": src.rsplit("/", 1)[-1], "license": license}}, 0
     names = sorted(out)
     for k in names:
         t = out[k]

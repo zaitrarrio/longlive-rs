@@ -131,6 +131,14 @@ impl SafetensorsDir {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.index.keys().map(String::as_str)
     }
+
+    /// A `__metadata__` value of any of the files.
+    pub fn metadata(&self, key: &str) -> Option<String> {
+        self.maps.iter().find_map(|m| {
+            let (_, meta) = safetensors::SafeTensors::read_metadata(m).ok()?;
+            meta.metadata().as_ref()?.get(key).cloned()
+        })
+    }
 }
 
 #[allow(unsafe_code)]

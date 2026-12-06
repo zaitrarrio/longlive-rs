@@ -123,6 +123,16 @@ pub enum Stored {
     Q4(Q4),
 }
 
+impl Stored {
+    /// The f32 matrix the stored codes stand for.
+    pub fn dequantize(&self) -> Vec<f32> {
+        match self {
+            Stored::Q8(q) => q.dequantize(),
+            Stored::Q4(q) => q.dequantize(),
+        }
+    }
+}
+
 /// A `[rows, cols]` matrix as int8 codes and per-group scales.
 #[derive(Debug, Clone)]
 pub struct Q8 {

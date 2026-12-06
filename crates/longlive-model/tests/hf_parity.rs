@@ -74,6 +74,7 @@ fn causal_blocks_match_reference() {
         timesteps: vec![],
         half_kv: false,
         memory: longlive_model::causal::Memory::Window,
+        ..CausalConfig::self_forcing()
     };
     let tpf = (h / cfg.patch) * (w / cfg.patch);
     let mut cache = KvCache::new(&be, cfg.layers, cfg.heads, cfg.head_dim, tpf, &ccfg).unwrap();
@@ -142,6 +143,7 @@ fn memrope_blocks_match_reference() {
             alpha_long: 0.01,
             alpha_short: 0.1,
         },
+        ..CausalConfig::self_forcing()
     };
     let (gh, gw) = (h / cfg.patch, w / cfg.patch);
     let tpf = gh * gw;

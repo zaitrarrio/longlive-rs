@@ -1204,6 +1204,7 @@ fn causal_with<B: Backend>(p: &mut Pair<'_, B>, cfg: WanConfig, half_kv: bool) {
         timesteps: CausalConfig::self_forcing().timesteps,
         half_kv,
         memory: crate::causal::Memory::Window,
+        ..CausalConfig::self_forcing()
     };
     let d = cfg.head_dim;
     let gd = WanDit::load(be, cfg.clone(), &src).unwrap();
@@ -1258,6 +1259,7 @@ fn causal_memrope_with<B: Backend>(p: &mut Pair<'_, B>, cfg: WanConfig, half_kv:
             alpha_long: 0.01,
             alpha_short: 0.1,
         },
+        ..CausalConfig::self_forcing()
     };
     let gd = WanDit::load(be, cfg.clone(), &src).unwrap();
     let cd = WanDit::load(cpu, cfg, &src).unwrap();

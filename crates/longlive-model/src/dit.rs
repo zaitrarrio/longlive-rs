@@ -386,12 +386,20 @@ impl<B: Backend> WanDit<B> {
         let mut blocks: Vec<Vec<f32>> =
             vec![Vec::with_capacity(timesteps.len() * 6 * d); self.blocks.len()];
         let mut head = Vec::with_capacity(timesteps.len() * 2 * d);
+        let mut seen: Vec<(u32, (Vec<Vec<f32>>, Vec<f32>))> = Vec::new();
         for &t in timesteps {
-            let (b, h) = self.host_mods(t);
-            for (dst, src) in blocks.iter_mut().zip(&b) {
+            if !seen.iter().any(|(k, _)| *k == t.to_bits()) {
+                seen.push((t.to_bits(), self.host_mods(t)));
+            }
+            let (b, h) = &seen
+                .iter()
+                .find(|(k, _)| *k == t.to_bits())
+                .expect("computed")
+                .1;
+            for (dst, src) in blocks.iter_mut().zip(b) {
                 dst.extend_from_slice(src);
             }
-            head.extend_from_slice(&h);
+            head.extend_from_slice(h);
         }
         StepMods {
             blocks: blocks.iter().map(|m| be.upload(m)).collect(),

@@ -17,6 +17,31 @@
 //! onto itself). Checked against strobe's PyTorch `causal_forward`
 //! (tests/hf_parity.rs, scripts/reference/make_causal_fixture.py).
 //!
+//! LongLive (NVlabs) runs on the same ring, with three additions:
+//!
+//! * **Protected sinks.** The first `sink_frames` frames are never evicted
+//!   (LongLive's global sink). LongLive 2.0's multi-shot sink *pins* the
+//!   first chunk of every new shot ([`KvCache::pin`]): once every older
+//!   non-sink frame has left the cache the pinned frames are protected like
+//!   the sink, until the next shot's pin replaces them (they are then the
+//!   oldest unprotected frames and leave first). Eviction is always "oldest
+//!   unprotected frame", which on a ring is the reference's roll of the
+//!   buffer past its protected prefix (`wan_5b/modules/causal_model.py`).
+//! * **Prompt-switch recache** (LongLive 1.0's interactive mode,
+//!   [`CausalRollout::switch_prompt`]): the last `min(cap, done)` clean
+//!   frames run again at t = 0 under the new prompt; frames that hold a slot
+//!   rewrite their keys / values, except the sink once the recache does not
+//!   start at frame 0 ([`KvCache::begin_recache`]).
+//! * **Block-relative RoPE** ([`Memory::Relative`], LongLive 1.0's
+//!   Infinity-RoPE variant): keys are stored without RoPE and rotated on
+//!   every forward at their rank among the cached frames (`[sink | window]`
+//!   in time order), queries at the last ranks, so positions never grow.
+//!
+//! The sampler is either the DMD re-noise ladder (Self-Forcing, LongLive 1.0)
+//! or UniPC (LongLive 2.0, [`longlive_core::unipc`]), with optional CFG over a
+//! second cache under a negative prompt, an I2V first frame clamped at t = 0
+//! and a one-frame first block (`independent_first_frame`).
+//!
 //! [`Memory::MemRope`] is History Forcing's long-video memory (MemRoPE):
 //! the cache is laid out `[sink | long EMA | short EMA | recent | block]`
 //! in slot order, keys are stored without RoPE and rotated at their slot
@@ -29,7 +54,13 @@
 //! attention (`scripts/reference/make_memrope_fixture.py`).
 
 use crate::dit::{Prompt, StepMods, WanDit, Workspace};
-use longlive_core::{Backend, Error, Result, rng::Rng};
+use longlive_core::{
+    Backend, Error, Result,
+    rng::Rng,
+    rope::rope_table_at,
+    unipc::{UniPc, UniPcSchedule},
+};
+use std::collections::HashMap;
 
 /// What the cache keeps once it is full.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +72,21 @@ pub enum Memory {
     /// MemRoPE (History Forcing): a sink, two EMA memory frames and a
     /// recent window, keys rotated at their slot index on every forward.
     MemRope { alpha_long: f32, alpha_short: f32 },
+    /// The window ring with block-relative RoPE (LongLive 1.0's
+    /// Infinity-RoPE, `causal_model_infinity.py`): keys stored unrotated and
+    /// rotated at their rank among the cached frames on every forward.
+    Relative,
+}
+
+/// How a block is denoised.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sampler {
+    /// Few-step DMD: `x0 = x − σ·v`, re-noised to the next σ with fresh
+    /// noise ([`CausalConfig::timesteps`]; Self-Forcing, LongLive 1.0).
+    Dmd,
+    /// UniPC (order 2, bh2) on `steps` sigmas shifted by `shift`, a fresh
+    /// scheduler per block (LongLive 2.0, LongLive-Plug).
+    UniPc { steps: usize, shift: f64 },
 }
 
 /// The rollout's shape and schedule.
@@ -61,6 +107,21 @@ pub struct CausalConfig {
     pub half_kv: bool,
     /// The cache policy once it is full.
     pub memory: Memory,
+    pub sampler: Sampler,
+    /// LongLive 2.0's `independent_first_frame`: T2V starts with a one-frame
+    /// block; I2V clamps the first frame to the image latent at t = 0.
+    pub independent_first_frame: bool,
+    /// Pin the first chunk of every new shot as a shot sink (LongLive 2.0's
+    /// `multi_shot_sink`).
+    pub shot_sink: bool,
+    /// Temporal RoPE offset added per shot (`multi_shot_rope_offset`, φ):
+    /// shot i runs at `frame + i·φ`.
+    pub shot_rope_offset: f32,
+    /// On a scene cut, forget every non-sink frame before the cut chunk's
+    /// clean rewrite (`shot_clean_recache`; off in the release).
+    pub shot_clean_recache: bool,
+    /// Classifier-free guidance scale; 1 runs one forward per step.
+    pub guidance_scale: f32,
 }
 
 impl CausalConfig {
@@ -83,6 +144,53 @@ impl CausalConfig {
             timesteps: [1000.0, 750.0, 500.0, 250.0].map(warp).to_vec(),
             half_kv: false,
             memory: Memory::Window,
+            sampler: Sampler::Dmd,
+            independent_first_frame: false,
+            shot_sink: false,
+            shot_rope_offset: 0.0,
+            shot_clean_recache: false,
+            guidance_scale: 1.0,
+        }
+    }
+
+    /// LongLive 1.0 (`configs/longlive_inference.yaml`): Self-Forcing's
+    /// rollout with the LongLive generator: 3-frame blocks, a 12-frame window
+    /// (`local_attn_size`) with a 3-frame global sink, DMD steps 1000 / 750 /
+    /// 500 / 250 warped onto shift 5, `context_noise` 0.
+    pub fn longlive() -> Self {
+        Self::self_forcing()
+    }
+
+    /// LongLive 1.0's Infinity-RoPE variant
+    /// (`longlive_inference_infinity.yaml`, `use_infinite_attention`).
+    pub fn longlive_infinity() -> Self {
+        Self {
+            memory: Memory::Relative,
+            ..Self::longlive()
+        }
+    }
+
+    /// LongLive 2.0 (`configs/inference.yaml`, Wan2.2-TI2V-5B): 8-frame
+    /// blocks, a 32-frame window with an 8-frame global sink, multi-shot
+    /// sinks with RoPE offset 8 per shot, 4 UniPC steps at shift 5, CFG off,
+    /// a one-frame first block (`independent_first_frame`).
+    pub fn longlive2() -> Self {
+        Self {
+            block_frames: 8,
+            cap_frames: 32,
+            sink_frames: 8,
+            timesteps: Vec::new(),
+            half_kv: false,
+            memory: Memory::Window,
+            sampler: Sampler::UniPc {
+                steps: 4,
+                shift: 5.0,
+            },
+            independent_first_frame: true,
+            shot_sink: true,
+            shot_rope_offset: 8.0,
+            shot_clean_recache: false,
+            guidance_scale: 1.0,
         }
     }
 
@@ -148,6 +256,26 @@ pub struct KvCache<B: Backend> {
     block_slot: usize,
     ema_ready: bool,
     key_rope: Option<(B::Buf, B::Buf)>,
+    /// The pinned shot sink, if any.
+    pin: Option<Pin>,
+    /// [`Memory::Relative`]: the host RoPE rows of positions `0..cap`
+    /// (`[cap · tpf, head_dim / 2]` cos then sin), from which the per-slot
+    /// key table is rebuilt whenever the slots change.
+    rel_bank: Option<(Vec<f32>, Vec<f32>)>,
+    /// The rank each slot's key was last rotated at (Relative), to skip
+    /// re-uploading an unchanged table.
+    rel_ranks: Vec<Option<usize>>,
+}
+
+/// A pinned shot sink: frames `start .. start + len`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pin {
+    start: usize,
+    len: usize,
+    /// A pinned frame was evicted before the pin reached the front (the
+    /// reference's floating pin rolled past its protected prefix): the rest
+    /// is no longer protected.
+    broken: bool,
 }
 
 impl<B: Backend> KvCache<B> {
@@ -175,9 +303,10 @@ impl<B: Backend> KvCache<B> {
         }
         let n = heads * cfg.cap_frames * tpf * head_dim;
         let (strided, can_half) = be.kv_caps(head_dim);
-        let memrope = matches!(cfg.memory, Memory::MemRope { .. });
-        // MemRoPE's ops (kv_ema, rope_heads, the recent-window shift) read
-        // and write the cache as f32 (bf16 on CUDA): no 16-bit cache there.
+        let memrope = matches!(cfg.memory, Memory::MemRope { .. } | Memory::Relative);
+        // MemRoPE's ops (kv_ema, rope_heads, the recent-window shift) and the
+        // relative key rotation read the cache as f32 (bf16 on CUDA): no
+        // 16-bit cache there.
         let half = cfg.half_kv && can_half && !memrope;
         Ok(Self {
             k: (0..layers).map(|_| be.alloc_kv(n, half)).collect(),
@@ -200,13 +329,157 @@ impl<B: Backend> KvCache<B> {
             block_slot: 0,
             ema_ready: false,
             key_rope: None,
+            pin: None,
+            rel_bank: None,
+            rel_ranks: vec![None; cfg.cap_frames],
         })
     }
 
     /// Whether keys are stored without RoPE and rotated at their slot on
     /// every forward (MemRoPE); `head_split` then leaves K unrotated.
     pub fn rotates_keys(&self) -> bool {
-        matches!(self.memory, Memory::MemRope { .. })
+        matches!(self.memory, Memory::MemRope { .. } | Memory::Relative)
+    }
+
+    /// [`Memory::Relative`]: the RoPE table of positions `0..cap`
+    /// (`rope_table(cfg, (cap, gh, gw), 0)`), kept on the host; the key
+    /// table is rebuilt from it per slot as frames come and go.
+    pub fn set_relative_bank(&mut self, cos: Vec<f32>, sin: Vec<f32>) {
+        assert_eq!(cos.len(), self.cap * self.tpf * self.head_dim / 2);
+        self.rel_bank = Some((cos, sin));
+        self.rel_ranks = vec![None; self.cap];
+    }
+
+    /// Each slot's rank among the cached frames in time order (the
+    /// Infinity-RoPE position of its key).
+    fn slot_ranks(&self) -> Vec<Option<usize>> {
+        let mut order: Vec<(usize, usize)> = self
+            .slot_frame
+            .iter()
+            .enumerate()
+            .filter_map(|(s, f)| f.map(|f| (f, s)))
+            .collect();
+        order.sort_unstable();
+        let mut r = vec![None; self.cap];
+        for (rank, (_, s)) in order.into_iter().enumerate() {
+            r[s] = Some(rank);
+        }
+        r
+    }
+
+    /// Rebuild and upload the per-slot key table when the ranks changed.
+    fn refresh_relative(&mut self, be: &B) {
+        let Some((bc, bs)) = &self.rel_bank else {
+            return;
+        };
+        let ranks = self.slot_ranks();
+        if ranks == self.rel_ranks && self.key_rope.is_some() {
+            return;
+        }
+        let row = self.tpf * self.head_dim / 2;
+        let (mut cos, mut sin) = (vec![0f32; self.cap * row], vec![0f32; self.cap * row]);
+        for (s, r) in ranks.iter().enumerate() {
+            if let Some(r) = r {
+                cos[s * row..][..row].copy_from_slice(&bc[r * row..][..row]);
+                sin[s * row..][..row].copy_from_slice(&bs[r * row..][..row]);
+            }
+        }
+        self.key_rope = Some((be.upload_table(&cos), be.upload_table(&sin)));
+        self.rel_ranks = ranks;
+    }
+
+    /// Pin frames `start .. start + len` as the shot sink (replacing any
+    /// earlier pin). They are protected once no older non-sink frame is
+    /// left in the cache.
+    pub fn pin(&mut self, start: usize, len: usize) {
+        self.pin = Some(Pin {
+            start,
+            len,
+            broken: false,
+        });
+    }
+
+    /// Forget every frame past the sink (LongLive 2.0's
+    /// `shot_clean_recache`); the next [`KvCache::begin_block`] allocates
+    /// afresh.
+    pub fn forget_after_sink(&mut self) {
+        for f in &mut self.slot_frame {
+            if f.is_some_and(|f| f >= self.sink) {
+                *f = None;
+            }
+        }
+        self.pin = None;
+        self.last_start = None;
+        self.runs.clear();
+    }
+
+    /// Latent frames currently cached, sorted.
+    pub fn cached_frames(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.slot_frame.iter().filter_map(|f| *f).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Whether frame `f` cannot be evicted now.
+    fn protected(&self, f: usize, pin_front: bool) -> bool {
+        f < self.sink
+            || (pin_front
+                && self
+                    .pin
+                    .is_some_and(|p| !p.broken && f >= p.start && f < p.start + p.len))
+    }
+
+    /// Whether the pin has reached the front (no older non-sink frame left).
+    fn pin_at_front(&self) -> bool {
+        match self.pin {
+            Some(p) if !p.broken => !self
+                .slot_frame
+                .iter()
+                .any(|f| f.is_some_and(|f| f >= self.sink && f < p.start)),
+            _ => false,
+        }
+    }
+
+    /// Runs over block frames `start .. start + frames` that hold slots,
+    /// skipping the protected sink when `keep_sink`.
+    fn runs_for(&self, start: usize, frames: usize, keep_sink: bool) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        for j in 0..frames {
+            let f = start + j;
+            if keep_sink && f < self.sink {
+                continue;
+            }
+            let Some(s) = self.slot_frame.iter().position(|&x| x == Some(f)) else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some(r) if r.slot + r.frames == s && r.from + r.frames == j => r.frames += 1,
+                _ => runs.push(Run {
+                    from: j,
+                    slot: s,
+                    frames: 1,
+                }),
+            }
+        }
+        runs
+    }
+
+    /// Prepare a recache forward over frames `start .. start + frames`
+    /// already generated (LongLive 1.0's `_recache_after_switch`): frames
+    /// that hold a slot rewrite it, the sink only when `start == 0` (the
+    /// reference's `write_start_index = max(local_start, sink)` on a
+    /// recompute), and every query attends to every cached frame.
+    pub fn begin_recache(&mut self, be: &B, start: usize, frames: usize) -> Result<()> {
+        if matches!(self.memory, Memory::MemRope { .. }) {
+            return Err(Error::Geometry(
+                "a MemRoPE cache cannot be recached after a prompt switch".into(),
+            ));
+        }
+        self.runs = self.runs_for(start, frames, start > 0);
+        self.last_start = None;
+        self.block_frames = frames;
+        self.refresh_relative(be);
+        Ok(())
     }
 
     /// The RoPE table for slot positions `0..cap` (MemRoPE), `[cap · tpf,
@@ -222,6 +495,8 @@ impl<B: Backend> KvCache<B> {
         match self.memory {
             Memory::Window => start,
             Memory::MemRope { .. } => self.block_slot,
+            // The block's frames are the newest: the last ranks.
+            Memory::Relative => self.frames().saturating_sub(self.block_frames),
         }
     }
 
@@ -250,32 +525,41 @@ impl<B: Backend> KvCache<B> {
             self.block_frames = frames;
             return Ok(());
         }
+        // Free slots first, then the oldest unprotected frame. The pin's
+        // protection is decided once per block, as the reference decides its
+        // protected prefix once per roll.
+        let pin_front = self.pin_at_front();
         let mut slots = Vec::with_capacity(frames);
         for j in 0..frames {
             let free = (0..self.cap).find(|&s| self.slot_frame[s].is_none() && !slots.contains(&s));
             let slot = match free {
                 Some(s) => s,
-                None => (self.sink..self.cap)
+                None => (0..self.cap)
                     .filter(|s| !slots.contains(s))
+                    .filter(|&s| {
+                        self.slot_frame[s].is_some_and(|f| !self.protected(f, pin_front))
+                    })
                     .min_by_key(|&s| self.slot_frame[s])
-                    .ok_or_else(|| Error::Geometry("KV cache too small for the block".into()))?,
+                    .ok_or_else(|| {
+                        Error::Geometry(format!(
+                            "KV cache of {} frames cannot take a {frames}-frame block past its protected frames",
+                            self.cap
+                        ))
+                    })?,
             };
+            if let (Some(f), Some(p)) = (self.slot_frame[slot], self.pin.as_mut())
+                && f >= p.start
+                && f < p.start + p.len
+            {
+                p.broken = true;
+            }
             self.slot_frame[slot] = Some(start + j);
             slots.push(slot);
         }
-        self.runs.clear();
-        for (j, &s) in slots.iter().enumerate() {
-            match self.runs.last_mut() {
-                Some(r) if r.slot + r.frames == s && r.from + r.frames == j => r.frames += 1,
-                _ => self.runs.push(Run {
-                    from: j,
-                    slot: s,
-                    frames: 1,
-                }),
-            }
-        }
+        self.runs = self.runs_for(start, frames, false);
         self.last_start = Some(start);
         self.block_frames = frames;
+        self.refresh_relative(be);
         Ok(())
     }
 
@@ -339,7 +623,9 @@ impl<B: Backend> KvCache<B> {
     /// Valid frames (all of them once the cache is full).
     pub fn frames(&self) -> usize {
         match self.memory {
-            Memory::Window => self.slot_frame.iter().filter(|s| s.is_some()).count(),
+            Memory::Window | Memory::Relative => {
+                self.slot_frame.iter().filter(|s| s.is_some()).count()
+            }
             Memory::MemRope { .. } => self.valid,
         }
     }
@@ -389,6 +675,11 @@ impl<B: Backend> KvCache<B> {
         // The valid frames are the prefix [0, valid) while the cache fills
         // (nothing evicted yet), all of it once full.
         let valid = self.frames();
+        debug_assert!(
+            matches!(self.memory, Memory::MemRope { .. })
+                || self.slot_frame[..valid].iter().all(Option::is_some),
+            "cached frames must be a prefix of the slots"
+        );
         if let Some((cos, sin)) = &self.key_rope
             && self.rotates_keys()
         {
@@ -453,27 +744,51 @@ impl<B: Backend> KvCache<B> {
     }
 }
 
-/// Block-by-block generation state: the DiT workspace for one block, the
-/// cache, the per-step modulation and the noise source.
+/// What the next block is conditioned on.
+pub struct BlockInput<'p, B: Backend> {
+    pub prompt: &'p Prompt<B>,
+    /// The negative prompt for CFG (`guidance_scale != 1`).
+    pub negative: Option<&'p Prompt<B>>,
+    /// The block starts a new shot (LongLive 2.0's `[SCENE_CUT]` prompts):
+    /// the shot RoPE offset advances and, with `shot_sink`, the block is
+    /// pinned after its clean rewrite. Ignored on the first block.
+    pub scene_cut: bool,
+}
+
+/// Block-by-block generation state: the DiT workspaces, the cache (two with
+/// CFG), the sampler and the noise source.
 pub struct CausalRollout<'a, B: Backend> {
     dit: &'a WanDit<B>,
     cfg: CausalConfig,
-    ws: Workspace<B>,
+    /// One workspace per block size (the one-frame first block, a recache).
+    ws: HashMap<usize, Workspace<B>>,
+    ffn_chunk: usize,
     cache: KvCache<B>,
+    /// The negative prompt's cache under CFG.
+    neg: Option<KvCache<B>>,
+    /// DMD: one table per step; UniPC: one per scheduler timestep.
     mods: Vec<StepMods<B>>,
     clean_mods: StepMods<B>,
+    unipc: Option<UniPc<B>>,
     x: B::Buf,
     v: B::Buf,
+    v_neg: B::Buf,
     noise: B::Buf,
     rng: Rng,
     next_frame: usize,
+    blocks_done: usize,
+    shot: usize,
+    /// The I2V image latent, `[C, h, w]` (normalised).
+    image: Option<B::Buf>,
+    /// The last `cap` clean latent frames, `[C, h, w]` each, for a recache.
+    history: Vec<(usize, B::Buf)>,
     /// Latent `(height, width)`.
     pub latent_hw: (usize, usize),
 }
 
 impl<'a, B: Backend> CausalRollout<'a, B> {
-    /// `latent_hw` is the latent grid (`height / 8, width / 8`). `ffn_chunk`
-    /// bounds the FFN's hidden buffer as in [`WanDit::workspace`].
+    /// `latent_hw` is the latent grid. `ffn_chunk` bounds the FFN's hidden
+    /// buffer as in [`WanDit::workspace`].
     pub fn new(
         be: &B,
         dit: &'a WanDit<B>,
@@ -489,37 +804,81 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
                 "latent {lh}×{lw} is not a multiple of the patch"
             )));
         }
-        let tpf = (lh / c.patch) * (lw / c.patch);
-        let ws = dit.workspace(
-            be,
-            (cfg.block_frames, lh, lw),
-            ffn_chunk,
-            Some(crate::dit::Attention::Dense),
-        );
-        let mut cache = KvCache::new(be, c.layers, c.heads, c.head_dim, tpf, &cfg)?;
-        if cache.rotates_keys() {
-            let t =
-                longlive_core::rope::rope_table(c, (cfg.cap_frames, lh / c.patch, lw / c.patch), 0);
-            cache.set_key_rope(be.upload_table(&t.cos), be.upload_table(&t.sin));
-        }
-        let mods = cfg
-            .timesteps
-            .iter()
-            .map(|&t| dit.step_mods(be, t))
-            .collect();
+        let (gh, gw) = (lh / c.patch, lw / c.patch);
+        let tpf = gh * gw;
+        let new_cache = || -> Result<KvCache<B>> {
+            let mut cache = KvCache::new(be, c.layers, c.heads, c.head_dim, tpf, &cfg)?;
+            match cfg.memory {
+                Memory::MemRope { .. } => {
+                    let t = longlive_core::rope::rope_table(c, (cfg.cap_frames, gh, gw), 0);
+                    cache.set_key_rope(be.upload_table(&t.cos), be.upload_table(&t.sin));
+                }
+                Memory::Relative => {
+                    let t = longlive_core::rope::rope_table(c, (cfg.cap_frames, gh, gw), 0);
+                    cache.set_relative_bank(t.cos, t.sin);
+                }
+                Memory::Window => {}
+            }
+            Ok(cache)
+        };
+        let cache = new_cache()?;
+        let cfg_on = cfg.guidance_scale != 1.0;
+        let neg = cfg_on.then(new_cache).transpose()?;
+        let (mods, unipc) = match &cfg.sampler {
+            Sampler::Dmd => {
+                if cfg_on {
+                    return Err(Error::Geometry("CFG needs the UniPC sampler".into()));
+                }
+                (
+                    cfg.timesteps
+                        .iter()
+                        .map(|&t| dit.step_mods(be, t))
+                        .collect(),
+                    None,
+                )
+            }
+            Sampler::UniPc { steps, shift } => {
+                let sched = UniPcSchedule::new(*steps, *shift);
+                let mods = sched
+                    .timesteps
+                    .iter()
+                    .map(|&t| dit.step_mods(be, t))
+                    .collect();
+                let n = c.in_channels * cfg.block_frames * lh * lw;
+                (mods, Some(UniPc::new(be, sched, n)))
+            }
+        };
         let clean_mods = dit.step_mods(be, 0.0);
-        let n = c.in_channels * cfg.block_frames * lh * lw;
+        let n = c.in_channels * cfg.block_frames.max(cfg.cap_frames) * lh * lw;
+        let mut ws = HashMap::new();
+        ws.insert(
+            cfg.block_frames,
+            dit.workspace(
+                be,
+                (cfg.block_frames, lh, lw),
+                ffn_chunk,
+                Some(crate::dit::Attention::Dense),
+            ),
+        );
         Ok(Self {
             dit,
             ws,
+            ffn_chunk,
             cache,
+            neg,
             mods,
             clean_mods,
+            unipc,
             x: be.alloc(n),
             v: be.alloc(n),
+            v_neg: be.alloc(if cfg_on { n } else { 1 }),
             noise: be.alloc(n),
             rng: Rng::new(seed),
             next_frame: 0,
+            blocks_done: 0,
+            shot: 0,
+            image: None,
+            history: Vec::new(),
             latent_hw,
             cfg,
         })
@@ -534,53 +893,315 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
         self.next_frame
     }
 
-    /// Queue the next block: denoise from fresh noise, then rewrite its cache
-    /// entries from the clean result. Returns the block's clean latent on the
-    /// device, `[C, block_frames, h, w]`, valid until the next call.
-    pub fn next_block(&mut self, be: &B, prompt: &Prompt<B>) -> Result<&B::Buf> {
+    /// The shot index (scene cuts so far).
+    pub fn shot(&self) -> usize {
+        self.shot
+    }
+
+    /// The cache (inspection, Agentic LongLive's memory writes).
+    pub fn cache(&self) -> &KvCache<B> {
+        &self.cache
+    }
+
+    /// Latent frames the next block generates: one for LongLive 2.0's
+    /// independent first frame without an image, else `block_frames`.
+    pub fn next_block_frames(&self) -> usize {
+        if self.next_frame == 0 && self.cfg.independent_first_frame && self.image.is_none() {
+            1
+        } else {
+            self.cfg.block_frames
+        }
+    }
+
+    /// Condition the first block on an image (LongLive 2.0 I2V): `latent` is
+    /// the image's normalised latent frame, `[C, h, w]`; frame 0 of the first
+    /// block is held at it with timestep 0 while the rest denoise.
+    pub fn set_image(&mut self, be: &B, latent: &[f32]) -> Result<()> {
         let c = &self.dit.cfg;
         let (lh, lw) = self.latent_hw;
-        let nf = self.cfg.block_frames;
-        let start = self.next_frame;
-        let n = c.in_channels * nf * lh * lw;
-        self.cache.begin_block(be, start, nf)?;
-        let rope = longlive_core::rope::rope_table(
-            c,
-            (nf, lh / c.patch, lw / c.patch),
-            self.cache.query_frame(start),
-        );
-        let (cos, sin) = (be.upload_table(&rope.cos), be.upload_table(&rope.sin));
-        be.write(&self.x, &self.rng.normal(n));
-        let steps = self.cfg.timesteps.len();
-        for i in 0..steps {
-            self.dit.forward_causal(
-                be,
-                &self.ws,
-                &self.x,
-                &self.mods[i],
-                prompt,
-                &self.v,
-                (&cos, &sin),
-                &self.cache,
-            );
-            let st = self.cfg.timesteps[i] / 1000.0;
-            let next = (i + 1 < steps).then(|| self.cfg.timesteps[i + 1] / 1000.0);
-            if next.is_some() {
-                be.write(&self.noise, &self.rng.normal(n));
-            }
-            be.dmd_step(
-                &self.x,
-                &self.v,
-                next.map(|_| &self.noise),
-                st,
-                next.unwrap_or(0.0),
-                n,
-            );
+        if self.next_frame != 0 {
+            return Err(Error::Geometry(
+                "the I2V image must come before the first block".into(),
+            ));
         }
-        // The clean rewrite: same slots, timestep 0, output unused.
+        if !self.cfg.independent_first_frame {
+            return Err(Error::Geometry(
+                "I2V needs a rollout with independent_first_frame (LongLive 2.0)".into(),
+            ));
+        }
+        if latent.len() != c.in_channels * lh * lw {
+            return Err(Error::Geometry(format!(
+                "image latent has {} values, expected {} × {lh} × {lw}",
+                latent.len(),
+                c.in_channels
+            )));
+        }
+        self.image = Some(be.upload(latent));
+        Ok(())
+    }
+
+    fn workspace(&mut self, be: &B, frames: usize) -> &Workspace<B> {
+        let (lh, lw) = self.latent_hw;
+        let (dit, chunk) = (self.dit, self.ffn_chunk);
+        self.ws.entry(frames).or_insert_with(|| {
+            dit.workspace(
+                be,
+                (frames, lh, lw),
+                chunk,
+                Some(crate::dit::Attention::Dense),
+            )
+        })
+    }
+
+    /// The query / key RoPE table of `frames` frames at the cache's query
+    /// position plus the shot offset.
+    fn rope(&self, be: &B, start: usize, frames: usize) -> (B::Buf, B::Buf) {
+        let c = &self.dit.cfg;
+        let (lh, lw) = self.latent_hw;
+        let t0 = self.cache.query_frame(start) as f64
+            + self.shot as f64 * self.cfg.shot_rope_offset as f64;
+        let rope = rope_table_at(c, (frames, lh / c.patch, lw / c.patch), t0);
+        (be.upload_table(&rope.cos), be.upload_table(&rope.sin))
+    }
+
+    /// Hold frame 0 of the block at the image latent.
+    fn clamp_image(&self, be: &B, frames: usize) {
+        if let Some(img) = &self.image {
+            let (lh, lw) = self.latent_hw;
+            let plane = lh * lw;
+            for ch in 0..self.dit.cfg.in_channels {
+                be.copy(img, ch * plane, &self.x, ch * frames * plane, plane);
+            }
+        }
+    }
+
+    /// One flow prediction into `self.v` (CFG-combined when on).
+    #[allow(clippy::too_many_arguments)]
+    fn predict(
+        &mut self,
+        be: &B,
+        frames: usize,
+        mods: Option<&StepMods<B>>,
+        step: usize,
+        input: &BlockInput<'_, B>,
+        rope: (&B::Buf, &B::Buf),
+        n: usize,
+    ) {
+        self.workspace(be, frames);
+        let ws = &self.ws[&frames];
+        let mods = mods.unwrap_or(&self.mods[step]);
         self.dit.forward_causal(
             be,
-            &self.ws,
+            ws,
+            &self.x,
+            mods,
+            input.prompt,
+            &self.v,
+            rope,
+            &self.cache,
+        );
+        if let Some(neg) = &self.neg {
+            let np = input
+                .negative
+                .expect("CFG needs a negative prompt (BlockInput::negative)");
+            self.dit
+                .forward_causal(be, ws, &self.x, mods, np, &self.v_neg, rope, neg);
+            let s = self.cfg.guidance_scale;
+            // u + s (c − u) into v (v_neg is the unconditional flow).
+            be.lincomb(&self.noise, &[(1.0 - s, &self.v_neg), (s, &self.v)], n);
+            be.copy(&self.noise, 0, &self.v, 0, n);
+        }
+    }
+
+    /// Queue the next block under `prompt` (no CFG, no scene cut).
+    pub fn next_block(&mut self, be: &B, prompt: &Prompt<B>) -> Result<&B::Buf> {
+        self.next_block_with(
+            be,
+            &BlockInput {
+                prompt,
+                negative: None,
+                scene_cut: false,
+            },
+        )
+    }
+
+    /// Queue the next block: denoise from fresh noise, then rewrite its cache
+    /// entries from the clean result. Returns the block's clean latent on the
+    /// device, `[C, frames, h, w]` with `frames` = [`Self::next_block_frames`]
+    /// before the call (the buffer may be longer), valid until the next call.
+    pub fn next_block_with(&mut self, be: &B, input: &BlockInput<'_, B>) -> Result<&B::Buf> {
+        let c = &self.dit.cfg;
+        let (lh, lw) = self.latent_hw;
+        let nf = self.next_block_frames();
+        let start = self.next_frame;
+        let n = c.in_channels * nf * lh * lw;
+        let scene_cut = input.scene_cut && self.blocks_done > 0;
+        if scene_cut && self.cfg.shot_rope_offset != 0.0 {
+            self.shot += 1;
+        }
+        self.cache.begin_block(be, start, nf)?;
+        if let Some(neg) = self.neg.as_mut() {
+            neg.begin_block(be, start, nf)?;
+        }
+        let (cos, sin) = self.rope(be, start, nf);
+        be.write(&self.x, &self.rng.normal(n));
+        let i2v = self.image.is_some() && start == 0;
+        match self.cfg.sampler.clone() {
+            Sampler::Dmd => {
+                let steps = self.cfg.timesteps.len();
+                for i in 0..steps {
+                    self.predict(be, nf, None, i, input, (&cos, &sin), n);
+                    let st = self.cfg.timesteps[i] / 1000.0;
+                    let next = (i + 1 < steps).then(|| self.cfg.timesteps[i + 1] / 1000.0);
+                    if next.is_some() {
+                        be.write(&self.noise, &self.rng.normal(n));
+                    }
+                    be.dmd_step(
+                        &self.x,
+                        &self.v,
+                        next.map(|_| &self.noise),
+                        st,
+                        next.unwrap_or(0.0),
+                        n,
+                    );
+                }
+            }
+            Sampler::UniPc { .. } => {
+                let mut u = self.unipc.take().expect("a UniPC sampler");
+                u.reset();
+                let tpf = (lh / c.patch) * (lw / c.patch);
+                let mut i = 0;
+                while !u.done() {
+                    let frame_mods = if i2v {
+                        // Frame 0 is the image: timestep 0 there.
+                        self.clamp_image(be, nf);
+                        let mut ts = vec![u.timestep(); nf];
+                        ts[0] = 0.0;
+                        Some(self.dit.step_mods_frames(be, &ts, tpf))
+                    } else {
+                        None
+                    };
+                    self.predict(be, nf, frame_mods.as_ref(), i, input, (&cos, &sin), n);
+                    u.step_n(be, &self.v, &self.x, n);
+                    if i2v {
+                        self.clamp_image(be, nf);
+                    }
+                    i += 1;
+                }
+                self.unipc = Some(u);
+            }
+        }
+        if scene_cut && self.cfg.shot_clean_recache {
+            self.cache.forget_after_sink();
+            self.cache.begin_block(be, start, nf)?;
+            if let Some(neg) = self.neg.as_mut() {
+                neg.forget_after_sink();
+                neg.begin_block(be, start, nf)?;
+            }
+        }
+        // The clean rewrite: same slots, timestep 0, output unused.
+        self.workspace(be, nf);
+        let ws = &self.ws[&nf];
+        self.dit.forward_causal(
+            be,
+            ws,
+            &self.x,
+            &self.clean_mods,
+            input.prompt,
+            &self.v,
+            (&cos, &sin),
+            &self.cache,
+        );
+        if let (Some(neg), Some(np)) = (&self.neg, input.negative) {
+            self.dit.forward_causal(
+                be,
+                ws,
+                &self.x,
+                &self.clean_mods,
+                np,
+                &self.v_neg,
+                (&cos, &sin),
+                neg,
+            );
+        }
+        if scene_cut && self.cfg.shot_sink {
+            let len = self.cfg.sink_frames.min(nf);
+            self.cache.pin(start, len);
+            if let Some(neg) = self.neg.as_mut() {
+                neg.pin(start, len);
+            }
+        }
+        self.remember(be, start, nf);
+        self.next_frame += nf;
+        self.blocks_done += 1;
+        Ok(&self.x)
+    }
+
+    /// Keep the block's clean frames for a later recache.
+    fn remember(&mut self, be: &B, start: usize, nf: usize) {
+        let c = &self.dit.cfg;
+        let (lh, lw) = self.latent_hw;
+        let plane = lh * lw;
+        for j in 0..nf {
+            let buf = if self.history.len() >= self.cfg.cap_frames {
+                self.history.remove(0).1
+            } else {
+                be.alloc(c.in_channels * plane)
+            };
+            for ch in 0..c.in_channels {
+                be.copy(&self.x, (ch * nf + j) * plane, &buf, ch * plane, plane);
+            }
+            self.history.push((start + j, buf));
+        }
+    }
+
+    /// Switch prompts between blocks (LongLive 1.0's interactive mode,
+    /// `_recache_after_switch` with `global_sink`): the last `min(cap,
+    /// frames_done)` clean frames run again at t = 0 under the new prompt,
+    /// rewriting the cached keys / values of the frames that hold slots
+    /// (the sink kept unless the recache starts at frame 0). The next block
+    /// then continues under the new prompt.
+    pub fn switch_prompt(
+        &mut self,
+        be: &B,
+        prompt: &Prompt<B>,
+        negative: Option<&Prompt<B>>,
+    ) -> Result<()> {
+        let done = self.next_frame;
+        if done == 0 {
+            return Ok(());
+        }
+        let n_re = self.cfg.cap_frames.min(done);
+        let start = done - n_re;
+        let c = &self.dit.cfg;
+        let (lh, lw) = self.latent_hw;
+        let plane = lh * lw;
+        if self.history.first().is_none_or(|h| h.0 > start) {
+            return Err(Error::Geometry(format!(
+                "recache needs frames {start}..{done}, the rollout kept {:?}",
+                self.history.first().map(|h| h.0)
+            )));
+        }
+        let first = self
+            .history
+            .iter()
+            .position(|h| h.0 == start)
+            .expect("checked");
+        for (j, (_, buf)) in self.history[first..].iter().enumerate() {
+            for ch in 0..c.in_channels {
+                be.copy(buf, ch * plane, &self.x, (ch * n_re + j) * plane, plane);
+            }
+        }
+        self.cache.begin_recache(be, start, n_re)?;
+        if let Some(neg) = self.neg.as_mut() {
+            neg.begin_recache(be, start, n_re)?;
+        }
+        let (cos, sin) = self.rope(be, start, n_re);
+        self.workspace(be, n_re);
+        let ws = &self.ws[&n_re];
+        self.dit.forward_causal(
+            be,
+            ws,
             &self.x,
             &self.clean_mods,
             prompt,
@@ -588,8 +1209,19 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
             (&cos, &sin),
             &self.cache,
         );
-        self.next_frame += nf;
-        Ok(&self.x)
+        if let (Some(neg), Some(np)) = (&self.neg, negative) {
+            self.dit.forward_causal(
+                be,
+                ws,
+                &self.x,
+                &self.clean_mods,
+                np,
+                &self.v_neg,
+                (&cos, &sin),
+                neg,
+            );
+        }
+        Ok(())
     }
 }
 

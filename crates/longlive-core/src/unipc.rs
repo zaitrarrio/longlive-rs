@@ -247,7 +247,13 @@ impl<B: Backend> UniPc<B> {
     /// `scheduler.step(flow, t, x)`: `x` (the sample the flow was predicted
     /// at) becomes the next sample, in place.
     pub fn step(&mut self, be: &B, flow: &B::Buf, x: &B::Buf) {
-        let n = self.n;
+        self.step_n(be, flow, x, self.n);
+    }
+
+    /// [`UniPc::step`] on the first `n` elements (a shorter block in the
+    /// same buffers: LongLive 2.0's one-frame first block).
+    pub fn step_n(&mut self, be: &B, flow: &B::Buf, x: &B::Buf, n: usize) {
+        assert!(n <= self.n, "UniPC buffers hold {} values, not {n}", self.n);
         let sigma = self.sigma();
         // The converted output x0 = x − σ·flow into a free slot.
         let new = (0..3)
