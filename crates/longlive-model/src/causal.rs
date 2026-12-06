@@ -56,7 +56,7 @@
 use crate::dit::{Prompt, StepMods, WanDit, Workspace};
 use longlive_core::{
     Backend, Error, Result,
-    rng::Rng,
+    rng::{Noise, Rng},
     rope::rope_table_at,
     unipc::{UniPc, UniPcSchedule},
 };
@@ -812,7 +812,7 @@ pub struct CausalRollout<'a, B: Backend> {
     v: B::Buf,
     v_neg: B::Buf,
     noise: B::Buf,
-    rng: Rng,
+    rng: Noise,
     next_frame: usize,
     blocks_done: usize,
     shot: usize,
@@ -914,7 +914,7 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
             v: be.alloc(n),
             v_neg: be.alloc(if cfg_on { n } else { 1 }),
             noise: be.alloc(n),
-            rng: Rng::new(seed),
+            rng: Noise::Rng(Rng::new(seed)),
             next_frame: 0,
             blocks_done: 0,
             shot: 0,
@@ -928,6 +928,18 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
 
     pub fn config(&self) -> &CausalConfig {
         &self.cfg
+    }
+
+    /// Draw the rollout's noise from `noise` instead of the seed: each
+    /// block's starting latent `[C, frames, h, w]`, then (DMD) one re-noise
+    /// draw of the same size per step after the first.
+    pub fn set_noise(&mut self, noise: Noise) {
+        self.rng = noise;
+    }
+
+    /// Replayed draws not consumed yet.
+    pub fn noise_remaining(&self) -> usize {
+        self.rng.remaining()
     }
 
     /// Latent frames generated so far.
@@ -1086,7 +1098,7 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
             neg.begin_block(be, start, nf)?;
         }
         let (cos, sin) = self.rope(be, start, nf);
-        be.write(&self.x, &self.rng.normal(n));
+        be.write(&self.x, &self.rng.normal(n)?);
         let i2v = self.image.is_some() && start == 0;
         match self.cfg.sampler.clone() {
             Sampler::Dmd => {
@@ -1096,7 +1108,7 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
                     let st = self.cfg.timesteps[i] / 1000.0;
                     let next = (i + 1 < steps).then(|| self.cfg.timesteps[i + 1] / 1000.0);
                     if next.is_some() {
-                        be.write(&self.noise, &self.rng.normal(n));
+                        be.write(&self.noise, &self.rng.normal(n)?);
                     }
                     be.dmd_step(
                         &self.x,

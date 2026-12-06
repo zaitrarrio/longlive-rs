@@ -42,8 +42,15 @@ with CUDA and WebGPU). On that card with the real weights
 streams 832×480 at 20.8 fps (first frames in 0.38 s) and LongLive 2.0
 streams 1280×704 at 13.1 fps, decode included; multi-shot stories, anchor
 memory, prompt switches, Infinity-RoPE and Plug on Wan2.2-5B all make clean
-clips. Not yet run on real weights: I2V, History Forcing, Plug on
-Wan2.1-14B, MovieBench folders.
+clips. Round 2 (`docs/runs/2026-12-06-runpod-pro6000-round2`) adds I2V,
+a 60 s History Forcing clip, Plug on Wan2.1-14B and a MovieBench movie (its
+cuts to new locations do not take yet). It also adds a side-by-side with the
+release's own PyTorch pipeline on the same noise and prompt embeddings:
+- one Plug DiT forward agrees at cosine 0.996 (40 dB);
+- the rollouts' first blocks agree at 0.98–0.99 and drift block by block,
+  about as far as our own runs drift when only the prompt-embedding rounding
+  changes;
+- the decoded clips are the release's scene frame for frame.
 
 ## Use
 

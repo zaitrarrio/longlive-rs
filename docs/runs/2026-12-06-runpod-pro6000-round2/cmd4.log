@@ -1,0 +1,588 @@
+3
+release ll1 try 1 exit 0 wall 86 s
+flash-attn missing: flash_attention -> SDPA in wan.modules, wan.modules.attention, wan.modules.clip, wan.modules.model
+Single GPU mode on device cuda
+Free VRAM 94.42730712890625 GB
+KV inference with 3 frames per block
+/root/venv/lib/python3.12/site-packages/peft/import_utils.py:52: FutureWarning: Support for Transformers < 5.6 is deprecated in PEFT and will be removed in the next release, v1.0. You have Transformers 4.57.6. Please upgrade to Transformers >= 5.6.
+  warnings.warn(
+LoRA enabled with config: {'type': 'lora', 'rank': 256, 'alpha': 256, 'dropout': 0.0, 'dtype': 'bfloat16', 'verbose': False}
+Applying LoRA to generator (inference)...
+LoRA target modules for generator: 300 Linear layers
+peft_config LoraConfig(task_type=None, peft_type=<PeftType.LORA: 'LORA'>, auto_mapping=None, peft_version='0.22.0', base_model_name_or_path=None, revision=None, inference_mode=False, r=256, target_modules={'ffn.0', 'k', 'q', 'ffn.2', 'o', 'v'}, exclude_modules=None, lora_alpha=256, lora_dropout=0.0, fan_in_fan_out=False, bias='none', use_rslora=False, modules_to_save=None, init_lora_weights=True, layers_to_transform=None, layers_pattern=None, rank_pattern={}, alpha_pattern={}, megatron_config=None, megatron_core='megatron.core', trainable_token_indices=None, loftq_config={}, eva_config=None, corda_config=None, astra_config=None, lora_ga_config=None, use_dora=False, velora_config=None, alora_invocation_tokens=None, use_qalora=False, qalora_group_size=16, monteclora_config=None, layer_replication=None, runtime_config=LoraRuntimeConfig(ephemeral_gpu_offload=False), lora_bias=False, target_parameters=None, use_bdlora=None, arrow_config=None, kasa_config=None, ensure_weight_tying=False)
+trainable params: 349,962,240 || all params: 1,768,959,040 || trainable%: 19.7835
+Loading LoRA checkpoint from /root/rel/ckpt/lora.pt
+LoRA weights loaded for generator
+Number of prompts: 1
+0it [00:00, ?it/s]sampled_noise.device cuda:0
+prompts ['A red fox trots through fresh snow in a pine forest at dawn, golden light between the trees, its breath steaming, cinematic.']
+Moving DynamicSwap_WanTextEncoder to cuda:0 with preserved memory: 85.16283082962036 GB
+kv_cache_size: 18720 (policy: int->local, size=12, frame_seq_length: 1560, num_output_frames: 30)
+[inference] local_attn_size set on model: 12
+/root/venv/lib/python3.12/site-packages/torchvision/io/_video_deprecation_warning.py:5: UserWarning: The video decoding and encoding capabilities of torchvision are deprecated from version 0.22 and will be removed in version 0.24. We recommend that you migrate to TorchCodec, where we'll consolidate the future decoding/encoding capabilities of PyTorch: 
+  warnings.warn(
+1it [00:12, 12.92s/it]1it [00:12, 12.92s/it]
+recorded 40 noise draws (10 blocks, 3 re-noise each), 1 prompts, latents [16, 30, 60, 104] -> /root/sbs/ll1
+uploaded rel-ll1 948993
+uploaded sbs/ll1/release-latents.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 0.0s
+lora longlive-1.3b-lora.safetensors ×1: 300 modules
+load 6.7s
+Longlive: 10 blocks (3 latent frames each), cache 12 (sink 3, Window), Dmd, 1 shots
+noise: 40 recorded draws from /root/sbs/ll1/noise.safetensors
+117 frames (7.3 s at 16 fps) in 5.41s (21.6 fps, first frames at 0.37s)
+wrote ll1-embeds.y4m
+wrote /root/sbs/ll1/ours-embeds.safetensors ([16, 30, 60, 104])
+ll1-embeds exit 0 wall 15 s
+uploaded ll1-embeds 2081973
+uploaded sbs/ll1/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 3.9s
+lora longlive-1.3b-lora.safetensors ×1: 300 modules
+load 5.1s
+Longlive: 10 blocks (3 latent frames each), cache 12 (sink 3, Window), Dmd, 1 shots
+noise: 40 recorded draws from /root/sbs/ll1/noise.safetensors
+117 frames (7.3 s at 16 fps) in 5.46s (21.4 fps, first frames at 0.37s)
+wrote ll1-te.y4m
+wrote /root/sbs/ll1/ours-te.safetensors ([16, 30, 60, 104])
+ll1-te exit 0 wall 18 s
+uploaded ll1-te 2074777
+uploaded sbs/ll1/ours-te.safetensors
+release /root/sbs/ll1/latents.safetensors: [16, 30, 60, 104]
+/root/sbs/ll1/ours-embeds.safetensors: [16, 30, 60, 104]
+      0    0.1328  0.99115    35.03
+      1    0.1279  0.99180    35.80
+      2    0.1278  0.99182    34.36
+      3    0.1395  0.99024    33.94
+      4    0.1581  0.98745    32.84
+      5    0.1604  0.98713    31.93
+      6    0.1820  0.98340    31.63
+      7    0.1888  0.98217    30.47
+      8    0.2046  0.97904    29.78
+      9    0.2122  0.97748    29.44
+     10    0.2357  0.97221    28.58
+     11    0.2480  0.96931    27.86
+     12    0.2734  0.96257    27.31
+     13    0.2815  0.96031    26.49
+     14    0.2989  0.95529    26.31
+     15    0.3162  0.94990    25.86
+     16    0.3237  0.94741    25.58
+     17    0.3291  0.94564    25.20
+     18    0.3369  0.94294    25.99
+     19    0.3524  0.93766    24.93
+     20    0.3648  0.93332    24.92
+     21    0.3727  0.93042    24.34
+     22    0.3894  0.92380    23.89
+     23    0.4024  0.91853    23.33
+     24    0.4142  0.91361    23.03
+     25    0.4182  0.91204    23.15
+     26    0.4177  0.91278    23.57
+     27    0.4271  0.90866    23.62
+     28    0.4293  0.90760    23.50
+     29    0.4305  0.90668    23.25
+  block   rel_err   cosine   psnr_dB
+      0    0.1288  0.99169    35.96
+      1    0.1529  0.98828    33.31
+      2    0.1918  0.98157    31.29
+      3    0.2323  0.97303    28.82
+      4    0.2846  0.95943    27.04
+      5    0.3230  0.94767    25.72
+      6    0.3515  0.93799    25.67
+      7    0.3883  0.92428    24.03
+      8    0.4167  0.91281    23.68
+      9    0.4290  0.90764    23.74
+  all      0.3132  0.95083    27.52
+/root/sbs/ll1/ours-te.safetensors: [16, 30, 60, 104]
+      0    0.3167  0.94962    27.48
+      1    0.3244  0.94682    27.71
+      2    0.3162  0.94959    26.48
+      3    0.3383  0.94240    26.25
+      4    0.3712  0.93053    25.43
+      5    0.3864  0.92522    24.29
+      6    0.4154  0.91338    24.46
+      7    0.4172  0.91277    23.58
+      8    0.4335  0.90609    23.26
+      9    0.4453  0.90102    23.01
+     10    0.4609  0.89393    22.75
+     11    0.4634  0.89300    22.43
+     12    0.4870  0.88113    22.29
+     13    0.4897  0.87968    21.68
+     14    0.4963  0.87648    21.90
+     15    0.5085  0.86976    21.73
+     16    0.5265  0.86008    21.36
+     17    0.5437  0.85048    20.84
+     18    0.5636  0.83883    21.52
+     19    0.5855  0.82687    20.52
+     20    0.5976  0.81996    20.63
+     21    0.5962  0.82058    20.26
+     22    0.6031  0.81655    20.09
+     23    0.6112  0.81181    19.70
+     24    0.6089  0.81311    19.69
+     25    0.6176  0.80758    19.76
+     26    0.6140  0.80919    20.23
+     27    0.6119  0.80944    20.50
+     28    0.6213  0.80291    20.29
+     29    0.6364  0.79196    19.85
+  block   rel_err   cosine   psnr_dB
+      0    0.3192  0.94862    28.07
+      1    0.3658  0.93273    25.73
+      2    0.4219  0.91079    24.44
+      3    0.4565  0.89602    22.96
+      4    0.4909  0.87913    22.31
+      5    0.5264  0.86018    21.47
+      6    0.5823  0.82858    21.28
+      7    0.6035  0.81633    20.20
+      8    0.6135  0.80998    20.32
+      9    0.6234  0.80139    20.50
+  all      0.5171  0.86528    23.17
+release ll2 try 1 exit 0 wall 99 s
+ 50%|█████     | 2/4 [00:00<00:00,  2.41it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.41it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.41it/s][A100%|██████████| 4/4 [00:01<00:00,  2.41it/s]
+
+  0%|          | 0/4 [00:00<?, ?it/s][A
+ 25%|██▌       | 1/4 [00:00<00:01,  2.11it/s][A
+ 50%|█████     | 2/4 [00:00<00:00,  2.11it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.11it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.11it/s][A100%|██████████| 4/4 [00:01<00:00,  2.11it/s]
+
+  0%|          | 0/4 [00:00<?, ?it/s][A
+ 25%|██▌       | 1/4 [00:00<00:01,  2.02it/s][A
+ 50%|█████     | 2/4 [00:00<00:00,  2.07it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.09it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.10it/s][A100%|██████████| 4/4 [00:01<00:00,  2.09it/s]
+
+  0%|          | 0/4 [00:00<?, ?it/s][A
+ 25%|██▌       | 1/4 [00:00<00:01,  2.02it/s][A
+ 50%|█████     | 2/4 [00:00<00:00,  2.07it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.09it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.10it/s][A100%|██████████| 4/4 [00:01<00:00,  2.09it/s]
+/root/venv/lib/python3.12/site-packages/torchvision/io/_video_deprecation_warning.py:5: UserWarning: The video decoding and encoding capabilities of torchvision are deprecated from version 0.22 and will be removed in version 0.24. We recommend that you migrate to TorchCodec, where we'll consolidate the future decoding/encoding capabilities of PyTorch: 
+  warnings.warn(
+1it [00:38, 38.56s/it]1it [00:38, 38.57s/it]
+recorded 6 noise draws (6 blocks, 0 re-noise each), 1 prompts, latents [48, 48, 44, 80] -> /root/sbs/ll2
+uploaded rel-ll2 2979045
+uploaded sbs/ll2/release-latents.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 0.0s
+load 17.2s
+Longlive2: 6 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+noise: 6 recorded draws from /root/sbs/ll2/noise.safetensors
+189 frames (7.9 s at 24 fps) in 13.44s (14.1 fps, first frames at 1.55s)
+wrote ll2-embeds.y4m
+wrote /root/sbs/ll2/ours-embeds.safetensors ([48, 48, 44, 80])
+ll2-embeds exit 0 wall 33 s
+uploaded ll2-embeds 5481793
+uploaded sbs/ll2/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 4.5s
+load 16.7s
+Longlive2: 6 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+noise: 6 recorded draws from /root/sbs/ll2/noise.safetensors
+189 frames (7.9 s at 24 fps) in 13.54s (14.0 fps, first frames at 1.56s)
+wrote ll2-te.y4m
+wrote /root/sbs/ll2/ours-te.safetensors ([48, 48, 44, 80])
+ll2-te exit 0 wall 38 s
+uploaded ll2-te 5544588
+uploaded sbs/ll2/ours-te.safetensors
+release /root/sbs/ll2/latents.safetensors: [48, 48, 44, 80]
+/root/sbs/ll2/ours-embeds.safetensors: [48, 48, 44, 80]
+      0    0.2004  0.97997    33.16
+      1    0.1925  0.98151    33.42
+      2    0.1893  0.98214    34.42
+      3    0.1804  0.98379    34.45
+      4    0.1829  0.98333    34.33
+      5    0.1838  0.98318    34.07
+      6    0.1970  0.98066    33.02
+      7    0.1882  0.98235    33.75
+      8    0.2328  0.97294    32.19
+      9    0.2600  0.96621    31.04
+     10    0.2747  0.96227    30.21
+     11    0.2877  0.95860    29.61
+     12    0.3007  0.95483    29.39
+     13    0.3133  0.95087    29.07
+     14    0.3414  0.94197    28.20
+     15    0.3522  0.93807    27.52
+     16    0.3828  0.92653    27.48
+     17    0.4050  0.91843    26.71
+     18    0.4339  0.90633    26.63
+     19    0.4428  0.90245    26.80
+     20    0.4496  0.89942    25.72
+     21    0.4552  0.89671    26.20
+     22    0.4642  0.89290    26.16
+     23    0.4675  0.89083    26.14
+     24    0.5088  0.87090    25.40
+     25    0.5256  0.86266    25.24
+     26    0.5412  0.85423    24.83
+     27    0.5430  0.85307    24.88
+     28    0.5562  0.84647    24.15
+     29    0.5572  0.84512    24.97
+     30    0.5765  0.83545    24.09
+     31    0.5662  0.84088    24.09
+     32    0.6082  0.81629    23.97
+     33    0.6251  0.80654    23.16
+     34    0.6159  0.81164    23.70
+     35    0.6192  0.80937    23.51
+     36    0.6179  0.80960    24.67
+     37    0.5983  0.82137    23.76
+     38    0.5916  0.82640    23.78
+     39    0.5831  0.83185    23.79
+     40    0.6030  0.82060    23.42
+     41    0.6019  0.82166    23.80
+     42    0.6053  0.81839    23.41
+     43    0.6079  0.81665    25.12
+     44    0.5945  0.82385    23.51
+     45    0.6052  0.81727    23.40
+     46    0.5983  0.82055    23.48
+     47    0.6078  0.81391    24.57
+  block   rel_err   cosine   psnr_dB
+      0    0.1883  0.98232    35.31
+      1    0.2976  0.95575    30.11
+      2    0.4388  0.90406    27.19
+      3    0.5474  0.85099    25.33
+      4    0.6076  0.81661    24.83
+      5    0.6030  0.81909    25.35
+  all      0.4728  0.88866    27.94
+/root/sbs/ll2/ours-te.safetensors: [48, 48, 44, 80]
+      0    0.2462  0.96977    31.38
+      1    0.2486  0.96917    31.20
+      2    0.2257  0.97459    32.89
+      3    0.2138  0.97717    32.97
+      4    0.2146  0.97703    32.94
+      5    0.2147  0.97704    32.72
+      6    0.2260  0.97453    31.83
+      7    0.2201  0.97586    32.39
+      8    0.2514  0.96849    31.52
+      9    0.2807  0.96068    30.38
+     10    0.2871  0.95888    29.83
+     11    0.2838  0.95979    29.72
+     12    0.2924  0.95731    29.63
+     13    0.3077  0.95271    29.23
+     14    0.3040  0.95397    29.21
+     15    0.3084  0.95251    28.67
+     16    0.3400  0.94282    28.51
+     17    0.3408  0.94230    28.20
+     18    0.3528  0.93803    28.43
+     19    0.3686  0.93242    28.39
+     20    0.3720  0.93128    27.36
+     21    0.3660  0.93325    28.09
+     22    0.3726  0.93081    28.07
+     23    0.3838  0.92636    27.85
+     24    0.4169  0.91355    27.13
+     25    0.4339  0.90629    26.91
+     26    0.4359  0.90539    26.70
+     27    0.4464  0.90068    26.58
+     28    0.4557  0.89629    25.88
+     29    0.4568  0.89560    26.69
+     30    0.4601  0.89502    26.05
+     31    0.4649  0.89271    25.80
+     32    0.4964  0.87761    25.74
+     33    0.4934  0.87956    25.21
+     34    0.5025  0.87400    25.47
+     35    0.5074  0.87168    25.24
+     36    0.5096  0.87061    26.34
+     37    0.5171  0.86693    25.02
+     38    0.5086  0.87173    25.09
+     39    0.5036  0.87415    25.06
+     40    0.5313  0.86045    24.52
+     41    0.5331  0.85912    24.85
+     42    0.5350  0.85781    24.49
+     43    0.5459  0.85187    26.06
+     44    0.5322  0.85911    24.47
+     45    0.5399  0.85465    24.40
+     46    0.5495  0.84964    24.22
+     47    0.5613  0.84222    25.26
+  block   rel_err   cosine   psnr_dB
+      0    0.2238  0.97503    33.82
+      1    0.2899  0.95807    30.34
+      2    0.3625  0.93461    28.85
+      3    0.4467  0.90063    27.09
+      4    0.5049  0.87328    26.44
+      5    0.5412  0.85432    26.29
+  all      0.4097  0.91642    29.19
+release i2v try 1 exit 0 wall 100 s
+ 50%|█████     | 2/4 [00:00<00:00,  2.40it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.40it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.40it/s][A100%|██████████| 4/4 [00:01<00:00,  2.40it/s]
+
+  0%|          | 0/4 [00:00<?, ?it/s][A
+ 25%|██▌       | 1/4 [00:00<00:01,  2.11it/s][A
+ 50%|█████     | 2/4 [00:00<00:00,  2.11it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.11it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.11it/s][A100%|██████████| 4/4 [00:01<00:00,  2.11it/s]
+
+  0%|          | 0/4 [00:00<?, ?it/s][A
+ 25%|██▌       | 1/4 [00:00<00:01,  2.02it/s][A
+ 50%|█████     | 2/4 [00:00<00:00,  2.07it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.09it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.10it/s][A100%|██████████| 4/4 [00:01<00:00,  2.08it/s]
+
+  0%|          | 0/4 [00:00<?, ?it/s][A
+ 25%|██▌       | 1/4 [00:00<00:01,  2.02it/s][A
+ 50%|█████     | 2/4 [00:00<00:00,  2.07it/s][A
+ 75%|███████▌  | 3/4 [00:01<00:00,  2.09it/s][A
+100%|██████████| 4/4 [00:01<00:00,  2.10it/s][A100%|██████████| 4/4 [00:01<00:00,  2.08it/s]
+/root/venv/lib/python3.12/site-packages/torchvision/io/_video_deprecation_warning.py:5: UserWarning: The video decoding and encoding capabilities of torchvision are deprecated from version 0.22 and will be removed in version 0.24. We recommend that you migrate to TorchCodec, where we'll consolidate the future decoding/encoding capabilities of PyTorch: 
+  warnings.warn(
+1it [00:38, 38.38s/it]1it [00:38, 38.38s/it]
+recorded 6 noise draws (6 blocks, 0 re-noise each), 1 prompts, latents [48, 48, 44, 80] -> /root/sbs/i2v
+uploaded rel-i2v 1648511
+uploaded sbs/i2v/release-latents.safetensors
+uploaded sbs/i2v/release-image-latent.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 0.0s
+load 16.7s
+Longlive2: 6 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+noise: 6 recorded draws from /root/sbs/i2v/noise.safetensors
+189 frames (7.9 s at 24 fps) in 13.56s (13.9 fps, first frames at 1.66s)
+wrote i2v-embeds.y4m
+wrote /root/sbs/i2v/ours-embeds.safetensors ([48, 48, 44, 80])
+i2v-embeds exit 0 wall 34 s
+uploaded i2v-embeds 3662847
+uploaded sbs/i2v/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 4.8s
+load 14.1s
+Longlive2: 6 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+noise: 6 recorded draws from /root/sbs/i2v/noise.safetensors
+189 frames (7.9 s at 24 fps) in 13.52s (14.0 fps, first frames at 1.64s)
+wrote i2v-te.y4m
+wrote /root/sbs/i2v/ours-te.safetensors ([48, 48, 44, 80])
+i2v-te exit 0 wall 35 s
+uploaded i2v-te 3629799
+uploaded sbs/i2v/ours-te.safetensors
+release /root/sbs/i2v/latents.safetensors: [48, 48, 44, 80]
+/root/sbs/i2v/ours-embeds.safetensors: [48, 48, 44, 80]
+      0    0.0000  1.00000      inf
+      1    0.0293  0.99957    49.98
+      2    0.0419  0.99912    46.99
+      3    0.0890  0.99604    40.06
+      4    0.1401  0.99018    35.80
+      5    0.1600  0.98721    34.60
+      6    0.1520  0.98848    35.61
+      7    0.1653  0.98639    34.05
+      8    0.2089  0.97825    32.66
+      9    0.2446  0.97011    31.17
+     10    0.2870  0.95890    29.79
+     11    0.3060  0.95313    29.53
+     12    0.3564  0.93627    27.86
+     13    0.3779  0.92802    27.94
+     14    0.3655  0.93291    28.16
+     15    0.4008  0.91935    26.78
+     16    0.4250  0.90950    26.48
+     17    0.4309  0.90689    26.16
+     18    0.4335  0.90579    25.97
+     19    0.4198  0.91189    26.90
+     20    0.4127  0.91445    27.08
+     21    0.4150  0.91352    26.72
+     22    0.4117  0.91435    27.14
+     23    0.4218  0.91006    26.81
+     24    0.4428  0.90085    26.84
+     25    0.4533  0.89630    26.32
+     26    0.4526  0.89685    25.85
+     27    0.4484  0.89877    25.97
+     28    0.4540  0.89601    26.00
+     29    0.4767  0.88503    25.16
+     30    0.5109  0.86856    24.74
+     31    0.4947  0.87785    25.25
+     32    0.4803  0.88549    25.67
+     33    0.4834  0.88441    24.76
+     34    0.4927  0.88046    25.24
+     35    0.4867  0.88248    25.36
+     36    0.4817  0.88462    26.10
+     37    0.4755  0.88744    26.29
+     38    0.4924  0.87933    25.73
+     39    0.5225  0.86335    25.06
+     40    0.5801  0.83324    24.06
+     41    0.5882  0.82826    23.69
+     42    0.5979  0.82056    23.51
+     43    0.6358  0.79629    22.85
+     44    0.6671  0.77602    22.32
+     45    0.6734  0.77110    21.87
+     46    0.6771  0.76861    21.90
+     47    0.6775  0.77032    22.50
+  block   rel_err   cosine   psnr_dB
+      0    0.1224  0.99252    38.08
+      1    0.3262  0.94668    29.43
+      2    0.4213  0.91081    27.30
+      3    0.4674  0.88994    26.32
+      4    0.4897  0.88089    26.37
+      5    0.6389  0.79535    23.35
+  all      0.4479  0.89951    27.35
+/root/sbs/i2v/ours-te.safetensors: [48, 48, 44, 80]
+      0    0.0000  1.00000      inf
+      1    0.0343  0.99942    48.61
+      2    0.0528  0.99861    44.97
+      3    0.1002  0.99498    39.03
+      4    0.1726  0.98510    33.99
+      5    0.1800  0.98382    33.58
+      6    0.1562  0.98784    35.38
+      7    0.1785  0.98412    33.39
+      8    0.2033  0.97941    32.89
+      9    0.2304  0.97358    31.69
+     10    0.2631  0.96554    30.55
+     11    0.2747  0.96241    30.46
+     12    0.3048  0.95371    29.21
+     13    0.3176  0.94980    29.46
+     14    0.3164  0.95019    29.42
+     15    0.3165  0.95011    28.83
+     16    0.3227  0.94829    28.87
+     17    0.3284  0.94639    28.52
+     18    0.3374  0.94333    28.15
+     19    0.3578  0.93615    28.28
+     20    0.3762  0.92925    27.88
+     21    0.4039  0.91831    26.96
+     22    0.4336  0.90594    26.69
+     23    0.4344  0.90537    26.55
+     24    0.4447  0.90063    26.80
+     25    0.4500  0.89834    26.39
+     26    0.4495  0.89898    25.91
+     27    0.4397  0.90345    26.14
+     28    0.4373  0.90437    26.32
+     29    0.4357  0.90501    25.94
+     30    0.4537  0.89713    25.77
+     31    0.4541  0.89715    25.99
+     32    0.4825  0.88413    25.63
+     33    0.5072  0.87164    24.34
+     34    0.5112  0.86895    24.92
+     35    0.5124  0.86833    24.91
+     36    0.5174  0.86508    25.48
+     37    0.5299  0.85852    25.35
+     38    0.5281  0.86058    25.12
+     39    0.5146  0.86715    25.19
+     40    0.5972  0.82362    23.81
+     41    0.6448  0.79367    22.89
+     42    0.6480  0.79052    22.82
+     43    0.6597  0.78049    22.53
+     44    0.6697  0.77510    22.29
+     45    0.6718  0.77428    21.89
+     46    0.6872  0.76356    21.77
+     47    0.6899  0.76338    22.35
+  block   rel_err   cosine   psnr_dB
+      0    0.1367  0.99068    37.12
+      1    0.2823  0.96033    30.68
+      2    0.3774  0.92891    28.26
+      3    0.4456  0.90062    26.73
+      4    0.5134  0.86789    25.96
+      5    0.6594  0.78291    23.07
+  all      0.4430  0.90195    27.45
+release (48, 1, 44, 80) ours (48, 1, 44, 80)
+image latent rel_err 0.00996 cosine 0.999950 psnr 59.21
+release plug5b try 1 exit 0 wall 91 s
+flash-attn missing: flash_attention -> SDPA in wan_5b.modules.attention
+/root/venv/lib/python3.12/site-packages/peft/import_utils.py:52: FutureWarning: Support for Transformers < 5.6 is deprecated in PEFT and will be removed in the next release, v1.0. You have Transformers 4.57.6. Please upgrade to Transformers >= 5.6.
+  warnings.warn(
+Saved case_00.mp4
+Plug: noise [1, 32, 48, 44, 80] (sha matches the release's), 1 prompts, latents -> /root/sbs/plug5b
+uploaded rel-plug5b 10154132
+uploaded sbs/plug5b/release-latents.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 0.0s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 22.0s
+wrote /root/sbs/plug5b/ours-embeds.safetensors
+total 7.57s  denoise 6.92s (["1.72", "1.73", "1.74", "1.73"])  decode 0.33s
+wrote plug5b-embeds.y4m (125 frames 1280x704)
+plug5b-embeds exit 0 wall 33 s
+uploaded plug5b-embeds 4287927
+uploaded sbs/plug5b/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 4.1s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 18.8s
+wrote /root/sbs/plug5b/ours-te.safetensors
+total 7.54s  denoise 6.91s (["1.72", "1.73", "1.73", "1.73"])  decode 0.33s
+wrote plug5b-te.y4m (125 frames 1280x704)
+plug5b-te exit 0 wall 34 s
+uploaded plug5b-te 4316096
+uploaded sbs/plug5b/ours-te.safetensors
+release /root/sbs/plug5b/latents.safetensors: [48, 32, 44, 80]
+/root/sbs/plug5b/ours-embeds.safetensors: [48, 32, 44, 80]
+      0    0.3533  0.93808    29.33
+      1    0.3098  0.95254    29.40
+      2    0.3063  0.95361    29.56
+      3    0.2961  0.95658    29.89
+      4    0.2894  0.95843    30.08
+      5    0.2749  0.96255    29.96
+      6    0.2632  0.96568    30.79
+      7    0.2516  0.96872    30.92
+      8    0.2544  0.96799    31.77
+      9    0.2455  0.97014    31.39
+     10    0.2366  0.97221    31.50
+     11    0.2376  0.97199    31.39
+     12    0.2258  0.97471    31.97
+     13    0.2294  0.97397    31.72
+     14    0.2195  0.97611    32.02
+     15    0.2163  0.97691    32.59
+     16    0.2153  0.97707    32.26
+     17    0.2169  0.97672    32.26
+     18    0.2257  0.97471    32.28
+     19    0.2356  0.97249    32.00
+     20    0.2386  0.97184    31.98
+     21    0.2555  0.96766    31.36
+     22    0.2522  0.96843    30.95
+     23    0.2550  0.96775    31.29
+     24    0.2562  0.96741    31.69
+     25    0.2670  0.96466    30.91
+     26    0.2655  0.96508    29.89
+     27    0.2775  0.96189    30.94
+     28    0.2883  0.95879    29.97
+     29    0.2895  0.95833    29.73
+     30    0.2917  0.95764    30.49
+     31    0.2948  0.95679    30.21
+  block   rel_err   cosine   psnr_dB
+      0    0.2594  0.96666    32.03
+  all      0.2594  0.96666    32.03
+/root/sbs/plug5b/ours-te.safetensors: [48, 32, 44, 80]
+      0    0.3094  0.95270    30.48
+      1    0.2817  0.96066    30.23
+      2    0.2855  0.95962    30.17
+      3    0.2801  0.96118    30.37
+      4    0.2787  0.96145    30.41
+      5    0.2738  0.96290    29.99
+      6    0.2600  0.96648    30.90
+      7    0.2490  0.96931    31.01
+      8    0.2536  0.96822    31.79
+      9    0.2479  0.96959    31.31
+     10    0.2477  0.96962    31.10
+     11    0.2512  0.96874    30.91
+     12    0.2497  0.96914    31.10
+     13    0.2488  0.96937    31.01
+     14    0.2301  0.97373    31.61
+     15    0.2250  0.97500    32.24
+     16    0.2267  0.97455    31.81
+     17    0.2262  0.97464    31.89
+     18    0.2308  0.97358    32.08
+     19    0.2396  0.97153    31.85
+     20    0.2421  0.97105    31.86
+     21    0.2614  0.96618    31.16
+     22    0.2622  0.96589    30.61
+     23    0.2704  0.96375    30.78
+     24    0.2634  0.96562    31.45
+     25    0.2663  0.96495    30.93
+     26    0.2681  0.96442    29.81
+     27    0.2743  0.96273    31.04
+     28    0.2813  0.96072    30.18
+     29    0.2835  0.96008    29.91
+     30    0.2834  0.96020    30.75
+     31    0.2862  0.95934    30.46
+  block   rel_err   cosine   psnr_dB
+      0    0.2599  0.96655    32.01
+  all      0.2599  0.96655    32.01
+== /root/out/cmp-i2v-image-latent.log
+== /root/out/cmp-i2v.log
+== /root/out/cmp-ll1.log
+== /root/out/cmp-ll2.log
+== /root/out/cmp-plug5b.log
+== /root/out/rel-i2v-config.yaml
+== /root/out/rel-ll1-config.yaml
+== /root/out/rel-ll2-config.yaml
+== /root/out/rel-i2v-prompts.json
+== /root/out/rel-ll1-prompts.json
+== /root/out/rel-ll2-prompts.json
+== /root/out/rel-plug5b-prompts.json
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         400G  213G  188G  54% /
+exit 0
+

@@ -117,6 +117,13 @@ pub struct PlugArgs {
     pub tae_chunk: usize,
     #[arg(long, default_value = "native")]
     pub weights: WeightQuant,
+    /// Start from recorded noise instead of the seed: `noise.00000`
+    /// `[C, F, h, w]` (`release_side_by_side.py`'s layout).
+    #[arg(long)]
+    pub noise_replay: Option<PathBuf>,
+    /// Also write the denoised latent, `latents` `[C, F, h, w]` f32.
+    #[arg(long)]
+    pub latents_out: Option<PathBuf>,
 }
 
 pub fn run<B: Backend>(be: &B, a: &PlugArgs) -> Result<()> {
@@ -212,8 +219,24 @@ pub fn run<B: Backend>(be: &B, a: &PlugArgs) -> Result<()> {
     };
     let mut t = Timings::default();
     let t0 = std::time::Instant::now();
-    let latent = pipe.denoise_unipc(
+    let noise = match &a.noise_replay {
+        Some(p) => {
+            let mut n = longlive_core::rng::Noise::replay(p)?;
+            let v = n.normal(g.latent_len(&cfg))?;
+            if n.remaining() > 0 {
+                bail!(
+                    "{}: {} draws left unused; plug takes one",
+                    p.display(),
+                    n.remaining()
+                );
+            }
+            v
+        }
+        None => longlive_core::rng::Rng::new(a.seed).normal(g.latent_len(&cfg)),
+    };
+    let latent = pipe.denoise_unipc_from(
         be,
+        noise,
         &e,
         neg.as_deref(),
         a.steps,
@@ -223,6 +246,20 @@ pub fn run<B: Backend>(be: &B, a: &PlugArgs) -> Result<()> {
         &mut t,
         &mut |_| {},
     )?;
+    if let Some(p) = &a.latents_out {
+        let (lt, lh, lw) = g.latent_for(&cfg);
+        longlive_core::export::write(
+            p,
+            &[(
+                "latents".into(),
+                safetensors::Dtype::F32,
+                vec![cfg.out_channels, lt, lh, lw],
+                longlive_core::export::f32_bytes(&latent),
+            )],
+            Default::default(),
+        )?;
+        println!("wrote {}", p.display());
+    }
     let video = pipe.decode(be, &latent, &g, a.tae_chunk, &mut t);
     println!(
         "total {:.2}s  denoise {:.2}s ({:?})  decode {:.2}s",

@@ -1,0 +1,75 @@
+== boot Sun Dec  6 18:36:12 UTC 2026 pod asxqr3ud8glsl4
+Sun Dec  6 18:36:12 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA RTX PRO 6000 Blac...    On  |   00000000:71:00.0 Off |                    0 |
+| N/A   31C    P8             40W /  600W |       0MiB /  97887MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+               total        used        free      shared  buff/cache   available
+Mem:             755         239         293         103         331         515
+Swap:              0           0           0
+256
+Filesystem                Size  Used Avail Use% Mounted on
+overlay                   400G   81M  400G   1% /
+mfs#euro.runpod.net:9421  2.3P  1.9P  427T  82% /workspace
+W:  Key is stored in legacy trusted.gpg keyring (/etc/apt/trusted.gpg), see the DEPRECATION section in apt-key(8) for details.
+debconf: delaying package configuration, since apt-utils is not installed
+apt ok
+total 4
+drwx------ 2 root root 4096 Dec  6 18:36 .
+drwxr-xr-x 1 root root  164 Dec  6 18:36 ..
+lrwxrwxrwx 1 root root   48 Dec  6 18:36 FastH3-4-step-Preview-v1-LoRA -> /workspace/weights/FastH3-4-step-Preview-v1-LoRA
+lrwxrwxrwx 1 root root   28 Dec  6 18:36 auxiliary -> /workspace/weights/auxiliary
+lrwxrwxrwx 1 root root   41 Dec  6 18:36 fasth3-4step-vsa-nvfp4 -> /workspace/weights/fasth3-4step-vsa-nvfp4
+lrwxrwxrwx 1 root root   39 Dec  6 18:36 fasth3-omni-8step-v1 -> /workspace/weights/fasth3-omni-8step-v1
+lrwxrwxrwx 1 root root   36 Dec  6 18:36 fasth3-trim-8step -> /workspace/weights/fasth3-trim-8step
+lrwxrwxrwx 1 root root   42 Dec  6 18:36 fasth3-trim-8step-nvfp4 -> /workspace/weights/fasth3-trim-8step-nvfp4
+lrwxrwxrwx 1 root root   48 Dec  6 18:36 fasth3-trim-8step-nvfp4-comfy -> /workspace/weights/fasth3-trim-8step-nvfp4-comfy
+lrwxrwxrwx 1 root root   60 Dec  6 18:36 fasth3-trim-8step-nvfp4.broken-2026-12-03 -> /workspace/weights/fasth3-trim-8step-nvfp4.broken-2026-12-03
+lrwxrwxrwx 1 root root   33 Dec  6 18:36 fasth3-v1-bf16 -> /workspace/weights/fasth3-v1-bf16
+lrwxrwxrwx 1 root root   34 Dec  6 18:36 fasth3-v2-nvfp4 -> /workspace/weights/fasth3-v2-nvfp4
+lrwxrwxrwx 1 root root   33 Dec  6 18:36 fastwan-public -> /workspace/weights/fastwan-public
+lrwxrwxrwx 1 root root   33 Dec  6 18:36 fastwan21-1.3b -> /workspace/weights/fastwan21-1.3b
+lrwxrwxrwx 1 root root   36 Dec  6 18:36 fastwan22-ti2v-5b -> /workspace/weights/fastwan22-ti2v-5b
+lrwxrwxrwx 1 root root   27 Dec  6 18:36 h3-8step -> /workspace/weights/h3-8step
+lrwxrwxrwx 1 root root   33 Dec  6 18:36 h3-8step-mxfp8 -> /workspace/weights/h3-8step-mxfp8
+lrwxrwxrwx 1 root root   26 Dec  6 18:36 h3-base -> /workspace/weights/h3-base
+lrwxrwxrwx 1 root root   28 Dec  6 18:36 h3-ref2va -> /workspace/weights/h3-ref2va
+lrwxrwxrwx 1 root root   28 Dec  6 18:36 h3-to-ltx -> /workspace/weights/h3-to-ltx
+lrwxrwxrwx 1 root root   32 Dec  6 18:36 h3-turbo-fl2v -> /workspace/weights/h3-turbo-fl2v
+lrwxrwxrwx 1 root root   33 Dec  6 18:36 h3-turbo-loras -> /workspace/weights/h3-turbo-loras
+lrwxrwxrwx 1 root root   32 Dec  6 18:36 longlive-plug -> /workspace/weights/longlive-plug
+lrwxrwxrwx 1 root root   30 Dec  6 18:36 longlive-rs -> /workspace/weights/longlive-rs
+lrwxrwxrwx 1 root root   24 Dec  6 18:36 ltx25 -> /workspace/weights/ltx25
+lrwxrwxrwx 1 root root   28 Dec  6 18:36 ltx25-dev -> /workspace/weights/ltx25-dev
+lrwxrwxrwx 1 root root   44 Dec  6 18:36 ltx25-ic-lora-ingredients -> /workspace/weights/ltx25-ic-lora-ingredients
+lrwxrwxrwx 1 root root   40 Dec  6 18:36 open-h3-regenerate-2k -> /workspace/weights/open-h3-regenerate-2k
+lrwxrwxrwx 1 root root   31 Dec  6 18:36 pika-h3-flex -> /workspace/weights/pika-h3-flex
+lrwxrwxrwx 1 root root   31 Dec  6 18:36 sfwan21-1.3b -> /workspace/weights/sfwan21-1.3b
+lrwxrwxrwx 1 root root   27 Dec  6 18:36 upscaler -> /workspace/weights/upscaler
+lrwxrwxrwx 1 root root   39 Dec  6 18:36 vdn-h3-dmd-250-turbo -> /workspace/weights/vdn-h3-dmd-250-turbo
+lrwxrwxrwx 1 root root   38 Dec  6 18:36 vdn-h3-stage-b-2000 -> /workspace/weights/vdn-h3-stage-b-2000
+lrwxrwxrwx 1 root root   32 Dec  6 18:36 wan21-t2v-14b -> /workspace/weights/wan21-t2v-14b
+lrwxrwxrwx 1 root root   32 Dec  6 18:36 wan22-ti2v-5b -> /workspace/weights/wan22-ti2v-5b
+binary ok
+READY
+== cmd 1 Sun Dec  6 18:37:00 UTC 2026
+== cmd 2 Sun Dec  6 18:40:43 UTC 2026
+== cmd 3 Sun Dec  6 18:53:31 UTC 2026
+== cmd 4 Sun Dec  6 18:59:22 UTC 2026
+== cmd 5 Sun Dec  6 19:11:31 UTC 2026
+

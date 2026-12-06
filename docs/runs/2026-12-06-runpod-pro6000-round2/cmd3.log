@@ -1,0 +1,237 @@
+release ll1 exit 1 wall 1 s
+Traceback (most recent call last):
+  File "/root/m/scripts/reference/release_side_by_side.py", line 274, in <module>
+    main()
+  File "/root/m/scripts/reference/release_side_by_side.py", line 214, in main
+    wrapper = __import__("utils.wan_5b_wrapper" if v2 else "utils.wan_wrapper", fromlist=["WanTextEncoder"])
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive1.0/utils/wan_wrapper.py", line 9, in <module>
+    from wan.modules.tokenizers import HuggingfaceTokenizer
+  File "/root/rel/LongLive1.0/wan/__init__.py", line 1, in <module>
+    from . import configs, distributed, modules
+  File "/root/rel/LongLive1.0/wan/configs/__init__.py", line 2, in <module>
+    from .wan_t2v_14B import t2v_14B
+  File "/root/rel/LongLive1.0/wan/configs/wan_t2v_14B.py", line 2, in <module>
+    from easydict import EasyDict
+ModuleNotFoundError: No module named 'easydict'
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+Error: io: No such file or directory (os error 2)
+
+Caused by:
+    No such file or directory (os error 2)
+ll1-embeds exit 1 wall 3 s
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 3.5s
+lora longlive-1.3b-lora.safetensors ×1: 300 modules
+load 6.4s
+Longlive: 10 blocks (3 latent frames each), cache 12 (sink 3, Window), Dmd, 1 shots
+Error: io: No such file or directory (os error 2)
+
+Caused by:
+    No such file or directory (os error 2)
+ll1-te exit 1 wall 13 s
+Traceback (most recent call last):
+FileNotFoundError: [Errno 2] No such file or directory: '/root/sbs/ll1/latents.safetensors'
+release ll2 exit 1 wall 64 s
+  File "/root/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1784, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 925, in forward
+    x = cross_attn_ffn(x, context, context_lens, e, crossattn_cache)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 908, in cross_attn_ffn
+    x = x + self.cross_attn(self.norm3(x), context,
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1773, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1784, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 257, in forward
+    x_attn = _cross_attend(x_chunked)  # [B * num_chunks, tokens_per_chunk, C]
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 238, in _cross_attend
+    x_attn = flash_attention(q, k, v, k_lens=context_lens)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/attention.py", line 241, in flash_attention
+    assert FLASH_ATTN_2_AVAILABLE
+           ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+Error: io: No such file or directory (os error 2)
+
+Caused by:
+    No such file or directory (os error 2)
+ll2-embeds exit 1 wall 3 s
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 4.1s
+load 15.8s
+Longlive2: 6 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+Error: io: No such file or directory (os error 2)
+
+Caused by:
+    No such file or directory (os error 2)
+ll2-te exit 1 wall 23 s
+Traceback (most recent call last):
+FileNotFoundError: [Errno 2] No such file or directory: '/root/sbs/ll2/latents.safetensors'
+release i2v exit 1 wall 56 s
+  File "/root/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1784, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 925, in forward
+    x = cross_attn_ffn(x, context, context_lens, e, crossattn_cache)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 908, in cross_attn_ffn
+    x = x + self.cross_attn(self.norm3(x), context,
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1773, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1784, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 257, in forward
+    x_attn = _cross_attend(x_chunked)  # [B * num_chunks, tokens_per_chunk, C]
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/causal_model.py", line 238, in _cross_attend
+    x_attn = flash_attention(q, k, v, k_lens=context_lens)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/rel/LongLive2.0/wan_5b/modules/attention.py", line 241, in flash_attention
+    assert FLASH_ATTN_2_AVAILABLE
+           ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+Error: io: No such file or directory (os error 2)
+
+Caused by:
+    No such file or directory (os error 2)
+i2v-embeds exit 1 wall 2 s
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 4.9s
+load 13.8s
+Longlive2: 6 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+Error: io: No such file or directory (os error 2)
+
+Caused by:
+    No such file or directory (os error 2)
+i2v-te exit 1 wall 22 s
+Traceback (most recent call last):
+FileNotFoundError: [Errno 2] No such file or directory: '/root/sbs/i2v/latents.safetensors'
+Traceback (most recent call last):
+  File "<stdin>", line 3, in <module>
+  File "<string>", line 19, in load
+FileNotFoundError: [Errno 2] No such file or directory: '/root/sbs/i2v/image_latent.safetensors'
+release plug5b exit 0 wall 86 s
+/root/venv/lib/python3.12/site-packages/peft/import_utils.py:52: FutureWarning: Support for Transformers < 5.6 is deprecated in PEFT and will be removed in the next release, v1.0. You have Transformers 4.57.6. Please upgrade to Transformers >= 5.6.
+  warnings.warn(
+Saved case_00.mp4
+Plug: noise [1, 32, 48, 44, 80] (sha matches the release's), 1 prompts, latents -> /root/sbs/plug5b
+uploaded rel-plug5b 10173390
+uploaded sbs/plug5b/release-latents.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 0.0s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 21.7s
+wrote /root/sbs/plug5b/ours-embeds.safetensors
+total 7.52s  denoise 6.91s (["1.72", "1.73", "1.73", "1.73"])  decode 0.33s
+wrote plug5b-embeds.y4m (125 frames 1280x704)
+plug5b-embeds exit 0 wall 32 s
+uploaded plug5b-embeds 4287927
+uploaded sbs/plug5b/ours-embeds.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.9s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+load 17.2s
+wrote /root/sbs/plug5b/ours-te.safetensors
+total 7.52s  denoise 6.90s (["1.72", "1.73", "1.73", "1.73"])  decode 0.34s
+wrote plug5b-te.y4m (125 frames 1280x704)
+plug5b-te exit 0 wall 32 s
+uploaded plug5b-te 4316096
+uploaded sbs/plug5b/ours-te.safetensors
+release /root/sbs/plug5b/latents.safetensors: [48, 32, 44, 80]
+/root/sbs/plug5b/ours-embeds.safetensors: [48, 32, 44, 80]
+      0    0.3650  0.93391    28.90
+      1    0.3186  0.94984    29.73
+      2    0.3129  0.95159    29.75
+      3    0.3015  0.95501    29.75
+      4    0.2948  0.95690    29.82
+      5    0.2817  0.96068    29.90
+      6    0.2692  0.96410    30.59
+      7    0.2546  0.96797    30.80
+      8    0.2563  0.96750    31.48
+      9    0.2511  0.96880    31.49
+     10    0.2464  0.96988    31.09
+     11    0.2459  0.97001    31.13
+     12    0.2341  0.97280    31.60
+     13    0.2383  0.97192    31.72
+     14    0.2248  0.97495    31.83
+     15    0.2149  0.97723    32.71
+     16    0.2153  0.97708    32.23
+     17    0.2179  0.97651    32.11
+     18    0.2257  0.97471    32.23
+     19    0.2362  0.97234    31.71
+     20    0.2370  0.97220    31.96
+     21    0.2519  0.96855    31.34
+     22    0.2493  0.96916    31.15
+     23    0.2508  0.96880    31.31
+     24    0.2478  0.96951    31.93
+     25    0.2564  0.96741    31.23
+     26    0.2562  0.96750    29.91
+     27    0.2704  0.96381    31.12
+     28    0.2876  0.95902    29.88
+     29    0.2925  0.95750    29.61
+     30    0.2959  0.95640    30.43
+     31    0.3012  0.95492    29.99
+  block   rel_err   cosine   psnr_dB
+      0    0.2615  0.96612    31.97
+  all      0.2615  0.96612    31.97
+/root/sbs/plug5b/ours-te.safetensors: [48, 32, 44, 80]
+      0    0.3170  0.95033    30.12
+      1    0.2876  0.95903    30.62
+      2    0.2913  0.95794    30.37
+      3    0.2874  0.95913    30.16
+      4    0.2856  0.95952    30.10
+      5    0.2805  0.96107    29.94
+      6    0.2644  0.96536    30.75
+      7    0.2534  0.96822    30.84
+      8    0.2575  0.96724    31.44
+      9    0.2550  0.96785    31.35
+     10    0.2566  0.96742    30.73
+     11    0.2574  0.96718    30.73
+     12    0.2563  0.96750    30.81
+     13    0.2561  0.96757    31.09
+     14    0.2375  0.97201    31.35
+     15    0.2278  0.97440    32.20
+     16    0.2306  0.97368    31.63
+     17    0.2319  0.97336    31.57
+     18    0.2347  0.97270    31.89
+     19    0.2434  0.97060    31.45
+     20    0.2428  0.97087    31.75
+     21    0.2596  0.96663    31.08
+     22    0.2622  0.96590    30.71
+     23    0.2687  0.96421    30.72
+     24    0.2631  0.96570    31.41
+     25    0.2650  0.96527    30.94
+     26    0.2631  0.96575    29.68
+     27    0.2691  0.96410    31.16
+     28    0.2804  0.96099    30.09
+     29    0.2885  0.95869    29.73
+     30    0.2848  0.95979    30.76
+     31    0.2913  0.95787    30.27
+  block   rel_err   cosine   psnr_dB
+      0    0.2633  0.96566    31.91
+  all      0.2633  0.96566    31.91
+== /root/out/cmp-i2v-image-latent.log
+== /root/out/cmp-i2v.log
+== /root/out/cmp-ll1.log
+== /root/out/cmp-ll2.log
+== /root/out/cmp-plug5b.log
+== /root/out/rel-i2v-config.yaml
+== /root/out/rel-ll1-config.yaml
+== /root/out/rel-ll2-config.yaml
+== /root/out/rel-plug5b-prompts.json
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         400G  212G  189G  53% /
+exit 0
+

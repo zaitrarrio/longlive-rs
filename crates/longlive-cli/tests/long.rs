@@ -111,3 +111,95 @@ fn longlive1_switches_and_memory_refusal() {
     assert!(!refused.status.success());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `--noise-replay` hands the rollout recorded draws in its own order: the
+/// seed's draws written to a file reproduce the seeded run bit for bit, and
+/// `--latents-out` holds every block's clean latent.
+#[test]
+fn replayed_noise_reproduces_the_seeded_rollout() {
+    use longlive_core::export::{f32_bytes, write};
+    let dir = std::env::temp_dir().join(format!("longlive-replay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (seeded, replayed) = (
+        dir.join("seeded.safetensors"),
+        dir.join("replayed.safetensors"),
+    );
+    // LongLive 1.0: 3-frame blocks, 4 DMD steps; 3 blocks = 9 latent frames.
+    let video = (4 * (3 * 3 - 1) + 1).to_string();
+    let common = [
+        "--variant",
+        "longlive",
+        "--prompt",
+        "a fox",
+        "--frames",
+        video.as_str(),
+    ];
+    run(&[
+        &common[..],
+        &[
+            "--seed",
+            "5",
+            "--latents-out",
+            seeded.to_str().unwrap(),
+            "--out",
+            dir.join("a.y4m").to_str().unwrap(),
+        ],
+    ]
+    .concat());
+    let st = longlive_core::weights::SafetensorsDir::open(&seeded).unwrap();
+    let (_, shape, _) = st.raw("latents").unwrap();
+    assert_eq!(shape[1], 9, "{shape:?}");
+    let a = std::fs::read(&seeded).unwrap();
+    // The seed's draws: per block its start, then three re-noise draws.
+    let n = shape[0] * 3 * shape[2] * shape[3];
+    let mut rng = longlive_core::rng::Rng::new(5);
+    let draws: Vec<_> = (0..3 * 4)
+        .map(|i| {
+            (
+                format!("noise.{i:05}"),
+                safetensors::Dtype::F32,
+                vec![n],
+                f32_bytes(&rng.normal(n)),
+            )
+        })
+        .collect();
+    let noise = dir.join("noise.safetensors");
+    write(&noise, &draws, Default::default()).unwrap();
+    let log = run(&[
+        &common[..],
+        &[
+            "--seed",
+            "99",
+            "--noise-replay",
+            noise.to_str().unwrap(),
+            "--latents-out",
+            replayed.to_str().unwrap(),
+            "--out",
+            dir.join("b.y4m").to_str().unwrap(),
+        ],
+    ]
+    .concat());
+    assert!(log.contains("noise: 12 recorded draws"), "{log}");
+    assert!(!log.contains("left unused"), "{log}");
+    assert_eq!(
+        std::fs::read(&replayed).unwrap(),
+        a,
+        "replay differs from the seeded run"
+    );
+    // Too few draws is an error, not a silent fallback to the seed.
+    write(&noise, &draws[..5], Default::default()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_longlive"))
+        .args(["long", "--synthetic", "--backend", "cpu"])
+        .args(common)
+        .args([
+            "--noise-replay",
+            noise.to_str().unwrap(),
+            "--out",
+            dir.join("c.y4m").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("draw 5 asked for, only 5 recorded"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

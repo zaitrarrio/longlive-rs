@@ -186,6 +186,15 @@ pub struct LongArgs {
     pub sink_frames: Option<usize>,
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
+    /// Replay recorded noise instead of the seed: a safetensors file of
+    /// `noise.00000`, `noise.00001`, … in the rollout's draw order (each
+    /// block's start `[C, frames, h, w]`, then DMD's re-noise draws), as
+    /// `scripts/reference/release_side_by_side.py` records the release's.
+    #[arg(long)]
+    pub noise_replay: Option<PathBuf>,
+    /// Also write the clean latents, `latents` `[C, frames, h, w]` f32.
+    #[arg(long)]
+    pub latents_out: Option<PathBuf>,
     #[arg(long, default_value = "long.y4m")]
     pub out: PathBuf,
     #[arg(long)]
@@ -534,6 +543,17 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         a.ffn_chunk.unwrap_or(usize::MAX),
         a.seed,
     )?;
+    if let Some(p) = &a.noise_replay {
+        let n = longlive_core::rng::Noise::replay(p)?;
+        println!(
+            "noise: {} recorded draws from {}",
+            n.remaining(),
+            p.display()
+        );
+        roll.set_noise(n);
+    }
+    // Clean latents per block, `[C, nf, h, w]` each, for `--latents-out`.
+    let mut kept: Vec<(usize, Vec<f32>)> = Vec::new();
     if let Some(p) = &a.image_latent {
         let st = SafetensorsDir::open(p)?;
         let z = st
@@ -557,6 +577,10 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
     for (b, p) in plan.iter().enumerate() {
         let tb = std::time::Instant::now();
         let pi = texts.iter().position(|t| *t == p.text).expect("encoded");
+        if p.new_shot && script.shots.len() > 1 {
+            let t: String = p.text.chars().take(240).collect();
+            println!("block {b}: shot {} text: {t}", p.shot);
+        }
         // Wan 2.1 variants have no scene cut: every new shot is a switch
         // that recaches the window under the new prompt (LongLive 1.0).
         if p.new_shot && ccfg.switch_recache {
@@ -626,6 +650,11 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
             }
             bank.remember_last(anchor);
         }
+        if a.latents_out.is_some() {
+            let mut latent = be.download(x);
+            latent.truncate(cfg.out_channels * nf * lh * lw);
+            kept.push((nf, latent));
+        }
         let chunk = taehv.launch_chunk_dev(be, &mut st, x, nf, lh, lw);
         let den = tb.elapsed().as_secs_f64();
         let packed = chunk.pack(be);
@@ -671,6 +700,38 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         first_frame.unwrap_or(0.0)
     );
     println!("wrote {}", a.out.display());
+    if roll.noise_remaining() > 0 {
+        println!(
+            "note: {} replayed noise draws left unused",
+            roll.noise_remaining()
+        );
+    }
+    if let Some(p) = &a.latents_out {
+        let c = cfg.out_channels;
+        let plane = lh * lw;
+        let total: usize = kept.iter().map(|k| k.0).sum();
+        let mut all = vec![0f32; c * total * plane];
+        let mut f0 = 0;
+        for (nf, l) in &kept {
+            for ch in 0..c {
+                let src = &l[ch * nf * plane..(ch + 1) * nf * plane];
+                let dst = (ch * total + f0) * plane;
+                all[dst..dst + nf * plane].copy_from_slice(src);
+            }
+            f0 += nf;
+        }
+        longlive_core::export::write(
+            p,
+            &[(
+                "latents".into(),
+                safetensors::Dtype::F32,
+                vec![c, total, lh, lw],
+                longlive_core::export::f32_bytes(&all),
+            )],
+            Default::default(),
+        )?;
+        println!("wrote {} ([{c}, {total}, {lh}, {lw}])", p.display());
+    }
     Ok(())
 }
 

@@ -1,0 +1,105 @@
+name, driver_version, power.limit [W], clocks.max.sm [MHz], clocks.current.sm [MHz], temperature.gpu
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 2430 MHz, 180 MHz, 31
+using generator_ema
+wrote history-forcing-dmd.safetensors: 825 tensors, 5.68 GB
+  blocks.0.attn1.norm_k.weight [1536] F32
+  blocks.0.attn1.norm_q.weight [1536] F32
+  blocks.0.attn1.to_k.bias [1536] F32
+  proj_out.bias [64] F32
+  proj_out.weight [64, 1536] F32
+  scale_shift_table [1, 2, 1536] F32
+converted in 3 s
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 4.7s
+load 3.3s
+HistoryForcing: 80 blocks (3 latent frames each), cache 12 (sink 3, MemRope { alpha_long: 0.01, alpha_short: 0.1 }), Dmd, 1 shots
+957 frames (59.8 s at 16 fps) in 48.61s (19.7 fps, first frames at 0.37s)
+wrote hf-60s.y4m
+hf-60s exit 0 wall 61 s
+uploaded hf-60s 23968021
+plug/:
+total 5483864
+drwx------ 2 root root        184 Dec  6 18:37 .
+drwx------ 9 root root       4096 Dec  6 18:41 ..
+-rw------- 1 root root 2453769728 Dec  6 18:37 wan21-t2v-14b-cfg.safetensors
+-rw------- 1 root root 1226922392 Dec  6 18:37 wan21-t2v-14b-few-step.safetensors
+-rw------- 1 root root  644949288 Dec  6 18:37 wan22-ti2v-5b-cfg.safetensors
+-rw------- 1 root root 1289824400 Dec  6 18:37 wan22-ti2v-5b-few-step.safetensors
+
+wan21-14b/transformer:
+total 55814660
+drwx------ 2 root root       4096 Dec  6 18:37 .
+drwx------ 3 root root         33 Dec  6 18:37 ..
+-rw------- 1 root root        466 Dec  6 18:37 config.json
+-rw------- 1 root root 4863171808 Dec  6 18:38 diffusion_pytorch_model-00001-of-00012.safetensors
+-rw------- 1 root root 4919594456 Dec  6 18:40 diffusion_pytorch_model-00002-of-00012.safetensors
+-rw------- 1 root root 4919465128 Dec  6 18:38 diffusion_pytorch_model-00003-of-00012.safetensors
+-rw------- 1 root root 4919594536 Dec  6 18:38 diffusion_pytorch_model-00004-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 18:38 diffusion_pytorch_model-00005-of-00012.safetensors
+-rw------- 1 root root 4919594552 Dec  6 18:39 diffusion_pytorch_model-00006-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 18:39 diffusion_pytorch_model-00007-of-00012.safetensors
+-rw------- 1 root root 4919594552 Dec  6 18:39 diffusion_pytorch_model-00008-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 18:37 diffusion_pytorch_model-00009-of-00012.safetensors
+-rw------- 1 root root 4919594552 Dec  6 18:38 diffusion_pytorch_model-00010-of-00012.safetensors
+-rw------- 1 root root 4919465224 Dec  6 18:37 diffusion_pytorch_model-00011-of-00012.safetensors
+-rw------- 1 root root 3095607280 Dec  6 18:38 diffusion_pytorch_model-00012-of-00012.safetensors
+-rw------- 1 root root      97307 Dec  6 18:37 diffusion_pytorch_model.safetensors.index.json
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.9s
+lora plug/wan21-t2v-14b-few-step.safetensors ×1: 400 modules
+lora plug/wan21-t2v-14b-cfg.safetensors ×0.5: 400 modules
+load 66.3s
+total 21.73s  denoise 20.90s (["5.20", "5.22", "5.23", "5.24"])  decode 0.29s
+wrote plug14b.y4m (81 frames 832x480)
+plug14b exit 0 wall 95 s
+uploaded plug14b 2547325
+memory.used [MiB]
+0 MiB
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.8s
+lora plug/wan21-t2v-14b-few-step.safetensors ×1: 400 modules
+load 50.7s
+total 21.73s  denoise 20.89s (["5.19", "5.22", "5.24", "5.24"])  decode 0.29s
+wrote plug14b-fewstep.y4m (81 frames 832x480)
+plug14b-fewstep exit 0 wall 79 s
+uploaded plug14b-fewstep 2713027
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+13 prompts encoded in 149.5s
+load 16.3s
+Longlive2: 21 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 8 shots
+block 5: memory [shot 0, shot 0] (nothing matches: previous shot)
+block 8: memory [shot 0, shot 0] (recalled shot 0, score 1)
+block 12: memory [shot 0, shot 1] (recalled shot 1, score 1)
+block 14: memory [shot 0, shot 2] (recalled shot 2, score 1)
+block 16: memory [shot 0, shot 4] (nothing matches: previous shot)
+block 17: memory [shot 0, shot 5] (nothing matches: previous shot)
+block 20: memory [shot 0, shot 4] (recalled shot 4, score 1)
+669 frames (27.9 s at 24 fps) in 54.56s (12.3 fps, first frames at 1.58s)
+wrote mb-memory.y4m
+mb-memory exit 0 wall 224 s
+uploaded mb-memory 13131446
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+13 prompts encoded in 149.1s
+load 16.5s
+Longlive2: 21 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 8 shots
+669 frames (27.9 s at 24 fps) in 52.31s (12.8 fps, first frames at 1.57s)
+wrote mb-nomemory.y4m
+mb-nomemory exit 0 wall 221 s
+uploaded mb-nomemory 13167679
+  x = torch.from_numpy(img).permute(2, 0, 1).float() / 255.0
+The config attributes {'clip_output': False} were passed to AutoencoderKLWan, but are not expected and will be ignored. Please verify your config.json configuration file.
+wrote i2v-latent-ours.safetensors (48, 1, 44, 80)
+encoded in 5 s
+uploaded i2v-latent-ours.safetensors
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 4.6s
+load 14.6s
+Longlive2: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+509 frames (21.2 s at 24 fps) in 39.51s (12.9 fps, first frames at 1.66s)
+wrote i2v-ours.y4m
+i2v-ours exit 0 wall 62 s
+uploaded i2v-ours 9997960
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         400G  213G  188G  54% /
+exit 0
+
