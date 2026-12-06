@@ -53,8 +53,9 @@ fn story_with_anchor_memory() {
         "--out",
         out.to_str().unwrap(),
     ]);
-    // 9 blocks: one frame, then 8 blocks of 8 latent frames (32 video frames).
-    assert_eq!(frames(&out), 1 + 8 * 32, "{log}");
+    // 9 blocks of 8 latent frames (T2V `inference.yaml`: no one-frame
+    // first block): 72 latent frames, 4 · 71 + 1 video frames.
+    assert_eq!(frames(&out), 4 * (9 * 8 - 1) + 1, "{log}");
     assert!(
         log.contains("block 3: memory [shot 0, shot 0] (nothing matches"),
         "{log}"

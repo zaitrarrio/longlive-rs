@@ -1,0 +1,87 @@
+staged text encoder in 16 s
+/root/m/te/text_encoder:
+total 11095596
+drwx------ 2 root root       4096 Dec  6 17:19 .
+drwx------ 4 root root         55 Dec  6 17:19 ..
+-rw------- 1 root root        855 Dec  6 17:19 config.json
+-rw------- 1 root root 4935812536 Dec  6 17:19 model-00001-of-00003.safetensors
+-rw------- 1 root root 4983103192 Dec  6 17:19 model-00002-of-00003.safetensors
+-rw------- 1 root root 1442935480 Dec  6 17:19 model-00003-of-00003.safetensors
+-rw------- 1 root root      22476 Dec  6 17:19 model.safetensors.index.json
+
+/root/m/te/tokenizer:
+total 20960
+drwx------ 2 root root      128 Dec  6 17:19 .
+drwx------ 4 root root       55 Dec  6 17:19 ..
+-rw------- 1 root root     7079 Dec  6 17:19 special_tokens_map.json
+-rw------- 1 root root  4548313 Dec  6 17:19 spiece.model
+-rw------- 1 root root 16837459 Dec  6 17:19 tokenizer.json
+-rw------- 1 root root    61758 Dec  6 17:19 tokenizer_config.json
+name, driver_version, power.limit [W], clocks.max.sm [MHz], memory.total [MiB]
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 2430 MHz, 97887 MiB
+256
+               total        used        free      shared  buff/cache   available
+Mem:             755         184         119           4         462         570
+Swap:              0           0           0
+conv2d k3 cin 6+0 up=false ep=2                  rel 3.89e-3  ok
+conv2d k1 cin 8+0 up=false ep=0                  rel 3.83e-3  ok
+conv2d k3 cin 40+24 up=true ep=2                 rel 3.30e-3  ok
+conv2d k1 cin 130+0 up=false ep=1                rel 3.37e-3  ok
+conv2d k3 cin 64+0 up=false ep=3                 rel 4.24e-3  ok
+vsa (21, 17, 30) h2 d128 topk 48/240 (model grid) rel 2.95e-3  ok
+vsa (21, 30, 52) h1 d128 topk 125/624 (model grid) rel 2.76e-3  ok
+tiny DiT, 3 DMD steps (latent)                   rel 4.04e-3  ok
+tiny DiT, 4 UniPC steps, CFG 3 (latent)          rel 5.94e-3  ok
+tiny TAEHV decode (frames)                       rel 7.63e-3  ok
+tiny upscaler, packed RGBA (≤1 level)            rel 3.92e-3  ok
+tiny upscaler box-filtered to ×1, packed RGBA (≤1 level) rel 3.92e-3  ok
+tiny causal rollout d12, 4 blocks, rolling cache (latent) rel 7.31e-3  ok
+tiny causal rollout d32 f16 cache, 4 blocks, rolling cache (latent) rel 3.64e-3  ok
+tiny MemRoPE rollout d12, 6 blocks, EMA memory (latent) rel 4.31e-3  ok
+tiny MemRoPE rollout d32, 6 blocks, EMA memory (latent) rel 5.69e-3  ok
+tiny LongLive 1.0 rollout, prompt switches with recache (latent) rel 5.71e-3  ok
+tiny LongLive 1.0 Infinity-RoPE rollout with switches (latent) rel 5.77e-3  ok
+tiny LongLive 2.0 rollout, UniPC, scene cuts, pinned sinks (latent) rel 4.53e-3  ok
+tiny LongLive 2.0 I2V rollout, CFG 3 (latent)    rel 7.38e-3  ok
+tiny LongLive 2.0 rollout with anchor-memory prefills (latent) rel 6.74e-3  ok
+pack_rgba8 p2 down 1 skip 1 base false (≤1 level) rel 3.92e-3  ok
+pack_rgba8 p4 down 1 skip 0 base true (≤1 level) rel 3.92e-3  ok
+pack_rgba8 p4 down 2 skip 1 base true (≤1 level) rel 3.92e-3  ok
+unpack_rgba8 3 frames                            rel 1.95e-3  ok
+copy of packed words (frames 1..3)               rel 0.00e0  ok
+tiny DiT, VSA 4 tiles, 3 DMD steps (latent)      rel 4.58e-3  ok
+tiny DiT, VSA 4 tiles, 3 DMD steps, int8 (latent) rel 3.28e-3  ok
+tiny DiT, VSA 4 tiles, 3 DMD steps, int4-hqq-g32 (latent) rel 3.18e-3  ok
+all 83 checks pass (tolerance 3e-2)
+conv2d k3 cin 6+0 up=false ep=2                  rel 1.59e-4  ok
+conv2d k1 cin 8+0 up=false ep=0                  rel 1.63e-4  ok
+conv2d k3 cin 40+24 up=true ep=2                 rel 2.20e-4  ok
+conv2d k1 cin 130+0 up=false ep=1                rel 1.83e-4  ok
+conv2d k3 cin 64+0 up=false ep=3                 rel 2.51e-4  ok
+vsa (21, 17, 30) h2 d128 topk 48/240 (model grid) rel 1.00e-6  ok
+vsa (21, 30, 52) h1 d128 topk 125/624 (model grid) rel 2.41e-6  ok
+tiny DiT, 3 DMD steps (latent)                   rel 1.55e-4  ok
+tiny DiT, 4 UniPC steps, CFG 3 (latent)          rel 1.07e-4  ok
+tiny TAEHV decode (frames)                       rel 1.50e-4  ok
+tiny upscaler, packed RGBA (≤1 level)            rel 3.92e-3  ok
+tiny upscaler box-filtered to ×1, packed RGBA (≤1 level) rel 0.00e0  ok
+tiny causal rollout d12, 4 blocks, rolling cache (latent) rel 1.64e-4  ok
+tiny causal rollout d32 f16 cache, 4 blocks, rolling cache (latent) rel 1.81e-4  ok
+tiny MemRoPE rollout d12, 6 blocks, EMA memory (latent) rel 1.66e-4  ok
+tiny MemRoPE rollout d32, 6 blocks, EMA memory (latent) rel 1.81e-4  ok
+tiny LongLive 1.0 rollout, prompt switches with recache (latent) rel 1.82e-4  ok
+tiny LongLive 1.0 Infinity-RoPE rollout with switches (latent) rel 1.82e-4  ok
+tiny LongLive 2.0 rollout, UniPC, scene cuts, pinned sinks (latent) rel 1.39e-4  ok
+tiny LongLive 2.0 I2V rollout, CFG 3 (latent)    rel 1.57e-4  ok
+tiny LongLive 2.0 rollout with anchor-memory prefills (latent) rel 1.41e-4  ok
+pack_rgba8 p2 down 1 skip 1 base false (≤1 level) rel 0.00e0  ok
+pack_rgba8 p4 down 1 skip 0 base true (≤1 level) rel 0.00e0  ok
+pack_rgba8 p4 down 2 skip 1 base true (≤1 level) rel 0.00e0  ok
+unpack_rgba8 3 frames                            rel 5.98e-8  ok
+copy of packed words (frames 1..3)               rel 0.00e0  ok
+tiny DiT, VSA 4 tiles, 3 DMD steps (latent)      rel 1.02e-4  ok
+tiny DiT, VSA 4 tiles, 3 DMD steps, int8 (latent) rel 1.07e-4  ok
+tiny DiT, VSA 4 tiles, 3 DMD steps, int4-hqq-g32 (latent) rel 1.07e-4  ok
+all 83 checks pass (tolerance 2e-3)
+exit 0
+

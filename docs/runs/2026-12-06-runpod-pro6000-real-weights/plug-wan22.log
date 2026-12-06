@@ -1,0 +1,24 @@
+staged wan22 transformer in 33 s
+total 19530600
+drwx------ 2 root root       4096 Dec  6 17:29 .
+drwx------ 7 root root       4096 Dec  6 17:29 ..
+-rw------- 1 root root        495 Dec  6 17:29 config.json
+-rw------- 1 root root 4978254344 Dec  6 17:29 diffusion_pytorch_model-00001-of-00005.safetensors
+-rw------- 1 root root 4846784976 Dec  6 17:29 diffusion_pytorch_model-00002-of-00005.safetensors
+-rw------- 1 root root 4972658392 Dec  6 17:29 diffusion_pytorch_model-00003-of-00005.safetensors
+-rw------- 1 root root 4846785080 Dec  6 17:29 diffusion_pytorch_model-00004-of-00005.safetensors
+-rw------- 1 root root  354751840 Dec  6 17:29 diffusion_pytorch_model-00005-of-00005.safetensors
+-rw------- 1 root root      73297 Dec  6 17:29 diffusion_pytorch_model.safetensors.index.json
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+prompt 3.6s
+lora plug/wan22-ti2v-5b-few-step.safetensors ×1: 300 modules
+lora plug/wan22-ti2v-5b-cfg.safetensors ×0.5: 300 modules
+load 22.4s
+total 7.66s  denoise 6.92s (["1.72", "1.73", "1.73", "1.73"])  decode 0.35s
+wrote plug-wan22.y4m (125 frames 1280x704)
+plug-wan22 exit 0 wall 37 s
+memory.used [MiB]
+0 MiB
+uploaded plug-wan22.mp4 3499890
+exit 0
+

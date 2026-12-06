@@ -70,8 +70,9 @@ impl Variant {
     /// `(width, height, frames)` of the release's inference config.
     pub fn default_shape(self) -> (usize, usize, usize) {
         match self {
-            // 1280×704, 121 latent frames: 1 + 15 blocks of 8.
-            Variant::Longlive2 => (1280, 704, 481),
+            // 1280×704, 128 latent frames (`image_or_video_shape`): 16
+            // blocks of 8.
+            Variant::Longlive2 => (1280, 704, 509),
             // 832×480, 120 latent frames (`num_output_frames: 120`).
             _ => (832, 480, 477),
         }
@@ -349,6 +350,11 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         a.variant.model()
     };
     let mut ccfg = a.variant.rollout();
+    if a.image_latent.is_some() && a.variant == Variant::Longlive2 {
+        // `configs/inference_i2v.yaml`: frame 0 of the first block is held
+        // at the image latent.
+        ccfg = CausalConfig::longlive2_i2v();
+    }
     if let Some(c) = a.cache_frames {
         ccfg.cap_frames = c;
     }
@@ -413,7 +419,8 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         bail!("--guidance needs --negative-prompt (or a story's \"negative\")");
     }
     let (lt, lh, lw) = g.latent_for(&cfg);
-    // Blocks: the one-frame first block of T2V LongLive 2.0, then whole blocks.
+    // Blocks: a one-frame first block with `independent_first_frame` and no
+    // image, then whole blocks.
     let first = if ccfg.independent_first_frame && a.image_latent.is_none() {
         1
     } else {
