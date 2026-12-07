@@ -60,6 +60,10 @@ const KEEP_BYTES: usize = 3 << 30;
 /// A streaming job whose page has not polled for this long is stopped.
 const IDLE: Duration = Duration::from_secs(60);
 const MAX_SHOTS: usize = 16;
+/// Shots a production may hold in all.
+const MAX_PRODUCTION_SHOTS: usize = 4000;
+/// Shots one `/shots` request may add.
+const MAX_SHOTS_PER_POST: usize = 64;
 const MAX_PENDING: usize = 4;
 const MAX_PROMPT: usize = 2000;
 /// Frames per `/frames` response.
@@ -88,6 +92,8 @@ pub struct Settings {
     pub height: Option<usize>,
     /// Longest job, in seconds of video.
     pub max_seconds: f64,
+    /// Longest production (a job fed shot by shot), in seconds of video.
+    pub max_production_seconds: f64,
     pub ffn_chunk: usize,
     /// Precomputed prompts (`longlive encode`) put in the prompt cache at load.
     pub gallery: Option<PathBuf>,
@@ -105,6 +111,7 @@ struct Model {
     ccfg: CausalConfig,
     geometry: Geometry,
     max_blocks: usize,
+    max_production_blocks: usize,
     /// LongLive 2.0: a new shot can start with a scene cut.
     cuts: bool,
     /// Anchor memory is offered (cuts without recache).
@@ -136,6 +143,11 @@ impl Model {
             return Err(anyhow!("--max-seconds must be in (0, 600]"));
         }
         let max_blocks = crate::story::blocks_for(s.max_seconds, cfg.fps, ccfg.block_frames);
+        if !(s.max_production_seconds > 0.0 && s.max_production_seconds <= 4.0 * 3600.0) {
+            return Err(anyhow!("--max-production-seconds must be in (0, 14400]"));
+        }
+        let max_production_blocks =
+            crate::story::blocks_for(s.max_production_seconds, cfg.fps, ccfg.block_frames);
         let cuts = v.cut_prefix().is_some();
         Ok(Self {
             variant: v,
@@ -145,6 +157,7 @@ impl Model {
             ccfg,
             geometry,
             max_blocks,
+            max_production_blocks,
         })
     }
 
@@ -229,13 +242,26 @@ struct Job {
     last_seen: Instant,
     error: Option<String>,
     prompt_now: String,
+    /// A production: fed shot by shot (`/shots`), waiting at the end of its
+    /// queue until `/end`.
+    production: bool,
+    /// The production said THE END: finish when the queue runs out.
+    ended: bool,
+    /// Bumped on every change to `shots`; the engine re-plans on a change.
+    shots_rev: u64,
+    /// Shots whose first block the engine has taken; these never change.
+    shots_started: usize,
+    /// The engine reached the end of the queue and is waiting for shots.
+    waiting: bool,
 }
 
 impl Job {
     fn status(&self, queue_position: Option<usize>) -> Value {
         json!({
             "id": self.id, "stage": self.stage.name(), "seed": self.seed,
-            "shots": self.shots.iter().map(|s| json!({"prompt": s.prompt, "blocks": s.blocks, "cut": s.cut, "recall": s.recall})).collect::<Vec<_>>(),
+            "shots": self.shots.iter().enumerate().map(|(i, s)| json!({"prompt": s.prompt, "blocks": s.blocks, "cut": s.cut, "recall": s.recall, "started": i < self.shots_started})).collect::<Vec<_>>(),
+            "production": self.production, "ended": self.ended, "waiting": self.waiting,
+            "shots_started": self.shots_started,
             "blocks": self.blocks, "blocks_done": self.blocks_done,
             "denoise": self.denoise, "decode": self.decode, "encode_s": self.encode_s,
             "elapsed_s": self.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
@@ -619,6 +645,9 @@ struct Control {
     stop: Option<String>,
     extend: usize,
     switch: Option<Switch>,
+    /// A production's shot list, when it changed since the last block.
+    shots: Option<(Vec<ShotReq>, u64)>,
+    ended: bool,
 }
 
 fn cut_text(prefix: Option<&str>, prompt: &str) -> String {
@@ -638,11 +667,10 @@ fn run_job<B: Backend>(
     id: u64,
 ) -> Result<Option<String>> {
     let t = Instant::now();
-    let (shots, seed) = shared
-        .with(id, |j| (j.shots.clone(), j.seed))
+    let (shots, seed, production, mut rev) = shared
+        .with(id, |j| (j.shots.clone(), j.seed, j.production, j.shots_rev))
         .ok_or_else(|| anyhow!("job {id} was dropped"))?;
-    let prefix = m.variant.cut_prefix();
-    let script = Script {
+    let script_of = |shots: &[ShotReq]| Script {
         shots: shots
             .iter()
             .map(|sh| Shot {
@@ -655,6 +683,8 @@ fn run_job<B: Backend>(
             .collect(),
         negative: None,
     };
+    let prefix = m.variant.cut_prefix();
+    let script = script_of(&shots);
     let total: usize = shots.iter().map(|sh| sh.blocks).sum();
     let mut plan: Vec<BlockPlan> = script.plan(total, prefix);
     let mut shot_prompts: Vec<String> = shots.iter().map(|sh| sh.prompt.clone()).collect();
@@ -704,15 +734,39 @@ fn run_job<B: Backend>(
                         sw.prompt.clone()
                     })
                 });
+                let changed = (j.shots_rev != rev).then(|| (j.shots.clone(), j.shots_rev));
+                // The shot of the block about to run is fixed from here on:
+                // `/shots` may replace only shots after it.
+                if j.production
+                    && let Some(si) = shot_at(&j.shots, b)
+                {
+                    j.shots_started = j.shots_started.max(si + 1);
+                }
                 Control {
                     stop,
                     extend,
                     switch: if ready { j.pending.pop_front() } else { None },
+                    shots: changed,
+                    ended: j.ended,
                 }
             })
             .ok_or_else(|| anyhow!("job {id} was dropped"))?;
         if let Some(why) = ctl.stop {
             return Ok(Some(why));
+        }
+        // A production's shots changed: blocks before `b` belong to shots
+        // that started, which `/shots` never changes, so only the rest of
+        // the plan is rebuilt.
+        if let Some((new_shots, r)) = ctl.shots {
+            rev = r;
+            let total: usize = new_shots.iter().map(|sh| sh.blocks).sum();
+            let fresh = script_of(&new_shots).plan(total, prefix);
+            plan.truncate(b);
+            plan.extend(fresh.into_iter().skip(b));
+            shot_prompts = new_shots.iter().map(|sh| sh.prompt.clone()).collect();
+            shot_recall = new_shots.iter().map(|sh| sh.recall).collect();
+            let planned = plan.len();
+            shared.with(id, |j| j.blocks = planned);
         }
         if ctl.extend > 0
             && let Some(last) = plan.last().cloned()
@@ -747,7 +801,19 @@ fn run_job<B: Backend>(
             }
         }
         if b >= plan.len() {
-            break;
+            if !production || ctl.ended {
+                break;
+            }
+            // A production waits at the end of its queue for more shots.
+            shared.with(id, |j| {
+                if !j.waiting {
+                    j.waiting = true;
+                    j.events
+                        .push(json!({"frame": emitted, "block": b, "kind": "waiting"}));
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
         }
         let p = plan[b].clone();
         let tb = Instant::now();
@@ -760,8 +826,10 @@ fn run_job<B: Backend>(
             };
             let prompt = shot_prompts[p.shot].clone();
             shared.with(id, |j| {
-                j.events
-                    .push(json!({"frame": emitted, "block": b, "kind": kind, "prompt": prompt}));
+                j.waiting = false;
+                j.events.push(
+                    json!({"frame": emitted, "block": b, "kind": kind, "shot": p.shot, "prompt": prompt}),
+                );
                 j.prompt_now = prompt;
             });
         }
@@ -808,7 +876,8 @@ fn run_job<B: Backend>(
         )?;
         // Keep the video's first block (`G`) and the first block of every
         // shot a later shot recalls.
-        let keep = b == 0 || shot_recall.iter().flatten().any(|&k| k == p.shot);
+        // A production keeps every shot's: a shot written later may recall it.
+        let keep = b == 0 || production || shot_recall.iter().flatten().any(|&k| k == p.shot);
         if m.memory
             && keep
             && nf == ccfg.block_frames
@@ -923,7 +992,7 @@ fn post_allowed(req: &tiny_http::Request, cors: &[tiny_http::Header]) -> bool {
 fn read_json(req: &mut tiny_http::Request) -> Result<Value, String> {
     let mut body = String::new();
     req.as_reader()
-        .take(64 * 1024)
+        .take(256 * 1024)
         .read_to_string(&mut body)
         .map_err(|_| "unreadable body".to_string())?;
     serde_json::from_str(&body).map_err(|e| format!("body is not JSON: {e}"))
@@ -954,43 +1023,40 @@ fn seconds_field(v: &Value, k: &str) -> Result<Option<f64>, String> {
 struct NewJob {
     shots: Vec<ShotReq>,
     seed: u64,
+    production: bool,
 }
 
-/// `{shots: [{prompt, seconds?, cut?, recall?}]}` or `{prompt, seconds?}`,
-/// plus `seed?`. `recall` (LongLive 2.0) names an earlier shot, 0-based,
-/// that the shot's cut returns to.
-fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
-    let raw: Vec<Value> = match (v.get("shots"), v.get("prompt")) {
-        (Some(Value::Array(a)), _) => a.clone(),
-        (None, Some(p)) => vec![json!({"prompt": p, "seconds": v.get("seconds")})],
-        _ => return Err("Send `prompt` or a list of `shots`.".into()),
+/// Shots `raw[i]` numbered from `first` in their job: `{prompt, seconds?,
+/// cut?, recall?}`. `recall` (LongLive 2.0) names an earlier shot of the job,
+/// 0-based, that the shot's cut returns to.
+fn parse_shots(
+    raw: &[Value],
+    first: usize,
+    default_s: f64,
+    m: &Model,
+) -> Result<Vec<ShotReq>, String> {
+    let label = |i: usize| {
+        if raw.len() > 1 || first > 0 {
+            format!("Shot {}: ", first + i + 1)
+        } else {
+            String::new()
+        }
     };
-    if raw.is_empty() {
-        return Err("Write a prompt first.".into());
-    }
-    if raw.len() > MAX_SHOTS {
-        return Err(format!("At most {MAX_SHOTS} shots."));
-    }
-    // One prompt plays 20 s by default; a story's shots 5 s each.
-    let default_s = if raw.len() == 1 { 20.0 } else { 5.0 };
     let mut shots = Vec::with_capacity(raw.len());
     for (i, s) in raw.iter().enumerate() {
-        let prompt =
-            check_prompt(s.get("prompt").and_then(Value::as_str).unwrap_or("")).map_err(|e| {
-                if raw.len() > 1 {
-                    format!("Shot {}: {e}", i + 1)
-                } else {
-                    e
-                }
-            })?;
-        let secs = seconds_field(s, "seconds")?.unwrap_or(default_s);
-        let cut = s.get("cut").and_then(Value::as_bool).unwrap_or(true) && m.cuts && i > 0;
+        let n = first + i;
+        let prompt = check_prompt(s.get("prompt").and_then(Value::as_str).unwrap_or(""))
+            .map_err(|e| format!("{}{e}", label(i)))?;
+        let secs = seconds_field(s, "seconds")
+            .map_err(|e| format!("{}{e}", label(i)))?
+            .unwrap_or(default_s);
+        let cut = s.get("cut").and_then(Value::as_bool).unwrap_or(true) && m.cuts && n > 0;
         let recall = match s.get("recall") {
             None | Some(Value::Null) => None,
             Some(r) => {
                 let k = r
                     .as_u64()
-                    .ok_or_else(|| format!("Shot {}: `recall` is a shot number.", i + 1))?
+                    .ok_or_else(|| format!("Shot {}: `recall` is a shot number.", n + 1))?
                     as usize;
                 if !m.memory {
                     return Err(format!(
@@ -998,13 +1064,13 @@ fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
                         m.variant.label()
                     ));
                 }
-                if k >= i {
-                    return Err(format!("Shot {} can only recall an earlier shot.", i + 1));
+                if k >= n {
+                    return Err(format!("Shot {} can only recall an earlier shot.", n + 1));
                 }
                 if !cut {
                     return Err(format!(
                         "Shot {} recalls shot {} but does not cut in.",
-                        i + 1,
+                        n + 1,
                         k + 1
                     ));
                 }
@@ -1018,12 +1084,46 @@ fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
             recall,
         });
     }
+    Ok(shots)
+}
+
+/// `{shots: [{prompt, seconds?, cut?, recall?}]}` or `{prompt, seconds?}`,
+/// plus `seed?` and `production?` (a job that waits at the end of its shots
+/// for more, `POST /api/jobs/<id>/shots`, until `/end`).
+fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
+    let production = v
+        .get("production")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let raw: Vec<Value> = match (v.get("shots"), v.get("prompt")) {
+        (Some(Value::Array(a)), _) => a.clone(),
+        (None, Some(p)) => vec![json!({"prompt": p, "seconds": v.get("seconds")})],
+        _ => return Err("Send `prompt` or a list of `shots`.".into()),
+    };
+    if raw.is_empty() {
+        return Err("Write a prompt first.".into());
+    }
+    let (max_shots, max_blocks) = if production {
+        (MAX_SHOTS_PER_POST, m.max_production_blocks)
+    } else {
+        (MAX_SHOTS, m.max_blocks)
+    };
+    if raw.len() > max_shots {
+        return Err(format!("At most {max_shots} shots."));
+    }
+    // One prompt plays 20 s by default; a story's shots 5 s each.
+    let default_s = if raw.len() == 1 && !production {
+        20.0
+    } else {
+        5.0
+    };
+    let shots = parse_shots(&raw, 0, default_s, m)?;
     let total: usize = shots.iter().map(|s| s.blocks).sum();
-    if total > m.max_blocks {
+    if total > max_blocks {
         return Err(format!(
             "That is {:.0} s of video; this engine stops at {:.0} s.",
             m.seconds_of(total),
-            m.seconds_of(m.max_blocks)
+            m.seconds_of(max_blocks)
         ));
     }
     let seed = v.get("seed").and_then(Value::as_u64).unwrap_or_else(|| {
@@ -1032,7 +1132,23 @@ fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
             .map(|d| d.as_nanos() as u64 % 1_000_000_000)
             .unwrap_or(7)
     });
-    Ok(NewJob { shots, seed })
+    Ok(NewJob {
+        shots,
+        seed,
+        production,
+    })
+}
+
+/// The shot block `b` belongs to, if the shots reach that far.
+fn shot_at(shots: &[ShotReq], b: usize) -> Option<usize> {
+    let mut end = 0;
+    for (i, s) in shots.iter().enumerate() {
+        end += s.blocks;
+        if b < end {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn frames_bundle(j: &Job, from: usize) -> Vec<u8> {
@@ -1229,6 +1345,11 @@ pub fn serve(
                     stop: None,
                     last_seen: Instant::now(),
                     error: None,
+                    production: nj.production,
+                    ended: false,
+                    shots_rev: 0,
+                    shots_started: 0,
+                    waiting: false,
                 });
                 while jobs.len() > KEEP_JOBS {
                     match jobs.iter().position(|j| j.stage.finished()) {
@@ -1289,7 +1410,7 @@ pub fn serve(
                             None => respond_json(req, 404, &json!({"error": "no such job"}), &cors),
                         }
                     }
-                    (Post, act @ ("prompt" | "extend" | "stop")) => {
+                    (Post, act @ ("prompt" | "extend" | "stop" | "shots" | "end")) => {
                         if !post_allowed(&req, &cors) {
                             respond_json(
                                 req,
@@ -1321,7 +1442,7 @@ pub fn serve(
     Ok(())
 }
 
-/// `prompt` / `extend` / `stop` on a job.
+/// `prompt` / `extend` / `stop` on a job; `shots` / `end` on a production.
 fn control(
     shared: &Shared,
     m: &Model,
@@ -1345,6 +1466,9 @@ fn control(
     } else {
         0
     };
+    if act == "shots" {
+        return add_shots(shared, m, id, v);
+    }
     shared
         .with(id, |j| {
             if j.stage.finished() {
@@ -1355,7 +1479,17 @@ fn control(
                 })));
             }
             j.last_seen = Instant::now();
+            if j.production && matches!(act, "prompt" | "extend") {
+                return Err((409, "A production takes its shots from `/shots`.".into()));
+            }
             match act {
+                "end" => {
+                    if !j.production {
+                        return Err((409, "Only a production waits for its end.".into()));
+                    }
+                    j.ended = true;
+                    Ok(json!({"ok": true}))
+                }
                 "stop" => {
                     j.stop = Some("stopped from the page".into());
                     if j.stage == Stage::Queued {
@@ -1393,6 +1527,87 @@ fn control(
         .unwrap_or_else(|| Err((404, "no such job".into())))
 }
 
+/// `POST /api/jobs/<id>/shots` `{shots: [...], from?: k}`: append shots to a
+/// production, or replace its shots from `k` on (none of them started).
+fn add_shots(shared: &Shared, m: &Model, id: u64, v: &Value) -> Result<Value, (u16, String)> {
+    let raw = match v.get("shots") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => return Err((400, "Send a list of `shots`.".into())),
+    };
+    if raw.len() > MAX_SHOTS_PER_POST {
+        return Err((
+            400,
+            format!("At most {MAX_SHOTS_PER_POST} shots a request."),
+        ));
+    }
+    let from = match v.get("from") {
+        None | Some(Value::Null) => None,
+        Some(f) => Some(
+            f.as_u64()
+                .ok_or_else(|| (400, "`from` is a shot number.".to_string()))? as usize,
+        ),
+    };
+    let prefix = m.variant.cut_prefix();
+    shared
+        .with(id, |j| {
+            if !j.production {
+                return Err((409, "Only a production takes shots.".into()));
+            }
+            if j.stage.finished() {
+                return Err((409, "This production has finished.".into()));
+            }
+            if j.ended {
+                return Err((409, "This production has ended.".into()));
+            }
+            j.last_seen = Instant::now();
+            let keep = from.unwrap_or(j.shots.len());
+            if keep > j.shots.len() {
+                return Err((400, format!("There are only {} shots.", j.shots.len())));
+            }
+            if keep < j.shots_started {
+                return Err((
+                    409,
+                    format!(
+                        "Shot {} has started; only shots from {} on can change.",
+                        keep + 1,
+                        j.shots_started + 1
+                    ),
+                ));
+            }
+            let shots = parse_shots(&raw, keep, 5.0, m).map_err(|e| (400, e))?;
+            if keep + shots.len() > MAX_PRODUCTION_SHOTS {
+                return Err((400, format!("A production holds at most {MAX_PRODUCTION_SHOTS} shots.")));
+            }
+            let total: usize = j.shots[..keep]
+                .iter()
+                .chain(shots.iter())
+                .map(|s| s.blocks)
+                .sum();
+            if total > m.max_production_blocks {
+                return Err((
+                    400,
+                    format!(
+                        "That makes {:.0} s of video; this engine stops a production at {:.0} s.",
+                        m.seconds_of(total),
+                        m.seconds_of(m.max_production_blocks)
+                    ),
+                ));
+            }
+            for sh in &shots {
+                if sh.cut {
+                    shared.text.request(&cut_text(prefix, &sh.prompt));
+                }
+                shared.text.request(&sh.prompt);
+            }
+            j.shots.truncate(keep);
+            j.shots.extend(shots);
+            j.shots_rev += 1;
+            j.blocks = total.max(j.blocks_done);
+            Ok(json!({"ok": true, "first": keep, "shots": j.shots.len(), "seconds": m.seconds_of(total)}))
+        })
+        .unwrap_or_else(|| Err((404, "no such job".into())))
+}
+
 use std::io::Read as _;
 
 #[cfg(test)]
@@ -1408,6 +1623,7 @@ mod tests {
             width: None,
             height: None,
             max_seconds: 60.0,
+            max_production_seconds: 600.0,
             ffn_chunk: usize::MAX,
             gallery: None,
             allow_origin: None,
@@ -1516,6 +1732,30 @@ mod tests {
     }
 
     #[test]
+    fn production_shots_number_from_their_place() {
+        let m = model(Variant::Longlive2);
+        let sh = parse_shots(
+            &[json!({"prompt": "b", "seconds": 2}), json!({"prompt": "c", "recall": 0})],
+            1,
+            5.0,
+            &m,
+        )
+        .unwrap();
+        assert!(sh[0].cut && sh[1].cut);
+        assert_eq!(sh[1].recall, Some(0));
+        // Shot 3 may recall shots 1 and 2, not itself.
+        assert!(parse_shots(&[json!({"prompt": "c", "recall": 2})], 2, 5.0, &m).is_err());
+        let blocks = [sh[0].blocks, sh[1].blocks];
+        assert_eq!(shot_at(&sh, 0), Some(0));
+        assert_eq!(shot_at(&sh, blocks[0]), Some(1));
+        assert_eq!(shot_at(&sh, blocks[0] + blocks[1]), None);
+        // A production is not held to `--max-seconds`.
+        let v = json!({"production": true, "shots": [{"prompt": "a", "seconds": 300}]});
+        assert!(parse_generate(&v, &m).unwrap().production);
+        assert!(parse_generate(&json!({"prompt": "a", "seconds": 300}), &m).is_err());
+    }
+
+    #[test]
     fn frames_come_in_bounded_bundles() {
         let mut j = Job {
             id: 1,
@@ -1541,6 +1781,11 @@ mod tests {
             last_seen: Instant::now(),
             error: None,
             prompt_now: String::new(),
+            production: false,
+            ended: false,
+            shots_rev: 0,
+            shots_started: 0,
+            waiting: false,
         };
         let b = frames_bundle(&j, 90);
         assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 10);

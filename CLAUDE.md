@@ -159,7 +159,15 @@ State and invariants only; the reasoning is in `docs/design.md`.
   entity / location cards to match on, `long`'s rule falls back to the
   latest block, already in the cache). Some cuts do not take with or
   without memory (kitchen → tram ghosts, fox → cabin takes;
-  `docs/runs/2026-12-07-runpod-pro6000-studio`). UMT5 runs on its
+  `docs/runs/2026-12-07-runpod-pro6000-studio`). A production (`"production": true` on
+  `generate`; LongLive Studio's writers' room drives it) is fed shot by shot:
+  `POST /api/jobs/<id>/shots {shots, from?}` appends, or replaces the shots
+  from `from` on when none of them has started (409 otherwise: a shot is
+  fixed once the engine takes its first block, `shots_started`); at the end of
+  its queue the job waits (`waiting`, a `waiting` event) instead of finishing,
+  until `POST …/end`; `recall` may name any earlier shot (a production keeps
+  every shot's first block); `prompt` / `extend` are refused; capped by
+  `--max-production-seconds` (default 1800). UMT5 runs on its
   own CPU thread, so a switch lands at the first block after its encoding
   is ready (`TextCache`); `--gallery` seeds that cache. A job the page has
   not polled for 60 s stops; finished jobs' JPEGs are evicted over 3 GB.

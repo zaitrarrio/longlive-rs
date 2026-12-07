@@ -170,6 +170,10 @@ enum Cmd {
         /// Longest video a job may run to, in seconds.
         #[arg(long, default_value_t = 60.0)]
         max_seconds: f64,
+        /// Longest production (`"production": true` jobs, fed shot by shot
+        /// until they end), in seconds of video.
+        #[arg(long, default_value_t = 1800.0)]
+        max_production_seconds: f64,
         #[arg(long, default_value = "native")]
         weights: longlive_core::quant::WeightQuant,
         #[arg(long)]
@@ -389,6 +393,7 @@ fn main() -> Result<()> {
             width,
             height,
             max_seconds,
+            max_production_seconds,
             weights,
             ffn_chunk,
             gallery,
@@ -413,6 +418,7 @@ fn main() -> Result<()> {
                 width,
                 height,
                 max_seconds,
+                max_production_seconds,
                 ffn_chunk: ffn_chunk.unwrap_or(usize::MAX),
                 gallery,
                 allow_origin,
