@@ -11,7 +11,9 @@ use crate::{
     taehv::TaeHv,
 };
 use longlive_core::{
-    backend::{Act, Backend, ConvEpilogue, ConvShape, ModLayout, NormKind, rgba8_bytes},
+    backend::{
+        Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, rgba8_bytes,
+    },
     config::{TaeConfig, WanConfig},
     geometry::Geometry,
     quant::WeightQuant,
@@ -183,6 +185,7 @@ pub fn run_all<B: Backend>(be: &B, tol: f32) -> Vec<CheckResult> {
     vsa_real(&mut p, &mut rng);
     model(&mut p);
     upscaler(&mut p);
+    wan_vae(&mut p);
     causal(&mut p);
     causal_memrope(&mut p);
     causal_longlive(&mut p);
@@ -1017,6 +1020,194 @@ fn ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
             ),
             g,
             c,
+        );
+    }
+    vae_ops(p, rng);
+}
+
+/// The Wan VAE encoder's ops: conv3d (causal 3³ with the residual add, the
+/// spatial stride-2 downsample, the strided time conv, 1×1×1; M / N / K
+/// tails and several tensor-core K tiles on CUDA), channel_norm (with and
+/// without SiLU / gamma), avg_down3d (odd frame counts for the front
+/// padding, channel groups, the residual) and wide-head attention.
+fn vae_ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
+    let (be, cpu) = (p.be, &Cpu);
+    let k333 = |cin, cout, t, h, w| Conv3dShape::causal(cin, cout, t, h, w, 3);
+    let cases = [
+        (k333(5, 7, 3, 9, 11), 0u8),
+        (k333(40, 72, 4, 7, 10), 4),
+        (k333(12, 20, 6, 8, 12), 1),
+        (
+            Conv3dShape {
+                cin: 9,
+                cout: 9,
+                t: 3,
+                h: 10,
+                w: 14,
+                k: (1, 3, 3),
+                stride: (1, 2, 2),
+                pad_t: (0, 0),
+                pad_h: (0, 1),
+                pad_w: (0, 1),
+            },
+            0,
+        ),
+        (
+            Conv3dShape {
+                cin: 70,
+                cout: 70,
+                t: 5,
+                h: 4,
+                w: 6,
+                k: (3, 1, 1),
+                stride: (2, 1, 1),
+                pad_t: (0, 0),
+                pad_h: (0, 0),
+                pad_w: (0, 0),
+            },
+            2,
+        ),
+        (
+            Conv3dShape {
+                cin: 130,
+                cout: 3,
+                t: 2,
+                h: 11,
+                w: 9,
+                k: (1, 1, 1),
+                stride: (1, 1, 1),
+                pad_t: (0, 0),
+                pad_h: (0, 0),
+                pad_w: (0, 0),
+            },
+            0,
+        ),
+    ];
+    for (s, ep) in cases {
+        let x = rng.normal(s.in_len());
+        let w = rng.uniform(s.cout * s.k_len(), 0.3);
+        let bias = rng.normal(s.cout);
+        let r = rng.normal(s.out_len());
+        let (gx, gw, gbias, gr, go) = (
+            be.upload(&x),
+            be.weight(&w, s.cout, s.k_len()),
+            be.upload(&bias),
+            be.upload(&r),
+            be.alloc(s.out_len()),
+        );
+        let (cx, cw, cbias, cr, co) = (
+            cpu.upload(&x),
+            cpu.weight(&w, s.cout, s.k_len()),
+            cpu.upload(&bias),
+            cpu.upload(&r),
+            cpu.alloc(s.out_len()),
+        );
+        let (gep, cep) = match ep {
+            1 => (ConvEpilogue::Relu, ConvEpilogue::Relu),
+            2 => (ConvEpilogue::AddRelu(&gr), ConvEpilogue::AddRelu(&cr)),
+            4 => (ConvEpilogue::Add(&gr), ConvEpilogue::Add(&cr)),
+            _ => (ConvEpilogue::None, ConvEpilogue::None),
+        };
+        let with_bias = ep != 1;
+        be.conv3d(&gx, &s, &gw, with_bias.then_some(&gbias), gep, &go);
+        cpu.conv3d(&cx, &s, &cw, with_bias.then_some(&cbias), cep, &co);
+        let (g, c) = (p.dl(go), cpu.download(&co));
+        p.record(
+            format!(
+                "conv3d {}->{} k{:?} s{:?} {}x{}x{} ep={ep}",
+                s.cin, s.cout, s.k, s.stride, s.t, s.h, s.w
+            ),
+            g,
+            c,
+        );
+    }
+
+    for &(t, c, hw, gamma, silu) in &[
+        (1, 5, 37, true, true),
+        (3, 64, 70, true, false),
+        (2, 160, 300, false, true),
+    ] {
+        let x = rng.normal(t * c * hw);
+        let gm: Vec<f32> = rng.uniform(c, 0.5).into_iter().map(|v| 1.0 + v).collect();
+        let (gx, gg, go) = (be.upload(&x), be.upload(&gm), be.alloc(t * c * hw));
+        let (cx, cg, co) = (cpu.upload(&x), cpu.upload(&gm), cpu.alloc(t * c * hw));
+        be.channel_norm(&gx, t, c, hw, gamma.then_some(&gg), 1e-24, silu, &go);
+        cpu.channel_norm(&cx, t, c, hw, gamma.then_some(&cg), 1e-24, silu, &co);
+        let (g, cc) = (p.dl(go), cpu.download(&co));
+        p.record(
+            format!("channel_norm t{t} c{c} hw{hw} gamma={gamma} silu={silu}"),
+            g,
+            cc,
+        );
+    }
+
+    for &(c, t, h, w, stride, group, add) in &[
+        (5, 1, 6, 8, (1, 2, 2), 2, true),
+        (4, 3, 4, 6, (2, 2, 2), 4, false),
+        (6, 5, 6, 10, (2, 2, 2), 3, true),
+        (8, 4, 8, 8, (1, 2, 2), 1, false),
+    ] {
+        let (st, sh, sw) = stride;
+        let ot = (longlive_core::backend::avg_down_pad(t, st) + t) / st;
+        let n = ot * c * st * sh * sw / group * (h / sh) * (w / sw);
+        let x = rng.normal(c * t * h * w);
+        let r = rng.normal(n);
+        let (gx, gr, go) = (be.upload(&x), be.upload(&r), be.alloc(n));
+        let (cx, cr, co) = (cpu.upload(&x), cpu.upload(&r), cpu.alloc(n));
+        be.avg_down3d(&gx, c, t, h, w, stride, group, add.then_some(&gr), &go);
+        cpu.avg_down3d(&cx, c, t, h, w, stride, group, add.then_some(&cr), &co);
+        let (g, cc) = (p.dl(go), cpu.download(&co));
+        p.record(
+            format!("avg_down3d c{c} t{t} {h}x{w} s{stride:?} g{group} add={add}"),
+            g,
+            cc,
+        );
+    }
+
+    // Wide heads (the VAE's mid attention is one head of 4 × base width):
+    // one and two 128-wide channel halves, key chunk tails.
+    for &(heads, sq, sk, d) in &[(1, 33, 33, 160), (2, 20, 140, 132), (1, 70, 70, 640)] {
+        let q = rng.normal(heads * sq * d);
+        let k = rng.normal(heads * sk * d);
+        let v = rng.normal(heads * sk * d);
+        let (gq, gk, gv, go) = (
+            be.upload(&q),
+            be.upload(&k),
+            be.upload(&v),
+            be.alloc(sq * heads * d),
+        );
+        be.attention(&gq, &gk, &gv, heads, sq, sk, d, &go);
+        let (cq, ck, cv, co) = (
+            cpu.upload(&q),
+            cpu.upload(&k),
+            cpu.upload(&v),
+            cpu.alloc(sq * heads * d),
+        );
+        cpu.attention(&cq, &ck, &cv, heads, sq, sk, d, &co);
+        let (g, c) = (p.dl(go), cpu.download(&co));
+        p.record(format!("attention h{heads} {sq}x{sk} d{d} (wide)"), g, c);
+    }
+}
+
+/// The tiny Wan VAE encoder (synthetic weights) on both backends: a 9-frame
+/// clip (the first-frame chunk and two chunks of 4, so every time cache and
+/// the strided time convs are used) and a memory-block-like 5-frame clip on a
+/// wider model whose mid attention has a 160-wide head.
+fn wan_vae<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::wan_vae::{WanVaeConfig, WanVaeEncoder};
+    let (be, cpu) = (p.be, &Cpu);
+    for &(base, t, h, w, seed) in &[(8, 9, 32, 48, 21u64), (40, 5, 32, 32, 22)] {
+        let cfg = WanVaeConfig::tiny(base, 8);
+        let src = Synthetic { seed };
+        let g = WanVaeEncoder::from_source(be, &src, cfg.clone()).expect("synthetic VAE");
+        let c = WanVaeEncoder::from_source(cpu, &src, cfg).expect("synthetic VAE");
+        let video = Rng::new(seed).uniform(3 * t * h * w, 1.0);
+        let gz = g.encode(be, &video, t, h, w).expect("encode");
+        let cz = c.encode(cpu, &video, t, h, w).expect("encode");
+        p.record(
+            format!("tiny Wan VAE encoder base {base}, {t}x{h}x{w} (posterior mean)"),
+            gz,
+            cz,
         );
     }
 }
