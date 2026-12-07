@@ -1,0 +1,155 @@
++ nvidia-smi --query-gpu=name,driver_version,power.limit,clocks.max.sm,memory.total --format=csv
+name, driver_version, power.limit [W], clocks.max.sm [MHz], memory.total [MiB]
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 2430 MHz, 97887 MiB
++ nproc
+256
++ free -g
+               total        used        free      shared  buff/cache   available
+Mem:             755         166          71           2         524         589
+Swap:              0           0           0
++ mkdir -p /root/r4 /root/res
++ curl -sf -o /root/r4.tgz '<url>'
++ tar xzf /root/r4.tgz -C /root/r4
++ ls /root/r4 /root/r4/sc
+/root/r4:
+row.sh
+sc
+studio_check.py
+
+/root/r4/sc:
+ll1-live60.json
+ll1-stop.json
+ll1-story.json
+ll2-live30.json
+ll2-story-memory.json
++ ls -la /w/ /w/longlive-rs/ /w/wan22-ti2v-5b/
+/w/:
+total 20936
+drwx------ 2 root root     4096 Dec  7 01:29 .
+drwxr-xr-x 1 root root      164 Dec  7 01:28 ..
+lrwxrwxrwx 1 root root       48 Dec  7 01:28 FastH3-4-step-Preview-v1-LoRA -> /workspace/weights/FastH3-4-step-Preview-v1-LoRA
+lrwxrwxrwx 1 root root       28 Dec  7 01:28 auxiliary -> /workspace/weights/auxiliary
+lrwxrwxrwx 1 root root       41 Dec  7 01:28 fasth3-4step-vsa-nvfp4 -> /workspace/weights/fasth3-4step-vsa-nvfp4
+lrwxrwxrwx 1 root root       39 Dec  7 01:28 fasth3-omni-8step-v1 -> /workspace/weights/fasth3-omni-8step-v1
+lrwxrwxrwx 1 root root       36 Dec  7 01:28 fasth3-trim-8step -> /workspace/weights/fasth3-trim-8step
+lrwxrwxrwx 1 root root       42 Dec  7 01:28 fasth3-trim-8step-nvfp4 -> /workspace/weights/fasth3-trim-8step-nvfp4
+lrwxrwxrwx 1 root root       48 Dec  7 01:28 fasth3-trim-8step-nvfp4-comfy -> /workspace/weights/fasth3-trim-8step-nvfp4-comfy
+lrwxrwxrwx 1 root root       60 Dec  7 01:28 fasth3-trim-8step-nvfp4.broken-2026-12-03 -> /workspace/weights/fasth3-trim-8step-nvfp4.broken-2026-12-03
+lrwxrwxrwx 1 root root       33 Dec  7 01:28 fasth3-v1-bf16 -> /workspace/weights/fasth3-v1-bf16
+lrwxrwxrwx 1 root root       34 Dec  7 01:28 fasth3-v2-nvfp4 -> /workspace/weights/fasth3-v2-nvfp4
+lrwxrwxrwx 1 root root       33 Dec  7 01:28 fastwan-public -> /workspace/weights/fastwan-public
+lrwxrwxrwx 1 root root       33 Dec  7 01:28 fastwan21-1.3b -> /workspace/weights/fastwan21-1.3b
+lrwxrwxrwx 1 root root       36 Dec  7 01:28 fastwan22-ti2v-5b -> /workspace/weights/fastwan22-ti2v-5b
+lrwxrwxrwx 1 root root       27 Dec  7 01:28 h3-8step -> /workspace/weights/h3-8step
+lrwxrwxrwx 1 root root       33 Dec  7 01:28 h3-8step-mxfp8 -> /workspace/weights/h3-8step-mxfp8
+lrwxrwxrwx 1 root root       26 Dec  7 01:28 h3-base -> /workspace/weights/h3-base
+-rwx------ 1 root root 21431616 Dec  7 01:28 h3-bin
+lrwxrwxrwx 1 root root       28 Dec  7 01:28 h3-ref2va -> /workspace/weights/h3-ref2va
+lrwxrwxrwx 1 root root       28 Dec  7 01:28 h3-to-ltx -> /workspace/weights/h3-to-ltx
+lrwxrwxrwx 1 root root       32 Dec  7 01:28 h3-turbo-fl2v -> /workspace/weights/h3-turbo-fl2v
+lrwxrwxrwx 1 root root       33 Dec  7 01:28 h3-turbo-loras -> /workspace/weights/h3-turbo-loras
+lrwxrwxrwx 1 root root       32 Dec  7 01:28 longlive-plug -> /workspace/weights/longlive-plug
+lrwxrwxrwx 1 root root       19 Dec  7 01:29 longlive-rs -> /root/w/longlive-rs
+lrwxrwxrwx 1 root root       24 Dec  7 01:28 ltx25 -> /workspace/weights/ltx25
+lrwxrwxrwx 1 root root       28 Dec  7 01:28 ltx25-dev -> /workspace/weights/ltx25-dev
+lrwxrwxrwx 1 root root       44 Dec  7 01:28 ltx25-ic-lora-ingredients -> /workspace/weights/ltx25-ic-lora-ingredients
+lrwxrwxrwx 1 root root       40 Dec  7 01:28 open-h3-regenerate-2k -> /workspace/weights/open-h3-regenerate-2k
+lrwxrwxrwx 1 root root       31 Dec  7 01:28 pika-h3-flex -> /workspace/weights/pika-h3-flex
+lrwxrwxrwx 1 root root       31 Dec  7 01:28 sfwan21-1.3b -> /workspace/weights/sfwan21-1.3b
+lrwxrwxrwx 1 root root       27 Dec  7 01:28 upscaler -> /workspace/weights/upscaler
+lrwxrwxrwx 1 root root       39 Dec  7 01:28 vdn-h3-dmd-250-turbo -> /workspace/weights/vdn-h3-dmd-250-turbo
+lrwxrwxrwx 1 root root       38 Dec  7 01:28 vdn-h3-stage-b-2000 -> /workspace/weights/vdn-h3-stage-b-2000
+lrwxrwxrwx 1 root root       32 Dec  7 01:28 wan21-t2v-14b -> /workspace/weights/wan21-t2v-14b
+lrwxrwxrwx 1 root root       21 Dec  7 01:29 wan22-ti2v-5b -> /root/w/wan22-ti2v-5b
+
+/w/longlive-rs/:
+total 16719896
+drwx------ 3 root root       4096 Dec  7 01:29 .
+drwx------ 4 root root         58 Dec  7 01:29 ..
+-rw------- 1 root root         34 Dec  7 01:28 .complete
+-rw------- 1 root root         29 Dec  7 01:28 .fv-revision
+-rw------- 1 root root         15 Dec  7 01:28 .fv-source
+-rw------- 1 root root 1399915168 Dec  7 01:28 longlive-1.3b-lora.safetensors
+-rw------- 1 root root 5676070904 Dec  7 01:28 longlive-1.3b.safetensors
+-rw------- 1 root root 9999660192 Dec  7 01:28 longlive2-5b.safetensors
+drwx------ 2 root root         97 Dec  7 01:29 plug
+-rw------- 1 root root        659 Dec  7 01:29 sha256.txt
+-rw------- 1 root root   22642902 Dec  7 01:29 taew2_1.safetensors
+-rw------- 1 root root   22848048 Dec  7 01:29 taew2_2.safetensors
+
+/w/wan22-ti2v-5b/:
+total 8
+drwx------ 4 root root 4096 Dec  7 01:29 .
+drwx------ 4 root root   58 Dec  7 01:29 ..
+lrwxrwxrwx 1 root root   42 Dec  7 01:29 .complete -> /workspace/weights/wan22-ti2v-5b/.complete
+lrwxrwxrwx 1 root root   50 Dec  7 01:29 .fv-manifest.json -> /workspace/weights/wan22-ti2v-5b/.fv-manifest.json
+lrwxrwxrwx 1 root root   45 Dec  7 01:29 .fv-revision -> /workspace/weights/wan22-ti2v-5b/.fv-revision
+lrwxrwxrwx 1 root root   43 Dec  7 01:29 .fv-source -> /workspace/weights/wan22-ti2v-5b/.fv-source
+lrwxrwxrwx 1 root root   49 Dec  7 01:29 model_index.json -> /workspace/weights/wan22-ti2v-5b/model_index.json
+lrwxrwxrwx 1 root root   42 Dec  7 01:29 scheduler -> /workspace/weights/wan22-ti2v-5b/scheduler
+lrwxrwxrwx 1 root root   43 Dec  7 01:29 sha256.txt -> /workspace/weights/wan22-ti2v-5b/sha256.txt
+drwx------ 2 root root 4096 Dec  7 01:29 text_encoder
+drwx------ 2 root root  128 Dec  7 01:29 tokenizer
+lrwxrwxrwx 1 root root   44 Dec  7 01:29 transformer -> /workspace/weights/wan22-ti2v-5b/transformer
+lrwxrwxrwx 1 root root   36 Dec  7 01:29 vae -> /workspace/weights/wan22-ti2v-5b/vae
++ cd /w/longlive-rs
++ sha256sum -c sha256.txt
++ grep -v plug
+longlive-1.3b.safetensors: OK
+longlive-1.3b-lora.safetensors: OK
+longlive2-5b.safetensors: OK
+taew2_1.safetensors: OK
+taew2_2.safetensors: OK
++ set +x
+ll1 engine ready after 11 s
+{"backend":"cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)","base":"Wan2.1-T2V-1.3B","block_frames":12,"cuts":false,"error":null,"fps":16,"height":480,"label":"LongLive 1.0","load_s":5.735063708,"loading":"waiting for the GPU","loading_s":5.735046148,"max_seconds":120.0,"memory":false,"model":"LongLive 1.0 · Wan2.1-T2V-1.3B","queued":0,"ready":true,"running":null,"switch":"recache","synthetic":false,"variant":"Longlive","width":832}
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+lora /w/longlive-rs/longlive-1.3b-lora.safetensors ×1: 300 modules
+engine: loading the transformer onto the GPU (Wan2.1-T2V-1.3B) (0.3s)
+engine: loading the TAEHV decoder (5.7s)
+engine: waiting for the GPU (5.7s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 5.7s
+### ll1-live60
+ll1-live60: prompt at 12.65 s (frame 177) -> 200 {'ok': True, 'pending': 1}
+ll1-live60: prompt at 20.70 s (frame 345) -> 200 {'ok': True, 'pending': 1}
+ll1-live60: extend at 28.75 s (frame 513) -> 200 {'blocks': 93, 'ok': True, 'seconds': 69.75}
+== ll1-live60: stage done 
+   blocks 93 / 93, frames 1113 (69.6 s of video), total 56.5 s wall
+   encode 4.19 s, first frame 4.61 s after the job started (POST to first frame fetched 4.61 s)
+   per block: denoise 0.480 s, decode 0.082 s; steady 0.566 s = 21.2 fps generated vs 16 played; whole job 19.7 fps
+   event start   block   0 frame     0  A red fox trots through fresh snow in a birch forest at dawn, its brea
+   event switch  block  22 frame   261  The red fox stops in the snow and looks straight at the camera, ears u
+   event switch  block  36 frame   429  Heavy snow begins to fall over the birch forest, flakes drifting acros
+   switch posted at 12.65 s (frame 177), first new frame 261 fetchable at 17.08 s: 4.43 s later
+   switch posted at 20.70 s (frame 345), first new frame 429 fetchable at 25.33 s: 4.63 s later
+### ll1-story
+== ll1-story: stage done 
+   blocks 24 / 24, frames 285 (17.8 s of video), total 17.0 s wall
+   encode 3.13 s, first frame 3.55 s after the job started (POST to first frame fetched 3.61 s)
+   per block: denoise 0.495 s, decode 0.080 s; steady 0.591 s = 20.3 fps generated vs 16 played; whole job 16.8 fps
+   event start   block   0 frame     0  An old lighthouse keeper with a grey beard climbs a spiral staircase i
+   event switch  block   8 frame    93  The lighthouse keeper stands on the gallery at the top of the lighthou
+   event switch  block  16 frame   189  Wide shot of the lighthouse on a rocky headland at night, its beam swe
+### ll1-stop
+ll1-stop: stop at 8.03 s (frame 93) -> 200 {'ok': True}
+== ll1-stop: stage stopped 
+   blocks 9 / 80, frames 105 (6.6 s of video), total 8.3 s wall
+   encode 3.59 s, first frame 4.00 s after the job started (POST to first frame fetched 4.01 s)
+   per block: denoise 0.438 s, decode 0.074 s; steady 0.548 s = 21.9 fps generated vs 16 played; whole job 12.7 fps
+   event start   block   0 frame     0  A street dancer in a yellow jacket performs on a wet city plaza at nig
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+lora /w/longlive-rs/longlive-1.3b-lora.safetensors ×1: 300 modules
+engine: loading the transformer onto the GPU (Wan2.1-T2V-1.3B) (0.3s)
+engine: loading the TAEHV decoder (5.7s)
+engine: waiting for the GPU (5.7s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 5.7s
+job 3 stopped: stopped from the page
+ll1 engine left running for the page test
+exit 0
+
