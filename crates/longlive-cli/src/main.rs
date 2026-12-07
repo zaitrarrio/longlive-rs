@@ -135,47 +135,53 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         decode: bool,
     },
-    /// Run the local engine and the prompt-to-clip demo page.
+    /// LongLive Studio: a streaming engine and its page. One resident model;
+    /// prompts switch live while the video plays.
     Serve {
         #[arg(long, default_value = "127.0.0.1:7860")]
         addr: String,
         #[arg(long, value_enum, default_value_t = BackendKind::Auto)]
         backend: BackendKind,
-        #[command(flatten)]
-        attn: AttnArgs,
-        /// A FastVideo/FastWan2.1-T2V-1.3B-Diffusers download (transformer/,
-        /// text_encoder/, tokenizer/); TAEHV is read from <dir>/taew2_1.safetensors
-        /// unless --tae says otherwise.
+        #[arg(long, value_enum, default_value_t = long::Variant::Longlive)]
+        variant: long::Variant,
+        /// The DiT checkpoint (a directory of safetensors or one file).
         #[arg(long, required_unless_present = "synthetic")]
-        model_dir: Option<PathBuf>,
-        #[arg(long)]
-        tae: Option<PathBuf>,
-        /// The DiT checkpoint to load instead of <model-dir>/transformer, e.g. a
-        /// `longlive quantize` file.
-        #[arg(long)]
         transformer: Option<PathBuf>,
-        /// Run without the text encoder: only these precomputed prompts
-        /// (`longlive encode`); <model-dir> then needs no text_encoder/.
-        #[arg(long)]
-        gallery: Option<PathBuf>,
-        /// Tiny random model: test the engine and page without weights.
+        /// LoRA files merged at load (LongLive's `lora.safetensors`).
+        #[arg(long = "lora")]
+        loras: Vec<String>,
+        /// TAEHV (taew2_1 for Wan 2.1 variants, taew2_2 for LongLive 2.0).
+        #[arg(long, required_unless_present = "synthetic")]
+        tae: Option<PathBuf>,
+        /// The UMT5 `text_encoder/` directory.
+        #[arg(long, required_unless_present = "synthetic")]
+        text_encoder: Option<PathBuf>,
+        /// `tokenizer/tokenizer.json`.
+        #[arg(long, required_unless_present = "synthetic")]
+        tokenizer: Option<PathBuf>,
+        /// The variant's rollout on a tiny random model: test the engine and
+        /// page without weights (the video is noise).
         #[arg(long, default_value_t = false)]
         synthetic: bool,
-        /// Largest frame the page may ask for, in pixels (832×480 = 399360).
-        #[arg(long, default_value_t = 832 * 480)]
-        max_pixels: usize,
-        #[arg(long, default_value_t = 81)]
-        max_frames: usize,
-        #[arg(long, default_value_t = 2)]
-        tae_chunk: usize,
+        #[arg(long)]
+        width: Option<usize>,
+        #[arg(long)]
+        height: Option<usize>,
+        /// Longest video a job may run to, in seconds.
+        #[arg(long, default_value_t = 60.0)]
+        max_seconds: f64,
+        #[arg(long, default_value = "native")]
+        weights: longlive_core::quant::WeightQuant,
+        #[arg(long)]
+        ffn_chunk: Option<usize>,
+        /// Precomputed prompts (`longlive encode --out-dir`): cached at load,
+        /// offered as the page's examples.
+        #[arg(long)]
+        gallery: Option<PathBuf>,
         /// Let one web origin call this engine from the browser, e.g.
-        /// https://fastwan.pages.dev for the hosted demo page.
+        /// https://longlive-rs.pages.dev for the hosted studio.
         #[arg(long)]
         allow_origin: Option<String>,
-        /// Offer ×2 / ×4 upscaling with this Real-ESRGAN compact model
-        /// (`realesr-animevideov3.safetensors`).
-        #[arg(long)]
-        upscaler: Option<PathBuf>,
     },
     /// Write a quantized copy of the DiT: block linears as int8 / 4-bit codes,
     /// everything else f16 (the browser download format; see
@@ -371,46 +377,45 @@ fn main() -> Result<()> {
             )?)
         }
         Cmd::Serve {
-            attn,
             addr,
             backend,
-            model_dir,
-            tae,
+            variant,
             transformer,
-            gallery,
+            loras,
+            tae,
+            text_encoder,
+            tokenizer,
             synthetic,
-            max_pixels,
-            max_frames,
-            tae_chunk,
+            width,
+            height,
+            max_seconds,
+            weights,
+            ffn_chunk,
+            gallery,
             allow_origin,
-            upscaler,
         } => {
-            let weights = if synthetic {
-                serve::Weights::Synthetic { gallery }
+            let w = if synthetic {
+                serve::Weights::Synthetic
             } else {
-                let d = model_dir.expect("clap requires --model-dir");
                 serve::Weights::Real {
-                    transformer: transformer.unwrap_or_else(|| d.join("transformer")),
-                    text: match gallery {
-                        Some(g) => serve::TextSource::Gallery(g),
-                        None => serve::TextSource::Umt5 {
-                            text_encoder: d.join("text_encoder"),
-                            tokenizer: d.join("tokenizer").join("tokenizer.json"),
-                        },
-                    },
-                    tae: tae.unwrap_or_else(|| d.join("taew2_1.safetensors")),
+                    transformer: transformer.expect("clap requires --transformer"),
+                    loras,
+                    tae: tae.expect("clap requires --tae"),
+                    text_encoder: text_encoder.expect("clap requires --text-encoder"),
+                    tokenizer: tokenizer.expect("clap requires --tokenizer"),
                 }
             };
             let settings = serve::Settings {
                 addr,
-                weights,
-                max_pixels,
-                max_frames,
-                tae_chunk,
+                variant,
+                weights: w,
+                quant: weights,
+                width,
+                height,
+                max_seconds,
+                ffn_chunk: ffn_chunk.unwrap_or(usize::MAX),
+                gallery,
                 allow_origin,
-                attention: attn.get(),
-                quant: attn.weights,
-                upscaler,
             };
             serve::serve(settings, move |s, shared, rx| {
                 with_backend!(backend, |be| serve::engine(be, s, shared, rx))

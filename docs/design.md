@@ -262,15 +262,31 @@ dequantizes into the bf16 scratch). int4-hqq-g64-ffn is 1.18 GB; measured in
 Next for the browser: a wasm build that reads this file, and a text-encoder
 plan (UMT5-XXL is 11 GB).
 
-## The demo engine (`longlive serve`)
+## LongLive Studio (`longlive serve`)
 
-One engine thread owns the backend and the resident models and runs jobs one
-at a time; the HTTP thread only reads a shared job table, so a page polling
-for progress never waits on the GPU. The pipeline reports `Prepared`, one
-`Step` per DMD step, and `Frames` per TAEHV chunk, so the page plays frames
-while the rest of the clip decodes. The server binds 127.0.0.1 and sends no
-CORS headers, so another website cannot queue work on your GPU. It keeps the
-last eight clips (their RGB frames are the memory cost).
+LongLive's point is that the video is never finished: it is generated a
+block at a time and can be steered while it plays. The engine is built
+around that. One engine thread owns the backend, the resident DiT (the
+variant's LoRA merged at load) and TAEHV, and runs one causal rollout per
+job, block by block, exactly like `longlive long` (the same `CausalRollout`
+calls: recache on a LongLive 1.0 switch, a scene cut with a pinned shot
+sink on LongLive 2.0, an anchor-memory prefill before a cut that returns
+to an earlier shot). Before each
+block it reads the job's controls: stop, extend (more blocks of the last
+shot), and the first queued prompt switch whose embeddings are ready,
+which rewrites the plan from that block on.
+
+The text encoder is the slow part of a switch (UMT5-XXL on the CPU, seconds
+per prompt), so it lives on its own thread with a cache keyed by text; the
+HTTP thread requests an encoding the moment a prompt arrives, and the
+rollout never waits for a switch: it keeps the old prompt until the new one
+is ready. The decoded block goes to a JPEG thread (parallel encoders), so
+compression overlaps the next block's denoise; the page fetches JPEG
+bundles, decodes a window of ImageBitmaps around the playhead and plays at
+the model's frame rate, catching up to the live edge at up to 1.5× instead
+of skipping frames. The HTTP thread only reads the job table, so polling
+never waits on the GPU. The server binds 127.0.0.1 and answers CORS for one
+origin only.
 
 ## Decode on tensor cores
 

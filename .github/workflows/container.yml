@@ -4,8 +4,8 @@
 #   sha-<commit>, <branch>, and latest on the default branch, <tag> on v* tags.
 #
 # Mirrors h3-rs's container workflow, adapted: the RunPod worker is
-# smoke-tested with `worker --test-input` on one local job (below); there is
-# no serve smoke test here — CLI generate in a pod is the test route.
+# smoke-tested with `worker --test-input` on one local job (below), and so is
+# `serve --synthetic` (LongLive Studio on the tiny model) over a mapped port.
 # `latest` is tagged only on the default branch (main).
 name: container
 
@@ -75,6 +75,14 @@ jobs:
           assert r["output"]["exit_code"] == 0, r
           print("worker ok:", r["output"]["seconds"])
           PY
+          # the studio engine on the tiny model, over a mapped port
+          docker run -d --name studio -p 127.0.0.1:7860:7860 longlive:ci serve --synthetic --backend cpu --addr 0.0.0.0:7860
+          for i in $(seq 60); do curl -sf 127.0.0.1:7860/api/info | grep -q '"ready":true' && break; sleep 1; done
+          id=$(curl -sf -H 'Content-Type: application/json' -d '{"prompt": "a fox", "seconds": 2}' 127.0.0.1:7860/api/generate | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          for i in $(seq 120); do curl -sf 127.0.0.1:7860/api/jobs/$id | grep -q '"stage":"done"' && break; sleep 1; done
+          curl -sf 127.0.0.1:7860/api/jobs/$id | grep -q '"stage":"done"'
+          curl -sf 127.0.0.1:7860/ | grep -q 'name="longlive-served" content="engine"'
+          docker rm -f studio
 
       - name: Log in to ghcr.io
         uses: docker/login-action@v3

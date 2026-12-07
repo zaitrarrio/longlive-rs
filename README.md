@@ -145,10 +145,28 @@ first twelve shots.
     --tae taew2_2.safetensors --prompt "…" --text-encoder … --tokenizer … --out plug.y4m
 ```
 
-### FastWan clips, the demo engine, the browser
+### LongLive Studio
 
-`generate`, `serve`, `encode`, `quantize`, `bench` and the WebGPU / browser
-engine are fastwan-rs's FastWan 2.1 path, unchanged; see fastwan-rs's README.
+```bash
+./target/release/longlive serve --variant longlive \
+    --transformer longlive-1.3b.safetensors --lora longlive-1.3b-lora.safetensors \
+    --tae taew2_1.safetensors --text-encoder wan/text_encoder --tokenizer wan/tokenizer/tokenizer.json
+```
+
+opens the studio at `http://127.0.0.1:7860/`: start a video from a prompt
+and type the next ones while it plays (each takes over at the next block),
+keep it going, stop it; or write a story of shots, with scene cuts on
+`--variant longlive2` and cuts that return to an earlier shot (anchor
+memory: the cache is refilled with the video's first block and that
+shot's first block before the cut). `--allow-origin
+https://longlive-rs.pages.dev` lets the hosted studio at
+https://longlive-rs.pages.dev/studio/ use the engine instead.
+`--synthetic` runs it all on a tiny random model with no download.
+
+### FastWan clips
+
+`generate`, `encode`, `quantize`, `bench` and the WebGPU / browser engine
+are fastwan-rs's FastWan 2.1 path, unchanged; see fastwan-rs's README.
 
 ## WebGPU test page
 
@@ -169,7 +187,7 @@ crates/longlive-model   Wan DiT, causal rollout (K/V ring, sinks, shots, memory)
                        ×4 upscaler, dense DMD / UniPC pipelines, conformance checker
 crates/longlive-text    tokenizer + UMT5-XXL encoder (CPU, bf16 weights in place)
 crates/longlive-cli     the `longlive` binary (check / bench / long / plug / generate / serve / worker)
-web/                   demo.html (prompt to clip, served by `longlive serve`), WebGPU test page
+web/                   demo.html (LongLive Studio, served by `longlive serve`), landing.html, WebGPU test page
 scripts/reference/     PyTorch fixtures (diffusers' Wan, LongLive's cache, UniPC, Plug's merge)
 scripts/convert_*.py   checkpoints → Diffusers-named safetensors, torch-free
 docs/design.md         what is fused and why, what is verified, what is next

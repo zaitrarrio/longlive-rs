@@ -147,10 +147,33 @@ State and invariants only; the reasoning is in `docs/design.md`.
   (`fw_<op>`); change both. WebGPU refuses software adapters outside
   `check` unless `LONGLIVE_ALLOW_SOFTWARE=1`. Shader change → `python3
   web/build.py` (`web_page_embeds_current_shaders`).
-- `longlive serve` binds 127.0.0.1, sends CORS for one `--allow-origin`
-  only and rejects non-JSON / foreign-origin generate requests. The web
-  page and browser engine are fastwan-rs's (FastWan clips); no LongLive
-  site is deployed.
+- `longlive serve` is LongLive Studio's engine (`serve.rs`, page
+  `web/demo.html` compiled in): one resident variant (`--variant`, LoRA
+  merged), a streaming causal rollout per job, frames as JPEGs the page
+  fetches in bundles (`/frames?from=N`). Live controls apply at the next
+  block: `prompt` (a switch, `cut` on LongLive 2.0; LongLive 1.0 recaches;
+  the switch replaces the rest of a story), `extend` (the last shot's plain
+  prompt), `stop`. Anchor memory is per shot on LongLive 2.0: a story
+  shot's `recall: k` (a cut back to shot k) refills the cache with `G` and
+  shot k's first block before its cut; a plain cut refills nothing (with no
+  entity / location cards to match on, `long`'s rule falls back to the
+  latest block, already in the cache). Some cuts do not take with or
+  without memory (kitchen → tram ghosts, fox → cabin takes;
+  `docs/runs/2026-12-07-runpod-pro6000-studio`). UMT5 runs on its
+  own CPU thread, so a switch lands at the first block after its encoding
+  is ready (`TextCache`); `--gallery` seeds that cache. A job the page has
+  not polled for 60 s stops; finished jobs' JPEGs are evicted over 3 GB.
+  It binds 127.0.0.1, sends CORS for one `--allow-origin` only and rejects
+  non-JSON / foreign-origin POSTs. `cargo test -p longlive-cli --test
+  serve` drives it over HTTP on the tiny models; CI smoke-tests the
+  container's `serve --synthetic`. The site (landing + `/studio/`) is
+  built by `web/build.py` into `web/site` and deployed with
+  `scripts/deploy-pages.sh` to https://longlive-rs.pages.dev (classic
+  Pages project `longlive-rs`; longlive.gialabs.sh is attached but has no
+  DNS record yet). The page is served-or-hosted: the engine fills the
+  `longlive-served` meta, hosted it calls the engine URL kept in
+  localStorage. fastwan-rs's FastWan `generate` / browser engine are
+  unchanged here but have no page any more.
 - Parity with PyTorch: fixtures in `crates/longlive-model/tests/fixtures/`
   and `crates/longlive-core/tests/fixtures/` come from
   `scripts/reference/*.py` (tiny random weights, diffusers' Wan classes).

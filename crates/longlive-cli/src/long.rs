@@ -59,11 +59,30 @@ impl Variant {
     }
 
     /// The released adapter's `alpha` / `rank` (its config's `adapter:`).
-    fn lora_alpha_rank(self) -> Option<(f32, usize)> {
+    pub fn lora_alpha_rank(self) -> Option<(f32, usize)> {
         match self {
             Variant::Longlive | Variant::LongliveInfinity => Some((256.0, 256)),
             Variant::Longlive2 => Some((128.0, 128)),
             _ => None,
+        }
+    }
+
+    /// What the studio calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Variant::SelfForcing => "Self-Forcing",
+            Variant::HistoryForcing => "History Forcing",
+            Variant::Longlive => "LongLive 1.0",
+            Variant::LongliveInfinity => "LongLive 1.0 · Infinity-RoPE",
+            Variant::Longlive2 => "LongLive 2.0",
+        }
+    }
+
+    /// The base model it runs on.
+    pub fn base(self) -> &'static str {
+        match self {
+            Variant::Longlive2 => "Wan2.2-TI2V-5B",
+            _ => "Wan2.1-T2V-1.3B",
         }
     }
 
@@ -78,11 +97,11 @@ impl Variant {
         }
     }
 
-    fn cut_prefix(self) -> Option<&'static str> {
+    pub fn cut_prefix(self) -> Option<&'static str> {
         (self == Variant::Longlive2).then_some(SCENE_CUT_PREFIX)
     }
 
-    fn default_tae(self) -> TaeConfig {
+    pub fn default_tae(self) -> TaeConfig {
         match self {
             Variant::Longlive2 => TaeConfig::taew2_2(),
             _ => TaeConfig::taew2_1(),
