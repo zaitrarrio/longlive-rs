@@ -32,6 +32,7 @@ target/
 # crates/*/tests/fixtures/ are checked in.
 *.safetensors
 !crates/**/fixtures/*.safetensors
+!crates/**/fixtures/**/*.safetensors
 *.pt
 *.pth
 *.bin
