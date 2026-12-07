@@ -20,7 +20,10 @@
 //!
 //! Anchors hold latents (5 MB a block for the 5B model at 704p), not K/V
 //! (2.6 GB a block): the prefill re-derives K/V with one clean forward per
-//! block, as `write_block` does.
+//! block, as `write_block` does, but at consecutive positions with every
+//! earlier block as context. The release's own chain (G at 0, each M one
+//! block after the previous on a reference clock, attending to G and the two
+//! newest Ms, K/V kept) is [`crate::memory_chain`].
 
 /// One remembered block.
 #[derive(Debug, Clone)]

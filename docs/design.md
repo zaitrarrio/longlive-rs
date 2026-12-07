@@ -102,6 +102,43 @@ both on mechanisms the model already has rather than new training:
    Re-deriving K/V costs one forward per memory block per cut, a fraction
    of a shot's denoising.
 
+3. **Agentic LongLive's memory chain** (`memory_chain.rs`), for memory
+   pictures (painted images, VAE-encoded into one clean block each, with
+   their captions). The anchor prefill above is an approximation of it: it
+   writes every block at consecutive positions 0, F, 2F… attending to all
+   blocks before it. The release (`backends/longlive.py`) does otherwise,
+   and this module does what it does:
+   - `write_block(latent, text, position, context)` is one clean forward at
+     RoPE `position` (offset 0) attending to the `context` blocks' K/V,
+     which keep the positions they were written at; it returns the block's
+     K/V. `load_blocks(blocks, video_start)` empties the cache, puts the
+     blocks in, and generation continues at `video_start` on the clock,
+     the first block at the gap φ and pinned as the shot sink.
+   - The chain: `G` at frame 0; each new `M` one block after the newest
+     `M` of a lower watermark, attending to `G` and the two newest of those
+     (so `M` positions can run ahead of the slots they are loaded into:
+     `[G, M3, M4]` holds frames written at 0, 8, 10 in slots 0–6, the video
+     starting at 12); keep 4; a refinement of a watermark replaces it; a
+     new `G`, or a clock that would pass the RoPE table (1024 frames)
+     within the next shot, restarts the chain.
+   - Routes: keep `[G, M_{i-2}, M_{i-1}]`, recall `[G, M_loc]` (`M_loc`
+     rewritten at F after `G` alone, not the chain's copy), a new place
+     `[G]`. Video K/V never cross shots.
+
+   On the ring this is a slot labelling: loaded blocks are numbered from
+   frame 0 in buffer order (the reference's eviction order), the video from
+   `video_start` (never below the loaded frames), so "oldest unprotected
+   frame" evicts exactly what the reference's roll does, the Ms first,
+   then the pin reaches the front. The RoPE of a memory key is baked in at
+   its write, independent of its slot. Unlike anchors, the chain keeps K/V
+   (the release does): `G` and at most 4 Ms, ~2.6 GB each on the 5B at
+   704p in bf16 (twice that in an f32 cache), plus any recall writes kept
+   (`with_recall_cap`, 0 by default: a recall is then one forward). Held to
+   a transcription of the release on the tiny model
+   (`make_agentic_memory_fixture.py`, `tests/agentic_memory.rs`: `write_block`'s
+   K/V and twelve chain steps, shots generated through the release's UniPC,
+   at ~3e-7).
+
 What is not done, and why: Co-Director's planning bandit and VQQA's VLM
 critique / best-of-n selection need a VLM in the loop and a budget of
 regenerations, which is a serving decision more than a runtime one; the
