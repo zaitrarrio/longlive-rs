@@ -4,7 +4,8 @@
 //! unit tests and a short low-resolution clip end to end.
 
 use longlive_core::backend::{
-    Act, Backend, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape, pack_pixel,
+    Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
+    avg_down_pad, pack_pixel,
 };
 use longlive_core::vsa::{TILE_ELEMS, VsaSpec};
 use rayon::prelude::*;
@@ -702,6 +703,10 @@ impl Backend for Cpu {
     ) {
         assert_eq!(w.cols, s.k_len());
         assert_eq!(w.rows, s.cout);
+        assert!(
+            !matches!(ep, ConvEpilogue::Add(_)),
+            "Add is a conv3d epilogue"
+        );
         let a = a.r();
         let b = b.map(|b| b.r());
         let bias = bias.map(|b| b.r());
@@ -753,8 +758,181 @@ impl Backend for Cpu {
                             }
                             ConvEpilogue::Prelu(_) if acc < 0.0 => acc * res.as_ref().unwrap()[co],
                             ConvEpilogue::Prelu(_) => acc,
+                            ConvEpilogue::Add(_) => unreachable!(),
                         };
                     }
+                }
+            });
+    }
+
+    fn conv3d(
+        &self,
+        x: &CpuBuf,
+        s: &Conv3dShape,
+        w: &CpuWeight,
+        bias: Option<&CpuBuf>,
+        ep: ConvEpilogue<'_, CpuBuf>,
+        out: &CpuBuf,
+    ) {
+        assert!(
+            !matches!(ep, ConvEpilogue::Prelu(_)),
+            "PReLU is a conv2d epilogue"
+        );
+        assert_eq!((w.rows, w.cols), (s.cout, s.k_len()), "conv3d weight shape");
+        let x = x.r();
+        assert!(x.len() >= s.in_len(), "conv3d input");
+        let bias = bias.map(|b| b.r());
+        let res = match ep {
+            ConvEpilogue::AddRelu(r) | ConvEpilogue::Add(r) => Some(r.r()),
+            _ => None,
+        };
+        let (_, oh, ow) = s.out_dims();
+        let (kt, kh, kw) = s.k;
+        let (st, sh, sw) = s.stride;
+        let mut o = out.w();
+        // One output plane (to, co) per task (frame-major): the bias, then
+        // every tap (ci, dt, dy, dx) accumulated over the plane's valid rows
+        // and columns, then the epilogue. Padding is skipped, never read.
+        o[..s.out_len()]
+            .par_chunks_mut(oh * ow)
+            .enumerate()
+            .for_each(|(pi, plane)| {
+                let (to, co) = (pi / s.cout, pi % s.cout);
+                plane.fill(bias.as_ref().map_or(0.0, |b| b[co]));
+                let wr = &w.data[co * s.k_len()..][..s.k_len()];
+                for ci in 0..s.cin {
+                    for dt in 0..kt {
+                        let ti = (to * st + dt) as isize - s.pad_t.0 as isize;
+                        if ti < 0 || ti >= s.t as isize {
+                            continue;
+                        }
+                        let src = &x[(ti as usize * s.cin + ci) * s.h * s.w..][..s.h * s.w];
+                        for dy in 0..kh {
+                            for dx in 0..kw {
+                                let wv = wr[((ci * kt + dt) * kh + dy) * kw + dx];
+                                for yo in 0..oh {
+                                    let yi = (yo * sh + dy) as isize - s.pad_h.0 as isize;
+                                    if yi < 0 || yi >= s.h as isize {
+                                        continue;
+                                    }
+                                    let row = &src[yi as usize * s.w..][..s.w];
+                                    let orow = &mut plane[yo * ow..][..ow];
+                                    for (xo, v) in orow.iter_mut().enumerate() {
+                                        let xi = (xo * sw + dx) as isize - s.pad_w.0 as isize;
+                                        if xi >= 0 && xi < s.w as isize {
+                                            *v += wv * row[xi as usize];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let base = pi * oh * ow;
+                for (i, v) in plane.iter_mut().enumerate() {
+                    *v = match ep {
+                        ConvEpilogue::None => *v,
+                        ConvEpilogue::Relu => v.max(0.0),
+                        ConvEpilogue::AddRelu(_) => (*v + res.as_ref().unwrap()[base + i]).max(0.0),
+                        ConvEpilogue::Add(_) => *v + res.as_ref().unwrap()[base + i],
+                        ConvEpilogue::Prelu(_) => unreachable!(),
+                    };
+                }
+            });
+    }
+
+    fn channel_norm(
+        &self,
+        x: &CpuBuf,
+        t: usize,
+        c: usize,
+        hw: usize,
+        gamma: Option<&CpuBuf>,
+        eps: f32,
+        silu: bool,
+        out: &CpuBuf,
+    ) {
+        let x = x.r();
+        assert!(x.len() >= t * c * hw, "channel_norm input");
+        let gamma = gamma.map(|g| g.r());
+        let mut o = out.w();
+        // One frame per task: the inverse RMS per location (f64 sums), then
+        // every channel row of the frame.
+        o[..t * c * hw]
+            .par_chunks_mut(c * hw)
+            .zip(x[..t * c * hw].par_chunks(c * hw))
+            .for_each(|(dst, src)| {
+                let inv: Vec<f32> = (0..hw)
+                    .map(|l| {
+                        let q: f64 = (0..c).map(|ci| (src[ci * hw + l] as f64).powi(2)).sum();
+                        (1.0 / (q / c as f64 + eps as f64).sqrt()) as f32
+                    })
+                    .collect();
+                for ci in 0..c {
+                    let g = gamma.as_ref().map_or(1.0, |g| g[ci]);
+                    let (d, s) = (&mut dst[ci * hw..][..hw], &src[ci * hw..][..hw]);
+                    for ((o, &v), &r) in d.iter_mut().zip(s).zip(&inv) {
+                        let y = v * r * g;
+                        *o = if silu { y / (1.0 + (-y).exp()) } else { y };
+                    }
+                }
+            });
+    }
+
+    fn avg_down3d(
+        &self,
+        x: &CpuBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        group: usize,
+        add: Option<&CpuBuf>,
+        out: &CpuBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let front = avg_down_pad(t, st);
+        assert!(
+            h.is_multiple_of(sh) && w.is_multiple_of(sw),
+            "avg_down3d: {h}x{w} by {sh}x{sw}"
+        );
+        let full = c * st * sh * sw;
+        assert!(
+            group > 0 && full.is_multiple_of(group),
+            "avg_down3d group {group}"
+        );
+        let (co, ot, oh, ow) = (full / group, (front + t) / st, h / sh, w / sw);
+        let x = x.r();
+        let add = add.map(|a| a.r());
+        let mut o = out.w();
+        o[..co * ot * oh * ow]
+            .par_chunks_mut(ow)
+            .enumerate()
+            .for_each(|(r, row)| {
+                let yo = r % oh;
+                let cc = (r / oh) % co;
+                let to = r / (oh * co);
+                for (xo, v) in row.iter_mut().enumerate() {
+                    let mut acc = 0f32;
+                    for j in 0..group {
+                        let ch = cc * group + j;
+                        let kw = ch % sw;
+                        let kh = (ch / sw) % sh;
+                        let kt = (ch / (sw * sh)) % st;
+                        let ci = ch / (sw * sh * st);
+                        let tp = to * st + kt;
+                        // The front padding frames are zeros.
+                        if tp >= front {
+                            acc +=
+                                x[(((tp - front) * c + ci) * h + yo * sh + kh) * w + xo * sw + kw];
+                        }
+                    }
+                    let mut val = acc / group as f32;
+                    if let Some(a) = &add {
+                        val += a[r * ow + xo];
+                    }
+                    *v = val;
                 }
             });
     }

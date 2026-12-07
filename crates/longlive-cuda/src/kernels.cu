@@ -1152,3 +1152,351 @@ extern "C" __global__ void __launch_bounds__(128) fw_conv2d_mma(
         }
     }
 }
+
+// ---- Wan VAE encoder ----
+
+// Implicit-GEMM 3-D conv over one frame-major volume `[t, cin, h, w]` (see
+// longlive-wgpu conv3d.wgsl): M = ot·oh·ow output voxels, N = cout, K =
+// cin·kt·kh·kw in (ci, dt, dy, dx) order. Zero padding (pt / ph / pw in
+// front, the back implied by the input bounds) and strides by address.
+// Output `[ot, cout, oh, ow]`; epilogue 0 none, 1 relu, 2 add + relu, 4 add.
+// 64×64 tile, 16×16 threads, 4×4 outputs per thread at stride 16, K step 16.
+extern "C" __global__ void fw_conv3d(u64 x_, u64 w_, u64 bias_, u64 res_, u64 out_,
+                                     int cin, int cout, int t, int h, int w,
+                                     int kt, int kh, int kw, int st, int sh, int sw,
+                                     int pt, int ph, int pw, int ot, int oh, int ow,
+                                     int has_bias, int ep) {
+    __shared__ float xs[16][64];
+    __shared__ float wsm[16][64];
+    const bf16_t *x = (const bf16_t*)x_, *wt = (const bf16_t*)w_;
+    const bf16_t *bias = (const bf16_t*)bias_, *res = (const bf16_t*)res_;
+    bf16_t* out = (bf16_t*)out_;
+    const int klen = cin * kt * kh * kw;
+    const long plane = (long)oh * ow, mt = (long)ot * plane;
+    const long m0 = ((long)blockIdx.y + (long)blockIdx.z * gridDim.y) * 64;
+    const int n0 = blockIdx.x * 64, tx = threadIdx.x, ty = threadIdx.y, tid = ty * 16 + tx;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < klen; k0 += 16) {
+        for (int i = 0; i < 4; ++i) {
+            const int e = tid + i * 256, r = e / 16, kk = e % 16, gk = k0 + kk;
+            float xv = 0.0f;
+            const long m = m0 + r;
+            if (m < mt && gk < klen) {
+                const long to = m / plane, rr = m % plane;
+                const int oy = rr / ow, ox = rr % ow;
+                const int dx = gk % kw, r1 = gk / kw, dy = r1 % kh, r2 = r1 / kh;
+                const int dt = r2 % kt, ci = r2 / kt;
+                const long ti = to * st + dt - pt;
+                const int yi = oy * sh + dy - ph, xi = ox * sw + dx - pw;
+                if (ti >= 0 && yi >= 0 && xi >= 0 && ti < t && yi < h && xi < w)
+                    xv = ld(x, ((ti * cin + ci) * h + yi) * (long)w + xi);
+            }
+            xs[kk][r] = xv;
+            wsm[kk][r] = (n0 + r < cout && gk < klen) ? ld(wt, (long)(n0 + r) * klen + gk) : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float av[4], bv[4];
+            for (int i = 0; i < 4; ++i) { av[i] = xs[kk][ty + 16 * i]; bv[i] = wsm[kk][tx + 16 * i]; }
+            for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < 4; ++i) {
+        const long m = m0 + ty + 16 * i;
+        if (m >= mt) continue;
+        const long to = m / plane, px = m % plane;
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + tx + 16 * j;
+            if (n >= cout) continue;
+            float v = acc[i][j] + (has_bias ? ld(bias, n) : 0.0f);
+            const long o = (to * cout + n) * plane + px;
+            if (ep == 1) v = fmaxf(v, 0.0f);
+            if (ep == 2) v = fmaxf(v + ld(res, o), 0.0f);
+            if (ep == 4) v += ld(res, o);
+            out[o] = bf(v);
+        }
+    }
+}
+
+// Tensor-core twin of fw_conv3d (sm_80+), the fw_conv2d_mma structure: block
+// tile 128 (M) × 64 (N) × 32 (K), 4 warps as 2 × 2, bf16 m16n8k16 with f32
+// accumulation. Each thread owns one output voxel of the A tile: (to, oy, ox)
+// computed once, (ci, dt, dy, dx) advanced by counting.
+extern "C" __global__ void __launch_bounds__(128) fw_conv3d_mma(
+        u64 x_, u64 w_, u64 bias_, u64 res_, u64 out_,
+        int cin, int cout, int t, int h, int w,
+        int kt, int kh, int kw, int st, int sh, int sw,
+        int pt, int ph, int pw, int ot, int oh, int ow,
+        int has_bias, int ep) {
+    __shared__ unsigned As[CV_BM * CV_LD];
+    __shared__ unsigned Bs[CV_BN * CV_LD];
+    const unsigned short *x = (const unsigned short*)x_, *wt = (const unsigned short*)w_;
+    const bf16_t *bias = (const bf16_t*)bias_, *res = (const bf16_t*)res_;
+    bf16_t* out = (bf16_t*)out_;
+    const int khw = kh * kw, ktaps = kt * khw, klen = cin * ktaps;
+    const long plane = (long)oh * ow, mt = (long)ot * plane;
+    const long m0 = ((long)blockIdx.y + (long)blockIdx.z * gridDim.y) * CV_BM;
+    const int n0 = blockIdx.x * CV_BN;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp & 1, wn = warp >> 1, g = lane >> 2, tq = lane & 3;
+
+    // This thread's A row: one output voxel, as its top-left-front input tap.
+    const long m = m0 + tid;
+    const bool mok = m < mt;
+    long t0 = 0;
+    int y0 = 0, x0 = 0;
+    if (mok) {
+        const long to = m / plane, rr = m - to * plane;
+        const int oy = (int)(rr / ow), ox = (int)(rr - (long)oy * ow);
+        t0 = to * st - pt;
+        y0 = oy * sh - ph;
+        x0 = ox * sw - pw;
+    }
+    const long hw = (long)h * w, fstride = (long)cin * hw;
+    // B: 64 rows × 32 k; thread → row tid/2, k half (tid&1)·16.
+    const int bn = tid >> 1, bh = (tid & 1) * 16;
+    const bool bok = n0 + bn < cout;
+    const unsigned short* wrow = wt + (long)(n0 + bn) * klen;
+
+    unsigned ra[16], rb[8];
+    auto fetch = [&](int k0) {
+        int ci = k0 / ktaps, q = k0 - ci * ktaps;
+        int dt = q / khw;
+        q -= dt * khw;
+        int dy = q / kw, dx = q - dy * kw;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            unsigned v[2];
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int gk = k0 + 2 * p + e;
+                unsigned short xv = 0;
+                if (mok && gk < klen) {
+                    const long ti = t0 + dt;
+                    const int yi = y0 + dy, xi = x0 + dx;
+                    if (ti >= 0 && yi >= 0 && xi >= 0 && ti < t && yi < h && xi < w)
+                        xv = x[ti * fstride + ci * hw + (long)yi * w + xi];
+                }
+                v[e] = xv;
+                if (++dx == kw) { dx = 0; if (++dy == kh) { dy = 0; if (++dt == kt) { dt = 0; ++ci; } } }
+            }
+            ra[p] = v[0] | (v[1] << 16);
+        }
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const int gk = k0 + bh + 2 * p;
+            const unsigned lo = (bok && gk < klen) ? wrow[gk] : 0u;
+            const unsigned hi = (bok && gk + 1 < klen) ? wrow[gk + 1] : 0u;
+            rb[p] = lo | (hi << 16);
+        }
+    };
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) acc[i][j][r] = 0.0f;
+
+    fetch(0);
+    for (int k0 = 0; k0 < klen; k0 += CV_BK) {
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) As[tid * CV_LD + p] = ra[p];
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) Bs[bn * CV_LD + (bh >> 1) + p] = rb[p];
+        __syncthreads();
+        if (k0 + CV_BK < klen) fetch(k0 + CV_BK);
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int kc = ks * 8 + tq;   // u32 column of k = ks·16 + 2tq
+            unsigned bfr[4][2];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int n = wn * 32 + j * 8 + g;
+                bfr[j][0] = Bs[n * CV_LD + kc];
+                bfr[j][1] = Bs[n * CV_LD + kc + 4];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r0 = wm * 64 + i * 16 + g;
+                const unsigned a0 = As[r0 * CV_LD + kc], a1 = As[(r0 + 8) * CV_LD + kc];
+                const unsigned a2 = As[r0 * CV_LD + kc + 4], a3 = As[(r0 + 8) * CV_LD + kc + 4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) mma_bf16(acc[i][j], a0, a1, a2, a3, bfr[j][0], bfr[j][1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: c0,c1 = (row g, cols 2tq, 2tq+1); c2,c3 = row g + 8.
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int hrow = 0; hrow < 2; ++hrow) {
+            const long mm = m0 + wm * 64 + i * 16 + g + hrow * 8;
+            if (mm >= mt) continue;
+            const long to = mm / plane, px = mm - to * plane;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const int n = n0 + wn * 32 + j * 8 + 2 * tq + c;
+                    if (n >= cout) continue;
+                    float v = acc[i][j][hrow * 2 + c] + (has_bias ? ld(bias, n) : 0.0f);
+                    const long o = (to * cout + n) * plane + px;
+                    if (ep == 1) v = fmaxf(v, 0.0f);
+                    if (ep == 2) v = fmaxf(v + ld(res, o), 0.0f);
+                    if (ep == 4) v += ld(res, o);
+                    out[o] = bf(v);
+                }
+            }
+        }
+    }
+}
+
+// Per location of a frame-major `[t, c, hw]` volume: RMS norm over the c
+// channels, `x / sqrt(mean_c x² + eps) · gamma[c]`, then SiLU when `silu`
+// (see channel_norm.wgsl). One thread per location.
+extern "C" __global__ void fw_channel_norm(u64 x_, u64 gamma_, u64 out_, long n, int c, long hw,
+                                           int has_gamma, float eps, int silu) {
+    const bf16_t *x = (const bf16_t*)x_, *gamma = (const bf16_t*)gamma_;
+    bf16_t* out = (bf16_t*)out_;
+    const long id = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= n) return;
+    const long f = id / hw, l = id - f * hw, base = f * c * hw + l;
+    float q = 0.0f;
+    for (int ci = 0; ci < c; ++ci) {
+        const float v = ld(x, base + ci * hw);
+        q = fmaf(v, v, q);
+    }
+    const float inv = 1.0f / sqrtf(q / (float)c + eps);
+    for (int ci = 0; ci < c; ++ci) {
+        float y = ld(x, base + ci * hw) * inv * (has_gamma ? ld(gamma, ci) : 1.0f);
+        if (silu) y = y / (1.0f + expf(-y));
+        out[base + ci * hw] = bf(y);
+    }
+}
+
+// diffusers AvgDown3D (+ a residual) over a frame-major `[t, c, h, w]` volume
+// (see avg_down3d.wgsl). One thread per output element of `[ot, co, oh, ow]`.
+extern "C" __global__ void fw_avg_down3d(u64 x_, u64 add_, u64 out_, long n, int c, int h, int w,
+                                         int st, int sh, int sw, int group, int front, int co,
+                                         int has_add) {
+    const bf16_t *x = (const bf16_t*)x_, *add = (const bf16_t*)add_;
+    bf16_t* out = (bf16_t*)out_;
+    const long id = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= n) return;
+    const int oh = h / sh, ow = w / sw;
+    const int xo = id % ow;
+    const long r = id / ow;
+    const int yo = r % oh, cc = (r / oh) % co;
+    const long to = r / ((long)oh * co);
+    float acc = 0.0f;
+    for (int j = 0; j < group; ++j) {
+        const int ch = cc * group + j;
+        const int kw = ch % sw, kh = (ch / sw) % sh, kt = (ch / (sw * sh)) % st;
+        const int ci = ch / (sw * sh * st);
+        const long tp = to * st + kt;
+        if (tp >= front)
+            acc += ld(x, (((tp - front) * c + ci) * h + yo * sh + kh) * (long)w + xo * sw + kw);
+    }
+    float v = acc / (float)group;
+    if (has_add) v += ld(add, id);
+    out[id] = bf(v);
+}
+
+// Attention for wide heads, 128 < d ≤ 1024, d % 4 == 0 (see attn_wide.wgsl):
+// one 128-thread block per (query row, head), the scaled query row in shared
+// memory, one key per thread per 128-key chunk, the chunk's max and sum
+// reduced in shared memory, thread t accumulating channels 4t..4t+3 and
+// 512+4t..512+4t+3. Online softmax; output `[sq, heads·d]`.
+extern "C" __global__ void __launch_bounds__(128) fw_attn_wide(u64 q_, u64 k_, u64 v_, u64 out_,
+                                                               int heads, int sq, int sk, int d,
+                                                               float scale) {
+    __shared__ float4 qs[256];
+    __shared__ float ps[128];
+    __shared__ float red[128];
+    const bf16_t *q = (const bf16_t*)q_, *k = (const bf16_t*)k_, *v = (const bf16_t*)v_;
+    bf16_t* out = (bf16_t*)out_;
+    const long i = (long)blockIdx.x + (long)blockIdx.z * gridDim.x;
+    const int hd = blockIdx.y, t = threadIdx.x, d4 = d / 4;
+    const bool live = i < sq, lo = t < d4, hi = t + 128 < d4;
+    const long qb = ((long)hd * sq + i) * d;
+    float4 q0 = make_float4(0.f, 0.f, 0.f, 0.f), q1 = q0;
+    if (live && lo) {
+        const long b = qb + 4 * t;
+        q0 = make_float4(ld(q, b) * scale, ld(q, b + 1) * scale, ld(q, b + 2) * scale, ld(q, b + 3) * scale);
+    }
+    if (live && hi) {
+        const long b = qb + 4 * (t + 128);
+        q1 = make_float4(ld(q, b) * scale, ld(q, b + 1) * scale, ld(q, b + 2) * scale, ld(q, b + 3) * scale);
+    }
+    qs[t] = q0;
+    qs[t + 128] = q1;
+    float m = -3.0e38f, l = 0.0f;
+    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = a0;
+    __syncthreads();
+    for (int j0 = 0; j0 < sk; j0 += 128) {
+        const int j = j0 + t;
+        float s = -3.0e38f;
+        if (j < sk) {
+            const long kb = ((long)hd * sk + j) * d;
+            float sc = 0.0f;
+            for (int c = 0; c < d4; ++c) {
+                const float4 qq = qs[c];
+                const long b = kb + 4 * c;
+                sc += qq.x * ld(k, b) + qq.y * ld(k, b + 1) + qq.z * ld(k, b + 2) + qq.w * ld(k, b + 3);
+            }
+            s = sc;
+        }
+        red[t] = s;
+        __syncthreads();
+        for (int wdt = 64; wdt > 0; wdt >>= 1) {
+            if (t < wdt) red[t] = fmaxf(red[t], red[t + wdt]);
+            __syncthreads();
+        }
+        const float mt = fmaxf(m, red[0]);
+        __syncthreads();
+        const float pj = j < sk ? expf(s - mt) : 0.0f;
+        ps[t] = pj;
+        red[t] = pj;
+        __syncthreads();
+        for (int wdt = 64; wdt > 0; wdt >>= 1) {
+            if (t < wdt) red[t] += red[t + wdt];
+            __syncthreads();
+        }
+        const float corr = expf(m - mt);
+        l = l * corr + red[0];
+        m = mt;
+        a0.x *= corr; a0.y *= corr; a0.z *= corr; a0.w *= corr;
+        a1.x *= corr; a1.y *= corr; a1.z *= corr; a1.w *= corr;
+        const int nk = min(128, sk - j0);
+        for (int jj = 0; jj < nk; ++jj) {
+            const float p = ps[jj];
+            const long vb = ((long)hd * sk + j0 + jj) * d;
+            if (lo) {
+                const long b = vb + 4 * t;
+                a0.x += p * ld(v, b); a0.y += p * ld(v, b + 1); a0.z += p * ld(v, b + 2); a0.w += p * ld(v, b + 3);
+            }
+            if (hi) {
+                const long b = vb + 4 * (t + 128);
+                a1.x += p * ld(v, b); a1.y += p * ld(v, b + 1); a1.z += p * ld(v, b + 2); a1.w += p * ld(v, b + 3);
+            }
+        }
+        __syncthreads();
+    }
+    if (!live) return;
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    const long ob = (i * heads + hd) * (long)d;
+    if (lo) {
+        const long o = ob + 4 * t;
+        out[o] = bf(a0.x * inv); out[o + 1] = bf(a0.y * inv); out[o + 2] = bf(a0.z * inv); out[o + 3] = bf(a0.w * inv);
+    }
+    if (hi) {
+        const long o = ob + 4 * (t + 128);
+        out[o] = bf(a1.x * inv); out[o + 1] = bf(a1.y * inv); out[o + 2] = bf(a1.z * inv); out[o + 3] = bf(a1.w * inv);
+    }
+}

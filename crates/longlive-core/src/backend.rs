@@ -74,8 +74,11 @@ pub enum ConvEpilogue<'a, T> {
     /// `relu(y + r)` with `r` shaped like the output (TAEHV MemBlock skip).
     AddRelu(&'a T),
     /// PReLU: `y ≥ 0 ? y : y · slope[c]`, one slope per output channel
-    /// (Real-ESRGAN's compact upscaler).
+    /// (Real-ESRGAN's compact upscaler). [`Backend::conv2d`] only.
     Prelu(&'a T),
+    /// `y + r` with `r` shaped like the output (a ResNet skip: the Wan VAE's
+    /// residual blocks). [`Backend::conv3d`] only.
+    Add(&'a T),
 }
 
 /// [`Backend::pack_rgba8`]: `src` is `[skip + frames, 3·p², h, w]` (a
@@ -206,6 +209,79 @@ impl ConvShape {
     pub fn k_len(&self) -> usize {
         self.cin() * self.k * self.k
     }
+}
+
+/// A 3-D convolution over one volume stored **frame-major**, `[t, cin, h,
+/// w]` (so a run of frames is one contiguous range: the Wan VAE's causal time
+/// cache is a plain copy): weight `[cout, cin·kt·kh·kw]` (the PyTorch Conv3d
+/// weight flattened, `(ci, dt, dy, dx)` order), zero padding given per side,
+/// strides per axis. The Wan VAE's causal convs pad the time axis in front
+/// only ([`Conv3dShape::causal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv3dShape {
+    pub cin: usize,
+    pub cout: usize,
+    pub t: usize,
+    pub h: usize,
+    pub w: usize,
+    /// `(kt, kh, kw)`.
+    pub k: (usize, usize, usize),
+    /// `(st, sh, sw)`.
+    pub stride: (usize, usize, usize),
+    /// `(front, back)` zero frames.
+    pub pad_t: (usize, usize),
+    /// `(top, bottom)` zero rows.
+    pub pad_h: (usize, usize),
+    /// `(left, right)` zero columns.
+    pub pad_w: (usize, usize),
+}
+
+impl Conv3dShape {
+    /// `WanCausalConv3d(cin, cout, k, padding=k / 2)` without a cache: `k − 1`
+    /// zero frames in front, `k / 2` zeros on every spatial side, stride 1.
+    pub fn causal(cin: usize, cout: usize, t: usize, h: usize, w: usize, k: usize) -> Self {
+        Self {
+            cin,
+            cout,
+            t,
+            h,
+            w,
+            k: (k, k, k),
+            stride: (1, 1, 1),
+            pad_t: (k - 1, 0),
+            pad_h: (k / 2, k / 2),
+            pad_w: (k / 2, k / 2),
+        }
+    }
+    /// Reduction length (`cin · kt · kh · kw`), the weight's columns.
+    pub fn k_len(&self) -> usize {
+        self.cin * self.k.0 * self.k.1 * self.k.2
+    }
+    /// Output `(t, h, w)`.
+    pub fn out_dims(&self) -> (usize, usize, usize) {
+        let o = |n: usize, k: usize, s: usize, p: (usize, usize)| {
+            assert!(n + p.0 + p.1 >= k, "conv3d: kernel {k} over {n} + {p:?}");
+            (n + p.0 + p.1 - k) / s + 1
+        };
+        (
+            o(self.t, self.k.0, self.stride.0, self.pad_t),
+            o(self.h, self.k.1, self.stride.1, self.pad_h),
+            o(self.w, self.k.2, self.stride.2, self.pad_w),
+        )
+    }
+    pub fn in_len(&self) -> usize {
+        self.cin * self.t * self.h * self.w
+    }
+    pub fn out_len(&self) -> usize {
+        let (t, h, w) = self.out_dims();
+        self.cout * t * h * w
+    }
+}
+
+/// The front zero frames [`Backend::avg_down3d`] adds so `t` divides by the
+/// temporal factor (diffusers `AvgDown3D`: `(f − t % f) % f`).
+pub fn avg_down_pad(t: usize, ft: usize) -> usize {
+    (ft - t % ft) % ft
 }
 
 pub trait Backend {
@@ -344,7 +420,9 @@ pub trait Backend {
 
     /// Softmax attention, scale `1/√head_dim`, no mask. `q` is
     /// `[heads, sq, d]`, `k`/`v` `[heads, sk, d]`; `out` is written with heads
-    /// merged, `[sq, heads·d]`, ready for `to_out`.
+    /// merged, `[sq, heads·d]`, ready for `to_out`. Head dims up to 128, or
+    /// wide heads `128 < d ≤ 1024` with `d % 4 == 0` (the Wan VAE's
+    /// single-head mid-block attention, `d` = 4 × the base width).
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
@@ -542,6 +620,58 @@ pub trait Backend {
         w: &Self::Weight,
         bias: Option<&Self::Buf>,
         epilogue: ConvEpilogue<'_, Self::Buf>,
+        out: &Self::Buf,
+    );
+
+    /// `out = epilogue(conv3d(x, W) + bias)` over one frame-major `[t, cin,
+    /// h, w]` volume ([`Conv3dShape`]), `out` `[t', cout, h', w']`.
+    /// Epilogues: none, relu, add + relu, add (not PReLU).
+    fn conv3d(
+        &self,
+        x: &Self::Buf,
+        shape: &Conv3dShape,
+        w: &Self::Weight,
+        bias: Option<&Self::Buf>,
+        epilogue: ConvEpilogue<'_, Self::Buf>,
+        out: &Self::Buf,
+    );
+
+    /// Per location of a frame-major `x` `[t, c, hw]`: the RMS norm over the
+    /// `c` channels, `x / √(mean_c x² + eps) · gamma[c]` (`gamma` 1 when
+    /// absent), then SiLU when `silu`. The Wan VAE's `WanRMS_norm`
+    /// (`F.normalize(x, dim=1) · √c · γ`; `eps` stands in for its `1e-12`
+    /// floor on the norm).
+    #[allow(clippy::too_many_arguments)]
+    fn channel_norm(
+        &self,
+        x: &Self::Buf,
+        t: usize,
+        c: usize,
+        hw: usize,
+        gamma: Option<&Self::Buf>,
+        eps: f32,
+        silu: bool,
+        out: &Self::Buf,
+    );
+
+    /// diffusers `AvgDown3D` (+ a residual), frame-major: `x` `[t, c, h, w]`
+    /// gets [`avg_down_pad`]`(t, st)` zero frames in front, is rearranged
+    /// space-to-depth (channel `((ci·st + kt)·sh + kh)·sw + kw` of the
+    /// `[t'/st, c·st·sh·sw, h/sh, w/sw]` result reads padded frame `T'·st +
+    /// kt`, row `y'·sh + kh`, column `x'·sw + kw`), then every `group`
+    /// consecutive channels are averaged (`c·st·sh·sw / group` output
+    /// channels), plus `add` (shaped like the output) when given.
+    #[allow(clippy::too_many_arguments)]
+    fn avg_down3d(
+        &self,
+        x: &Self::Buf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        group: usize,
+        add: Option<&Self::Buf>,
         out: &Self::Buf,
     );
 

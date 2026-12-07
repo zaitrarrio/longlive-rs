@@ -17,7 +17,8 @@ mod canvas;
 pub use canvas::CanvasView;
 
 use longlive_core::backend::{
-    Act, Backend, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
+    Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
+    avg_down_pad,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -51,6 +52,11 @@ const FLASH3H: &str = include_str!("shaders/flash3h.wgsl");
 const FLASH3_SHARED: u32 = 512 * 16 + 4160 * 4 + 2 * 256 * 4 + 5 * 64 * 4;
 const VSA_POOL: &str = include_str!("shaders/vsa_pool.wgsl");
 const VSA_COARSE: &str = include_str!("shaders/vsa_coarse.wgsl");
+// ---- Wan VAE encoder ----
+const CONV3D: &str = include_str!("shaders/conv3d.wgsl");
+const CHANNEL_NORM: &str = include_str!("shaders/channel_norm.wgsl");
+const AVG_DOWN3D: &str = include_str!("shaders/avg_down3d.wgsl");
+const ATTN_WIDE: &str = include_str!("shaders/attn_wide.wgsl");
 /// Shared memory the flash kernel declares (Q|K panel, S tile, row state).
 const FLASH_SHARED: u32 = 2048 * 4 + 4160 * 4 + 5 * 64 * 4;
 
@@ -782,6 +788,46 @@ impl Wgpu {
         }
     }
 
+    /// Attention for `128 < d ≤ 1024` (`attn_wide.wgsl`): one workgroup per
+    /// (query row, head).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_wide(
+        &self,
+        q: &GBuf,
+        k: &GBuf,
+        v: &GBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        out: &GBuf,
+    ) {
+        assert!(
+            d <= 1024 && d.is_multiple_of(4),
+            "attention: head dim {d} (wide heads need d ≤ 1024, d % 4 == 0)"
+        );
+        assert!(heads as u32 <= MAX_DIM);
+        let pipe = self.pipeline("attn_wide", || ATTN_WIDE.to_string());
+        let p = [
+            heads as u32,
+            sq as u32,
+            sk as u32,
+            d as u32,
+            (1.0 / (d as f32).sqrt()).to_bits(),
+            0,
+            0,
+            0,
+        ];
+        let rows = sq.max(1) as u32;
+        let (gx, gz) = if rows <= MAX_DIM {
+            (rows, 1)
+        } else {
+            let z = rows.div_ceil(MAX_DIM);
+            (rows.div_ceil(z), z)
+        };
+        self.dispatch(&pipe, &p, &[q, k, v, out], (gx, heads as u32, gz));
+    }
+
     fn elementwise(
         &self,
         op: u32,
@@ -1480,7 +1526,11 @@ impl Backend for Wgpu {
         d: usize,
         out: &GBuf,
     ) {
-        assert!(d <= 128, "attention kernel supports head_dim <= 128");
+        if d > 128 {
+            // The Wan VAE's single-head mid-block attention (`attn_wide.wgsl`).
+            self.attn_wide(q, k, v, heads, sq, sk, d, out);
+            return;
+        }
         if self.flash_ok && d % 16 == 0 {
             self.flash(
                 0,
@@ -1746,6 +1796,7 @@ impl Backend for Wgpu {
             ConvEpilogue::Relu => (1, &self.dummy),
             ConvEpilogue::AddRelu(r) => (2, r),
             ConvEpilogue::Prelu(r) => (3, r),
+            ConvEpilogue::Add(_) => panic!("conv2d: Add is a conv3d epilogue"),
         };
         let p = [
             s.frames as u32,
@@ -1781,6 +1832,155 @@ impl Backend for Wgpu {
                 out,
             ],
             groups,
+        );
+    }
+
+    fn conv3d(
+        &self,
+        x: &GBuf,
+        s: &Conv3dShape,
+        w: &GWeight,
+        bias: Option<&GBuf>,
+        ep: ConvEpilogue<'_, GBuf>,
+        out: &GBuf,
+    ) {
+        assert_eq!((w.rows, w.cols), (s.cout, s.k_len()), "conv3d weight shape");
+        assert!(w.quant.is_none(), "conv weights are not quantized");
+        assert!(x.len >= s.in_len(), "conv3d input");
+        assert!(out.len >= s.out_len(), "conv3d output");
+        let f16 = w.f16;
+        if self.prof.is_some() {
+            *self.tag.lock().unwrap() = Some(format!("{}->{} k{:?}", s.cin, s.cout, s.k));
+        }
+        let pipe = self.pipeline(if f16 { "conv3d_f16" } else { "conv3d_f32" }, || {
+            Self::weight_src(CONV3D, f16)
+        });
+        let (epc, res) = match ep {
+            ConvEpilogue::None => (0, &self.dummy),
+            ConvEpilogue::Relu => (1, &self.dummy),
+            ConvEpilogue::AddRelu(r) => (2, r),
+            ConvEpilogue::Add(r) => (4, r),
+            ConvEpilogue::Prelu(_) => panic!("conv3d: no PReLU epilogue"),
+        };
+        let (ot, oh, ow) = s.out_dims();
+        let p = [
+            s.cin as u32,
+            s.cout as u32,
+            s.t as u32,
+            s.h as u32,
+            s.w as u32,
+            s.k.0 as u32,
+            s.k.1 as u32,
+            s.k.2 as u32,
+            s.stride.0 as u32,
+            s.stride.1 as u32,
+            s.stride.2 as u32,
+            s.pad_t.0 as u32,
+            s.pad_h.0 as u32,
+            s.pad_w.0 as u32,
+            ot as u32,
+            oh as u32,
+            ow as u32,
+            bias.is_some() as u32,
+            epc,
+            0,
+        ];
+        let mt = (ot * oh * ow).div_ceil(64);
+        let (gy, gz) = if mt as u32 <= MAX_DIM {
+            (mt as u32, 1)
+        } else {
+            let z = (mt as u32).div_ceil(MAX_DIM);
+            ((mt as u32).div_ceil(z), z)
+        };
+        let groups = (s.cout.div_ceil(64) as u32, gy, gz);
+        self.dispatch(
+            &pipe,
+            &p,
+            &[x, &w.buf, bias.unwrap_or(&self.dummy), res, out],
+            groups,
+        );
+    }
+
+    fn channel_norm(
+        &self,
+        x: &GBuf,
+        t: usize,
+        c: usize,
+        hw: usize,
+        gamma: Option<&GBuf>,
+        eps: f32,
+        silu: bool,
+        out: &GBuf,
+    ) {
+        assert!(
+            x.len >= t * c * hw && out.len >= t * c * hw,
+            "channel_norm sizes"
+        );
+        let pipe = self.pipeline("channel_norm", || CHANNEL_NORM.to_string());
+        let p = [
+            t as u32,
+            c as u32,
+            hw as u32,
+            gamma.is_some() as u32,
+            eps.to_bits(),
+            silu as u32,
+            0,
+            0,
+        ];
+        self.dispatch(
+            &pipe,
+            &p,
+            &[x, gamma.unwrap_or(&self.dummy), out],
+            Self::grid((t * hw).div_ceil(256)),
+        );
+    }
+
+    fn avg_down3d(
+        &self,
+        x: &GBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        group: usize,
+        add: Option<&GBuf>,
+        out: &GBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let front = avg_down_pad(t, st);
+        assert!(
+            h.is_multiple_of(sh) && w.is_multiple_of(sw),
+            "avg_down3d: {h}x{w} by {sh}x{sw}"
+        );
+        let full = c * st * sh * sw;
+        assert!(
+            group > 0 && full.is_multiple_of(group),
+            "avg_down3d group {group}"
+        );
+        let (co, ot) = (full / group, (front + t) / st);
+        let n = ot * co * (h / sh) * (w / sw);
+        assert!(x.len >= c * t * h * w && out.len >= n, "avg_down3d sizes");
+        let pipe = self.pipeline("avg_down3d", || AVG_DOWN3D.to_string());
+        let p = [
+            c as u32,
+            t as u32,
+            h as u32,
+            w as u32,
+            st as u32,
+            sh as u32,
+            sw as u32,
+            group as u32,
+            front as u32,
+            co as u32,
+            ot as u32,
+            add.is_some() as u32,
+        ];
+        self.dispatch(
+            &pipe,
+            &p,
+            &[x, add.unwrap_or(&self.dummy), out],
+            Self::grid(n.div_ceil(256)),
         );
     }
 

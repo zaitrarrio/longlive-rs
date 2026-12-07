@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 longlive-core = { version = "0.1.0", path = "../longlive-core" }
 longlive-cpu = { version = "0.1.0", path = "../longlive-cpu" }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 half = "2.7.1"
