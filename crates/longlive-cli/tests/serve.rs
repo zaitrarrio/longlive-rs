@@ -1,0 +1,266 @@
+//! `longlive serve --synthetic`: the studio engine over HTTP on the tiny
+//! models with the CPU backend: a story, a live switch, a cut with anchor
+//! recall, extend, stop, the frame bundles and the CSRF guard.
+
+use serde_json::{Value, json};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Engine {
+    child: Child,
+    url: String,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start(variant: &str) -> Engine {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_longlive"))
+        .args([
+            "serve",
+            "--synthetic",
+            "--backend",
+            "cpu",
+            "--variant",
+            variant,
+        ])
+        .args(["--addr", &addr, "--max-seconds", "40"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run longlive serve");
+    let e = Engine {
+        child,
+        url: format!("http://{addr}"),
+    };
+    let t = Instant::now();
+    loop {
+        if let Ok(r) = ureq::get(&format!("{}/api/info", e.url)).call() {
+            let v: Value = serde_json::from_str(&r.into_string().unwrap()).unwrap();
+            if v["ready"] == json!(true) {
+                return e;
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "engine never got ready"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Engine {
+    fn get(&self, path: &str) -> Value {
+        ureq::get(&format!("{}{path}", self.url))
+            .call()
+            .unwrap()
+            .into_string()
+            .map(|s| serde_json::from_str(&s).unwrap())
+            .unwrap()
+    }
+
+    fn post(&self, path: &str, body: Value) -> Result<Value, (u16, Value)> {
+        match ureq::post(&format!("{}{path}", self.url))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+        {
+            Ok(r) => Ok(serde_json::from_str(&r.into_string().unwrap()).unwrap()),
+            Err(ureq::Error::Status(code, r)) => Err((
+                code,
+                serde_json::from_str(&r.into_string().unwrap()).unwrap(),
+            )),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn wait(&self, id: u64, stage: &str) -> Value {
+        let t = Instant::now();
+        loop {
+            let v = self.get(&format!("/api/jobs/{id}"));
+            if v["stage"] == json!(stage) {
+                return v;
+            }
+            assert!(
+                !matches!(v["stage"].as_str(), Some("failed")),
+                "job failed: {v}"
+            );
+            assert!(t.elapsed() < Duration::from_secs(120), "stuck: {v}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Every frame from the bundles, each checked to be a JPEG.
+    fn frames(&self, id: u64) -> usize {
+        let mut n = 0;
+        loop {
+            let mut b = Vec::new();
+            std::io::Read::read_to_end(
+                &mut ureq::get(&format!("{}/api/jobs/{id}/frames?from={n}", self.url))
+                    .call()
+                    .unwrap()
+                    .into_reader(),
+                &mut b,
+            )
+            .unwrap();
+            let count = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+            if count == 0 {
+                return n;
+            }
+            let mut at = 4;
+            for _ in 0..count {
+                let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+                assert_eq!(&b[at + 4..at + 6], &[0xff, 0xd8], "not a JPEG");
+                at += 4 + len;
+            }
+            assert_eq!(at, b.len());
+            n += count;
+        }
+    }
+}
+
+#[test]
+fn longlive_streams_switches_and_stops() {
+    let e = start("longlive");
+    let info = e.get("/api/info");
+    assert_eq!(info["switch"], "recache");
+    assert_eq!(info["cuts"], false);
+    // A two-shot story: the second shot is a recache switch (Wan 2.1).
+    let j = e
+        .post(
+            "/api/generate",
+            json!({"shots": [{"prompt": "a fox", "seconds": 1.5}, {"prompt": "a city", "seconds": 1.5}], "seed": 3}),
+        )
+        .unwrap();
+    let id = j["id"].as_u64().unwrap();
+    let v = e.wait(id, "done");
+    let kinds: Vec<&str> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["start", "switch"]);
+    // 2 + 2 blocks of 12 frames; the first chunk is 9.
+    assert_eq!(v["frames"], 9 + 3 * 12);
+    assert_eq!(e.frames(id), 45);
+    assert!(v["first_frame_s"].as_f64().unwrap() > 0.0);
+    // Finished jobs refuse control.
+    assert_eq!(
+        e.post(&format!("/api/jobs/{id}/stop"), json!({}))
+            .unwrap_err()
+            .0,
+        409
+    );
+
+    // A long job: switch live, extend, then stop.
+    let id = e
+        .post("/api/generate", json!({"prompt": "a fox", "seconds": 30}))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    // A switch that is ready before the first block simply starts with it,
+    // so switch once the video is playing.
+    let t = Instant::now();
+    while e.get(&format!("/api/jobs/{id}"))["blocks_done"] == json!(0) {
+        assert!(t.elapsed() < Duration::from_secs(60), "never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    e.post(
+        &format!("/api/jobs/{id}/prompt"),
+        json!({"prompt": "a lighthouse"}),
+    )
+    .unwrap();
+    let t = Instant::now();
+    let v = loop {
+        let v = e.get(&format!("/api/jobs/{id}"));
+        if v["events"].as_array().unwrap().len() >= 2 {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "no switch: {v}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(v["events"][1]["kind"], "switch");
+    assert_eq!(v["events"][1]["prompt"], "a lighthouse");
+    assert_eq!(v["prompt"], "a lighthouse");
+    let r = e
+        .post(&format!("/api/jobs/{id}/extend"), json!({"seconds": 3}))
+        .unwrap();
+    assert_eq!(r["blocks"], 40 + 4);
+    // The engine stops at 40 s.
+    let r = e
+        .post(&format!("/api/jobs/{id}/extend"), json!({"seconds": 30}))
+        .unwrap();
+    assert_eq!(r["blocks"], 53);
+    e.post(&format!("/api/jobs/{id}/stop"), json!({})).unwrap();
+    let v = e.wait(id, "stopped");
+    assert!(v["blocks_done"].as_u64().unwrap() < 53);
+
+    // The CSRF guard: JSON only, and no foreign origin.
+    let r = ureq::post(&format!("{}/api/generate", e.url))
+        .set("Content-Type", "text/plain")
+        .send_string(r#"{"prompt": "x"}"#);
+    assert!(matches!(r, Err(ureq::Error::Status(403, _))));
+    let r = ureq::post(&format!("{}/api/generate", e.url))
+        .set("Origin", "https://example.com")
+        .set("Content-Type", "application/json")
+        .send_string(r#"{"prompt": "x"}"#);
+    assert!(matches!(r, Err(ureq::Error::Status(403, _))));
+    // Refusals carry a reason.
+    let (code, v) = e
+        .post(
+            "/api/generate",
+            json!({"shots": [{"prompt": "x"}, {"prompt": "y", "recall": 0}]}),
+        )
+        .unwrap_err();
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("memory"));
+}
+
+#[test]
+fn longlive2_cuts_with_anchor_memory() {
+    let e = start("longlive2");
+    let info = e.get("/api/info");
+    assert_eq!(
+        (info["cuts"].clone(), info["memory"].clone()),
+        (json!(true), json!(true))
+    );
+    let id = e
+        .post(
+            "/api/generate",
+            json!({"shots": [
+                {"prompt": "a fox", "seconds": 2.7},
+                {"prompt": "a city", "seconds": 1.3},
+                {"prompt": "a fox again", "seconds": 1.3, "cut": false},
+                {"prompt": "a city again", "seconds": 1.3, "recall": 1}
+            ], "seed": 1}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let v = e.wait(id, "done");
+    let kinds: Vec<&str> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    // A plain cut keeps the cache; the third shot only switches; the
+    // fourth cuts back to the city with the first block of the video and of
+    // the city shot refilled.
+    assert_eq!(kinds, ["start", "cut", "switch", "cut", "memory"]);
+    let memory = v["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(memory["shots"], json!([0, 1]));
+    assert_eq!(v["shots"][3]["recall"], 1);
+    assert_eq!(v["blocks_done"], 5);
+    assert_eq!(e.frames(id), v["frames"].as_u64().unwrap() as usize);
+}

@@ -1,0 +1,38 @@
+name, driver_version, power.limit [W], clocks.max.sm [MHz], memory.total [MiB]
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 2430 MHz, 97887 MiB
+ll1-live60.json
+ll1-stop.json
+ll1-story.json
+ll2-live30-fix.json
+ll2-live30.json
+ll2-story-memory.json
+ll2-story-plain.json
+ll2-story-recall.json
+engine ready after 24 s
+{"backend":"cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)","base":"Wan2.2-TI2V-5B","block_frames":32,"cuts":true,"error":null,"fps":24,"height":704,"label":"LongLive 2.0","load_s":19.41682445,"loading":"waiting for the GPU","loading_s":19.41680457,"max_seconds":120.0,"memory":true,"model":"LongLive 2.0 · Wan2.2-TI2V-5B","queued":0,"ready":true,"running":null,"switch":"condition","synthetic":false,"variant":"Longlive2","width":1280}
+### ll2-story-recall
+== ll2-story-recall: stage done 
+   blocks 11 / 11, frames 349 (14.5 s of video), total 27.4 s wall
+   encode 3.06 s, first frame 4.75 s after the job started (POST to first frame fetched 4.83 s)
+   per block: denoise 2.013 s, decode 0.166 s; steady 2.306 s = 13.9 fps generated vs 24 played; whole job 12.8 fps
+   event start   block   0 frame     0  A young woman with short red hair and a green coat pours coffee in a s
+   event cut     block   4 frame   125  A tram passes along a rainy city street at night, reflections on the w
+   event cut     block   7 frame   221  The young woman with short red hair and a green coat sits down at the 
+   event memory  block   7 frame   221  [0]
+### ll2-story-plain
+== ll2-story-plain: stage done 
+   blocks 11 / 11, frames 349 (14.5 s of video), total 25.2 s wall
+   encode 0.00 s, first frame 1.70 s after the job started (POST to first frame fetched 1.82 s)
+   per block: denoise 2.082 s, decode 0.175 s; steady 2.401 s = 13.3 fps generated vs 24 played; whole job 13.9 fps
+   event start   block   0 frame     0  A young woman with short red hair and a green coat pours coffee in a s
+   event cut     block   4 frame   125  A tram passes along a rainy city street at night, reflections on the w
+   event cut     block   7 frame   221  The young woman with short red hair and a green coat sits down at the 
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+engine: loading the transformer onto the GPU (Wan2.2-TI2V-5B) (0.3s)
+engine: loading the TAEHV decoder (19.4s)
+engine: waiting for the GPU (19.4s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 19.4s
+

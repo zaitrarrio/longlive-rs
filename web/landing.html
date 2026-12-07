@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>longlive-rs</title>
+<meta name="description" content="NVIDIA LongLive's long, interactive video rollouts in Rust on your own GPU: switch the prompt while the video plays.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500&display=swap">
+<style>
+:root {
+  --bg: #eff2f3; --panel: #ffffff; --ink: #172024; --muted: #56656b; --rule: #d3dadd; --accent: #0b6e7a; --accent-soft: #d7ecee;
+  --f-display: "IBM Plex Sans Condensed", "Arial Narrow", sans-serif; --f-body: "IBM Plex Sans", system-ui, sans-serif; --f-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg: #0f1416; --panel: #172024; --ink: #e2eaec; --muted: #95a5ab; --rule: #29363b; --accent: #4cc3cf; --accent-soft: #173539; color-scheme: dark } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 var(--f-body); }
+main { max-width: 780px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 48px 64px; display: grid; gap: 28px; }
+.eyebrow { font: 500 0.72rem/1 var(--f-mono); text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); }
+h1 { font: 600 2.6rem/1.05 var(--f-display); margin: 8px 0 12px; letter-spacing: -0.015em; text-wrap: balance; }
+h2 { font: 600 1.15rem/1.2 var(--f-display); margin: 0; }
+p { margin: 0; max-width: 66ch; }
+.lede { color: var(--muted); font-size: 1.05rem; }
+.pages { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+a.card { display: grid; gap: 8px; padding: 18px; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; color: inherit; text-decoration: none; min-width: 0; }
+a.card:hover, a.card:focus-visible { border-color: var(--accent); outline: none; }
+a.card .go { color: var(--accent); font: 500 0.9rem var(--f-body); }
+.tag { justify-self: start; font: 500 0.7rem/1 var(--f-mono); padding: 4px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); letter-spacing: 0.04em; }
+section { display: grid; gap: 10px; }
+pre { font: 0.8rem/1.55 var(--f-mono); background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; margin: 0; overflow-x: auto; }
+ul { margin: 0; padding-left: 1.2em; display: grid; gap: 4px; max-width: 66ch; }
+code { font: 0.88em var(--f-mono); }
+a { color: var(--accent); }
+.table { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 0.9rem; }
+td, th { text-align: left; padding: 5px 12px 5px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+footer { color: var(--muted); font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="eyebrow">NVIDIA LongLive · causal Wan rollouts · Rust · CUDA, WebGPU, CPU</span>
+    <h1>longlive-rs</h1>
+    <p class="lede">Long videos that you steer while they play. LongLive generates a few frames at a time against a rolling cache of what came before, so the video has no fixed length and a new prompt takes over at the next block without a restart. longlive-rs runs <a href="https://github.com/NVlabs/LongLive">NVlabs' LongLive</a> 1.0 and 2.0 (and Self-Forcing, History Forcing and LongLive-Plug) on your own GPU, every kernel checked against a CPU reference.</p>
+  </header>
+
+  <div class="pages">
+    <a class="card" href="/studio/">
+      <span class="tag">needs the local engine</span>
+      <h2>LongLive Studio</h2>
+      <p>Start a video from one prompt and type the next ones as it plays, or write a story of shots with scene cuts and anchor memory. Frames stream in block by block; the timeline marks every switch, cut and memory recall. The model runs on your GPU; this page only talks to it.</p>
+      <span class="go">Open the studio →</span>
+    </a>
+  </div>
+
+  <section>
+    <h2>Variants</h2>
+    <div class="table"><table>
+      <tr><th><code>--variant</code></th><th>What it is</th><th>Measured on an RTX PRO 6000 Server Edition (600 W)</th></tr>
+      <tr><td>longlive</td><td>LongLive 1.0: Wan2.1-T2V-1.3B + rank-256 LoRA, 832×480, 16 fps; a new prompt recaches the window</td><td>20.8 fps, first frames 0.38 s</td></tr>
+      <tr><td>longlive-infinity</td><td>LongLive 1.0 with Infinity-RoPE: keys rotated at their rank in the cache</td><td>–</td></tr>
+      <tr><td>longlive2</td><td>LongLive 2.0: Wan2.2-TI2V-5B, 1280×704, 24 fps, scene cuts with pinned shot sinks, anchor memory, I2V</td><td>12.9–13.2 fps</td></tr>
+      <tr><td>history-forcing</td><td>History Forcing with MemRoPE memory (evaluation only: its weights carry no licence)</td><td>19.7 fps</td></tr>
+      <tr><td>self-forcing</td><td>Self-Forcing, the causal Wan 1.3B LongLive starts from</td><td>–</td></tr>
+    </table></div>
+    <p>Real time is 16 fps (Wan 2.1) and 24 fps (Wan 2.2): LongLive 1.0 runs faster than it plays on that card, LongLive 2.0 at about half speed. The runs, with card, driver and power limit, are in the repository's <code>docs/runs/</code>; no other speed is claimed.</p>
+  </section>
+
+  <section>
+    <h2>Run the engine</h2>
+    <p>LongLive 1.0: the converted checkpoint and LoRA (<code>scripts/convert_longlive.py</code> on <a href="https://huggingface.co/Efficient-Large-Model/LongLive-1.3B">Efficient-Large-Model/LongLive-1.3B</a>), Wan 2.1's UMT5 text encoder and tokenizer, and TAEHV's <code>taew2_1.safetensors</code>. Then start the engine and allow this site to reach it:</p>
+<pre>cargo build --release --features cuda
+./target/release/longlive serve --variant longlive \
+    --transformer longlive-1.3b.safetensors --lora longlive-1.3b-lora.safetensors \
+    --tae taew2_1.safetensors --text-encoder wan/text_encoder \
+    --tokenizer wan/tokenizer/tokenizer.json \
+    --allow-origin <span class="origin">https://longlive-rs.pages.dev</span></pre>
+    <p>LongLive 2.0 is <code>--variant longlive2 --transformer longlive2-5b.safetensors --tae taew2_2.safetensors</code> with Wan 2.2's text encoder. Or run the container (CUDA 12.8, the driver from the host):</p>
+<pre>docker run --gpus all -p 127.0.0.1:7860:7860 -v $PWD/weights:/w ghcr.io/zaitrarrio/longlive-rs \
+    serve --addr 0.0.0.0:7860 --variant longlive --transformer /w/longlive-1.3b.safetensors \
+    --lora /w/longlive-1.3b-lora.safetensors --tae /w/taew2_1.safetensors \
+    --text-encoder /w/wan/text_encoder --tokenizer /w/wan/tokenizer/tokenizer.json \
+    --allow-origin <span class="origin">https://longlive-rs.pages.dev</span></pre>
+    <p>The engine listens only on 127.0.0.1 and answers this one site. Without <code>--allow-origin</code> it serves the studio itself at <code>http://127.0.0.1:7860/</code>. <code>--synthetic</code> runs the whole studio on a tiny random model with no download (the video is noise).</p>
+  </section>
+
+  <section>
+    <h2>Where it stands</h2>
+    <ul>
+      <li>Every op has a CPU reference; <code>longlive check --backend cuda|wgpu</code> compares the GPU kernels against it (83 / 83 on an RTX PRO 6000).</li>
+      <li>The cache policies (prompt switches with recache, Infinity-RoPE, shot cuts, I2V, memory prefills) are held to a PyTorch transcription of LongLive's cache; UniPC and the LoRA merges to the release's own code.</li>
+      <li>Side by side with NVlabs' <code>inference.py</code> on the same noise and prompt embeddings, the decoded clips are the release's scene frame for frame.</li>
+      <li>Not run on AMD or Apple GPUs yet.</li>
+    </ul>
+  </section>
+
+  <footer>longlive-rs · the code is a Rust port; the weights are NVlabs', Wan's and their authors' under their own licences (LongLive-1.3B: CC BY-NC-SA 4.0, non-commercial; LongLive-2.0-5B: NVIDIA Open Model License) · this site holds no weights and no video: everything is made and kept on your machine.</footer>
+</main>
+<script>for (const e of document.querySelectorAll(".origin")) e.textContent = location.origin;</script>
+</body>
+</html>

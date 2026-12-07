@@ -3,10 +3,14 @@
 Writes web/longlive-webgpu-bench.html (standalone, open over http://localhost)
 and web/dist/page.html (the same content without a document skeleton, for
 publishing as an Artifact). Re-run after any shader change; the Rust test
-`web_page_embeds_current_shaders` fails if the page is stale. longlive-rs has
-no public site of its own (fastwan-rs's site and browser engine stay there).
+`web_page_embeds_current_shaders` fails if the page is stale.
+
+It also assembles the static site in web/site (gitignored): index.html (the
+landing page) and studio/index.html (LongLive Studio, web/demo.html, which is
+also compiled into the `longlive` binary). `scripts/deploy-pages.sh` deploys
+it to https://longlive-rs.pages.dev.
 """
-import json, pathlib
+import json, pathlib, shutil
 root = pathlib.Path(__file__).resolve().parent
 sh = root.parent / "crates/longlive-wgpu/src/shaders"
 names = {"common": "common", "linear": "linear", "conv": "conv", "attention": "attention",
@@ -22,3 +26,11 @@ page = (root / "test-page.template.html").read_text().replace("/*SHADERS*/{}", j
     '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
     '</head>\n<body>\n' + page + '\n</body>\n</html>\n')
 print("wrote", root / "longlive-webgpu-bench.html")
+
+site = root / "site"
+shutil.rmtree(site, ignore_errors=True)
+(site / "studio").mkdir(parents=True)
+shutil.copy(root / "landing.html", site / "index.html")
+shutil.copy(root / "demo.html", site / "studio/index.html")
+(site / "_headers").write_text("/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n")
+print("wrote", site)

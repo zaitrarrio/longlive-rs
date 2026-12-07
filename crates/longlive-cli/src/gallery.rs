@@ -1,5 +1,6 @@
-//! A prompt gallery: UMT5 embeddings computed once (`longlive encode`) so the
-//! engine can run without the 11 GB text encoder (`longlive serve --gallery`).
+//! A prompt gallery: UMT5 embeddings computed once (`longlive encode`).
+//! `longlive serve --gallery` puts them in the engine's prompt cache, so the
+//! studio's example prompts start without waiting for the text encoder.
 //!
 //! A directory with `gallery.json` and one safetensors file per prompt:
 //!
@@ -77,6 +78,7 @@ impl Gallery {
         })
     }
 
+    #[cfg(test)]
     pub fn find(&self, prompt: &str) -> Option<&Entry> {
         let k = norm(prompt);
         self.entries.iter().find(|e| norm(&e.prompt) == k)

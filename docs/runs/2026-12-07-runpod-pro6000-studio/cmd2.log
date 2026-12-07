@@ -1,0 +1,43 @@
+ll2 engine ready after 19 s
+{"backend":"cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)","base":"Wan2.2-TI2V-5B","block_frames":32,"cuts":true,"error":null,"fps":24,"height":704,"label":"LongLive 2.0","load_s":15.712594745,"loading":"waiting for the GPU","loading_s":15.712574465,"max_seconds":120.0,"memory":true,"model":"LongLive 2.0 · Wan2.2-TI2V-5B","queued":0,"ready":true,"running":null,"switch":"condition","synthetic":false,"variant":"Longlive2","width":1280}
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+engine: loading the transformer onto the GPU (Wan2.2-TI2V-5B) (0.3s)
+engine: loading the TAEHV decoder (15.7s)
+engine: waiting for the GPU (15.7s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 15.7s
+### ll2-live30
+ll2-live30: prompt at 12.06 s (frame 93) -> 200 {'ok': True, 'pending': 1}
+ll2-live30: prompt at 20.10 s (frame 221) -> 200 {'ok': True, 'pending': 1}
+== ll2-live30: stage done 
+   blocks 23 / 23, frames 733 (30.5 s of video), total 57.9 s wall
+   encode 4.21 s, first frame 5.85 s after the job started (POST to first frame fetched 6.03 s)
+   per block: denoise 2.162 s, decode 0.157 s; steady 2.390 s = 13.4 fps generated vs 24 played; whole job 12.7 fps
+   event start   block   0 frame     0  A red fox trots through fresh snow in a birch forest at dawn, its brea
+   event cut     block   7 frame   221  A cosy wooden cabin interior at night, a fire crackling in a stone fir
+   event switch  block   9 frame   285  A cosy wooden cabin interior at night, a red fox curled up asleep in f
+   switch posted at 12.06 s (frame 93), first new frame 221 fetchable at 21.71 s: 9.65 s later
+   switch posted at 20.10 s (frame 221), first new frame 285 fetchable at 26.54 s: 6.44 s later
+### ll2-story-memory
+== ll2-story-memory: stage done 
+   blocks 11 / 11, frames 349 (14.5 s of video), total 28.3 s wall
+   encode 2.77 s, first frame 4.53 s after the job started (POST to first frame fetched 4.62 s)
+   per block: denoise 2.189 s, decode 0.107 s; steady 2.439 s = 13.1 fps generated vs 24 played; whole job 12.3 fps
+   event start   block   0 frame     0  A young woman with short red hair and a green coat pours coffee in a s
+   event cut     block   4 frame   125  A tram passes along a rainy city street at night, reflections on the w
+   event memory  block   4 frame   125  [0, 0]
+   event cut     block   7 frame   221  The young woman with short red hair and a green coat sits down at the 
+   event memory  block   7 frame   221  [0, 1]
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+engine: loading the transformer onto the GPU (Wan2.2-TI2V-5B) (0.3s)
+engine: loading the TAEHV decoder (15.7s)
+engine: waiting for the GPU (15.7s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 15.7s
+ll2 engine left running for the page test
+exit 0
+

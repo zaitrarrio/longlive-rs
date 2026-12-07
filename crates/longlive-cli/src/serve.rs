@@ -1,107 +1,173 @@
-//! `longlive serve`: a local engine plus the prompt-to-clip demo page.
+//! `longlive serve`: the LongLive Studio engine and its page.
 //!
-//! One engine thread owns the GPU backend, the resident DiT and TAEHV, and the
-//! UMT5 encoder; it takes jobs one at a time from a queue. The HTTP thread
-//! only reads the shared job table, so polling never waits on the GPU.
+//! A job is a causal rollout that streams: blocks are denoised, decoded and
+//! turned into JPEG frames one at a time, and the page plays them as they
+//! land. Its shots are fixed up front (a story), and while it plays the page
+//! can switch the prompt (LongLive 1.0 recaches the window; LongLive 2.0 can
+//! also cut), keep the last shot going, or stop it.
+//!
+//! Three threads: the engine owns the GPU backend, the resident DiT (its
+//! LoRA merged) and TAEHV; the text thread owns UMT5 on the CPU, so a live
+//! prompt is encoded while the rollout keeps streaming and applies at the
+//! first block after it is ready; the JPEG thread compresses each decoded
+//! block. The HTTP thread only reads the shared job table, so polling never
+//! waits on the GPU.
 //!
 //! ```text
-//! GET  /                         the demo page (web/demo.html)
-//! GET  /api/info                 backend, model, limits, ready / error
-//! POST /api/generate             {prompt, width, height, frames, seed?, upscale?} → {id}
-//! GET  /api/jobs/<id>            status, per-stage timings, frames decoded so far
+//! GET  /                          the studio page (web/demo.html)
+//! GET  /api/info                  variant, canvas, fps, limits, ready / error
+//! POST /api/generate              {shots: [{prompt, seconds?, cut?, recall?}] | prompt, seconds?, seed?} → {id}
+//! GET  /api/jobs/<id>             blocks, timings, events, frames ready
 //! GET  /api/jobs/<id>/frames?from=N
-//!                                binary: u32 LE width, height, first, count; then RGB8
+//!                                 u32 LE count, then per frame u32 LE length + JPEG
+//! POST /api/jobs/<id>/prompt      {prompt, cut?}: switch at the next block
+//! POST /api/jobs/<id>/extend      {seconds}: keep the last shot going
+//! POST /api/jobs/<id>/stop
 //! ```
 //!
 //! It binds 127.0.0.1 by default and sends no CORS headers, so other web
 //! pages cannot queue jobs on your GPU. `--allow-origin <url>` opens the API
-//! to exactly one origin (the hosted demo page) and to nothing else.
+//! to exactly one origin (the hosted studio) and to nothing else.
 
+use crate::long::Variant;
 use anyhow::{Context, Result, anyhow};
 use longlive_core::{
     Backend,
     config::{TaeConfig, WanConfig},
     geometry::Geometry,
+    quant::WeightQuant,
     rng::Rng,
-    schedule::DmdSchedule,
-    weights::{SafetensorsDir, Synthetic, missing, tae_manifest, wan_manifest},
+    weights::{SafetensorsDir, Synthetic, missing, tae_manifest},
 };
 use longlive_model::{
-    dit::WanDit,
-    pipeline::{Event, Options, Pipeline},
+    causal::{BlockInput, CausalConfig, CausalRollout},
+    dit::{Prompt, WanDit},
+    memory::{Anchor, AnchorBank},
+    script::{BlockPlan, Script, Shot},
     taehv::TaeHv,
 };
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("../../../web/demo.html");
-const KEEP_JOBS: usize = 8;
-const MAX_QUEUE: usize = 3;
-/// Finished jobs' frames kept in memory at most (an 832×480 clip upscaled ×4
-/// is 1.55 GB of RGB): the oldest are dropped first.
-const KEEP_BYTES: usize = 4 << 30;
+const KEEP_JOBS: usize = 6;
+const MAX_QUEUE: usize = 2;
+/// JPEG frames kept in memory at most; the oldest finished jobs go first.
+const KEEP_BYTES: usize = 3 << 30;
+/// A streaming job whose page has not polled for this long is stopped.
+const IDLE: Duration = Duration::from_secs(60);
+const MAX_SHOTS: usize = 16;
+const MAX_PENDING: usize = 4;
+const MAX_PROMPT: usize = 2000;
+/// Frames per `/frames` response.
+const FRAMES_PER_FETCH: usize = 48;
+const JPEG_QUALITY: u8 = 88;
 
 pub enum Weights {
-    /// Tiny random model: exercises the engine and the page without a download.
-    /// With a gallery, only its prompts are accepted (embeddings stay random):
-    /// gallery mode's page without the model.
-    Synthetic { gallery: Option<PathBuf> },
+    /// The variant's rollout on the tiny model with random weights and
+    /// hashed prompt embeddings: the engine and page without a download.
+    Synthetic,
     Real {
         transformer: PathBuf,
+        loras: Vec<String>,
         tae: PathBuf,
-        text: TextSource,
-    },
-}
-
-pub enum TextSource {
-    /// The native UMT5-XXL on the CPU: any prompt.
-    Umt5 {
         text_encoder: PathBuf,
         tokenizer: PathBuf,
     },
-    /// Precomputed embeddings (`longlive encode`): only the gallery's prompts,
-    /// no text encoder in memory.
-    Gallery(PathBuf),
 }
 
 pub struct Settings {
     pub addr: String,
+    pub variant: Variant,
     pub weights: Weights,
-    pub max_pixels: usize,
-    pub max_frames: usize,
-    pub tae_chunk: usize,
-    /// One web origin (e.g. `https://fastwan.pages.dev`) allowed to call the
-    /// API from the browser: CORS plus Chrome's private-network preflight,
-    /// for that origin only. `None` = same-origin only (the default).
+    pub quant: WeightQuant,
+    pub width: Option<usize>,
+    pub height: Option<usize>,
+    /// Longest job, in seconds of video.
+    pub max_seconds: f64,
+    pub ffn_chunk: usize,
+    /// Precomputed prompts (`longlive encode`) put in the prompt cache at load.
+    pub gallery: Option<PathBuf>,
+    /// One web origin (e.g. `https://longlive-rs.pages.dev`) allowed to call
+    /// the API from the browser: CORS plus Chrome's private-network
+    /// preflight, for that origin only. `None` = same-origin only.
     pub allow_origin: Option<String>,
-    pub attention: Option<longlive_model::Attention>,
-    pub quant: longlive_core::quant::WeightQuant,
-    /// `realesr-animevideov3.safetensors`: offer ×2 / ×4 upscaling.
-    pub upscaler: Option<PathBuf>,
 }
 
-impl Settings {
-    /// Upscale factors a request may ask for (the synthetic model's tiny
-    /// upscaler is ×2).
-    fn upscales(&self) -> Vec<usize> {
-        match (&self.weights, &self.upscaler) {
-            (Weights::Synthetic { .. }, _) => vec![2],
-            (_, Some(_)) => vec![2, 4],
-            _ => vec![],
+/// What the variant and weights fix before anything loads.
+#[derive(Clone)]
+struct Model {
+    variant: Variant,
+    cfg: WanConfig,
+    ccfg: CausalConfig,
+    geometry: Geometry,
+    max_blocks: usize,
+    /// LongLive 2.0: a new shot can start with a scene cut.
+    cuts: bool,
+    /// Anchor memory is offered (cuts without recache).
+    memory: bool,
+}
+
+impl Model {
+    fn new(s: &Settings) -> Result<Self> {
+        let synthetic = matches!(s.weights, Weights::Synthetic);
+        let v = s.variant;
+        let cfg = match (synthetic, v) {
+            (true, Variant::Longlive2) => WanConfig::tiny_wan22(),
+            (true, _) => WanConfig::tiny(),
+            (false, _) => v.model(),
+        };
+        let ccfg = v.rollout();
+        let (dw, dh, _) = if synthetic {
+            (96, 64, 0)
+        } else {
+            v.default_shape()
+        };
+        let geometry = Geometry {
+            width: s.width.unwrap_or(dw),
+            height: s.height.unwrap_or(dh),
+            frames: 4 * ccfg.block_frames + 1,
+        };
+        geometry.validate(&cfg)?;
+        if !(s.max_seconds > 0.0 && s.max_seconds <= 600.0) {
+            return Err(anyhow!("--max-seconds must be in (0, 600]"));
         }
+        let max_blocks = crate::story::blocks_for(s.max_seconds, cfg.fps, ccfg.block_frames);
+        let cuts = v.cut_prefix().is_some();
+        Ok(Self {
+            variant: v,
+            memory: cuts && !ccfg.switch_recache,
+            cuts,
+            cfg,
+            ccfg,
+            geometry,
+            max_blocks,
+        })
+    }
+
+    fn fps(&self) -> usize {
+        self.cfg.fps
+    }
+
+    fn blocks_for(&self, seconds: f64) -> usize {
+        crate::story::blocks_for(seconds, self.cfg.fps, self.ccfg.block_frames)
+    }
+
+    fn seconds_of(&self, blocks: usize) -> f64 {
+        (blocks * 4 * self.ccfg.block_frames) as f64 / self.cfg.fps as f64
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Stage {
     Queued,
     Encoding,
-    Preparing,
-    Denoising,
-    Decoding,
+    Streaming,
     Done,
+    Stopped,
     Failed,
 }
 
@@ -110,50 +176,143 @@ impl Stage {
         match self {
             Stage::Queued => "queued",
             Stage::Encoding => "encoding",
-            Stage::Preparing => "preparing",
-            Stage::Denoising => "denoising",
-            Stage::Decoding => "decoding",
+            Stage::Streaming => "streaming",
             Stage::Done => "done",
+            Stage::Stopped => "stopped",
             Stage::Failed => "failed",
         }
     }
+
+    fn finished(self) -> bool {
+        matches!(self, Stage::Done | Stage::Stopped | Stage::Failed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ShotReq {
+    prompt: String,
+    blocks: usize,
+    cut: bool,
+    /// An earlier shot (0-based) whose first block is refilled into the
+    /// cache before this shot's cut (anchor memory, LongLive 2.0).
+    recall: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Switch {
+    prompt: String,
+    cut: bool,
 }
 
 struct Job {
     id: u64,
-    prompt: String,
-    geometry: Geometry,
     seed: u64,
+    shots: Vec<ShotReq>,
     stage: Stage,
-    tokens: usize,
+    /// Planned blocks (grows with `extend`).
+    blocks: usize,
+    blocks_done: usize,
+    denoise: Vec<f64>,
+    decode: Vec<f64>,
     encode_s: f64,
-    prepare_s: f64,
-    steps: Vec<f64>,
-    total_steps: usize,
-    decode_s: f64,
     started: Option<Instant>,
+    first_frame_s: Option<f64>,
     total_s: f64,
     width: usize,
     height: usize,
-    frames: usize,
-    rgb: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+    bytes: usize,
+    events: Vec<Value>,
+    pending: VecDeque<Switch>,
+    extend_blocks: usize,
+    stop: Option<String>,
+    last_seen: Instant,
     error: Option<String>,
-    /// 0 = off, else the output scale; frames are stored upscaled.
-    upscale: usize,
-    upscale_s: f64,
+    prompt_now: String,
 }
 
 impl Job {
-    fn status(&self) -> Value {
+    fn status(&self, queue_position: Option<usize>) -> Value {
         json!({
-            "id": self.id, "prompt": self.prompt, "stage": self.stage.name(), "seed": self.seed,
-            "width": self.geometry.width, "height": self.geometry.height, "total_frames": self.geometry.frames,
-            "tokens": self.tokens, "encode_s": self.encode_s, "prepare_s": self.prepare_s,
-            "steps": self.steps, "total_steps": self.total_steps, "decode_s": self.decode_s,
+            "id": self.id, "stage": self.stage.name(), "seed": self.seed,
+            "shots": self.shots.iter().map(|s| json!({"prompt": s.prompt, "blocks": s.blocks, "cut": s.cut, "recall": s.recall})).collect::<Vec<_>>(),
+            "blocks": self.blocks, "blocks_done": self.blocks_done,
+            "denoise": self.denoise, "decode": self.decode, "encode_s": self.encode_s,
             "elapsed_s": self.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
-            "total_s": self.total_s, "frames": self.frames, "error": self.error,
-            "upscale": self.upscale, "upscale_s": self.upscale_s,
+            "first_frame_s": self.first_frame_s, "total_s": self.total_s,
+            "width": self.width, "height": self.height, "frames": self.frames.len(),
+            "events": self.events,
+            "pending": self.pending.iter().map(|p| json!({"prompt": p.prompt, "cut": p.cut})).collect::<Vec<_>>(),
+            "prompt": self.prompt_now, "error": self.error, "stopped": self.stop,
+            "queue_position": queue_position,
         })
+    }
+}
+
+/// Prompt embeddings by text, filled by the text thread.
+struct TextCache {
+    state: Mutex<TextState>,
+    cv: Condvar,
+    tx: Mutex<Option<mpsc::Sender<String>>>,
+}
+
+#[derive(Default)]
+struct TextState {
+    done: HashMap<String, Result<Arc<Vec<f32>>, String>>,
+    order: VecDeque<String>,
+    pending: HashSet<String>,
+}
+
+impl TextCache {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TextState::default()),
+            cv: Condvar::new(),
+            tx: Mutex::new(None),
+        }
+    }
+
+    /// Queue `text` for encoding unless it is done or on its way.
+    fn request(&self, text: &str) {
+        let mut s = self.state.lock().unwrap();
+        if s.done.contains_key(text) || s.pending.contains(text) {
+            return;
+        }
+        s.pending.insert(text.to_string());
+        drop(s);
+        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            let _ = tx.send(text.to_string());
+        }
+    }
+
+    fn ready(&self, text: &str) -> bool {
+        self.state.lock().unwrap().done.contains_key(text)
+    }
+
+    fn wait(&self, text: &str) -> Result<Arc<Vec<f32>>> {
+        self.request(text);
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if let Some(r) = s.done.get(text) {
+                return r.clone().map_err(|e| anyhow!("encoding the prompt: {e}"));
+            }
+            s = self.cv.wait(s).unwrap();
+        }
+    }
+
+    fn put(&self, text: String, r: Result<Arc<Vec<f32>>, String>) {
+        let mut s = self.state.lock().unwrap();
+        s.pending.remove(&text);
+        if s.done.insert(text.clone(), r).is_none() {
+            s.order.push_back(text);
+        }
+        while s.order.len() > 64 {
+            if let Some(old) = s.order.pop_front() {
+                s.done.remove(&old);
+            }
+        }
+        drop(s);
+        self.cv.notify_all();
     }
 }
 
@@ -161,6 +320,7 @@ pub struct Shared {
     jobs: Mutex<Vec<Job>>,
     info: Mutex<Value>,
     next: Mutex<u64>,
+    text: TextCache,
 }
 
 impl Shared {
@@ -174,49 +334,110 @@ impl Shared {
     }
 }
 
-/// What the engine needs from the prompt side.
+/// The prompt side, owned by the text thread.
 enum Text {
-    Synthetic {
-        len: usize,
-        dim: usize,
-        only: Option<crate::gallery::Gallery>,
-    },
+    Synthetic { len: usize, dim: usize },
     Umt5(Box<longlive_text::PromptEncoder>),
-    Gallery(crate::gallery::Gallery, WanConfig),
 }
 
 impl Text {
-    fn encode(&self, prompt: &str) -> Result<(Vec<f32>, usize)> {
+    fn encode(&self, prompt: &str) -> Result<Vec<f32>> {
         match self {
-            Text::Synthetic { len, dim, only } => {
-                if let Some(g) = only {
-                    if g.find(prompt).is_none() {
-                        return Err(anyhow!(
-                            "This engine has no text encoder: pick one of its {} gallery prompts.",
-                            g.entries.len()
-                        ));
-                    }
-                }
+            Text::Synthetic { len, dim } => {
                 let seed = prompt.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
                     (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
                 });
-                Ok((
-                    Rng::new(seed).normal(len * dim),
-                    prompt.split_whitespace().count(),
-                ))
+                Ok(Rng::new(seed).normal(len * dim))
             }
-            Text::Umt5(enc) => {
-                let tokens = enc.tokenize(prompt)?.len();
-                Ok((enc.encode(prompt)?, tokens))
+            Text::Umt5(enc) => Ok(enc.encode(prompt)?),
+        }
+    }
+}
+
+/// What the engine hands the JPEG thread, in order.
+enum Out {
+    Frames {
+        id: u64,
+        width: usize,
+        height: usize,
+        rgb: Vec<u8>,
+    },
+    End {
+        id: u64,
+        stage: Stage,
+        error: Option<String>,
+    },
+}
+
+fn jpeg(frame: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame.len() / 10);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
+        .encode(
+            frame,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgb8,
+        )
+        .expect("JPEG encoding into memory");
+    out
+}
+
+/// Compresses decoded blocks into the jobs' frames, in the engine's order.
+fn jpeg_thread(shared: Arc<Shared>, rx: mpsc::Receiver<Out>) {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+    for m in rx {
+        match m {
+            Out::Frames {
+                id,
+                width,
+                height,
+                rgb,
+            } => {
+                let px = width * height * 3;
+                let frames: Vec<&[u8]> = rgb.chunks_exact(px).collect();
+                let per = frames.len().div_ceil(threads).max(1);
+                let jpegs: Vec<Vec<u8>> = std::thread::scope(|sc| {
+                    let hs: Vec<_> = frames
+                        .chunks(per)
+                        .map(|c| {
+                            sc.spawn(move || {
+                                c.iter().map(|f| jpeg(f, width, height)).collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    hs.into_iter()
+                        .flat_map(|h| h.join().expect("JPEG worker"))
+                        .collect()
+                });
+                let mut jobs = shared.jobs.lock().unwrap();
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                    if j.first_frame_s.is_none() {
+                        j.first_frame_s = j.started.map(|t| t.elapsed().as_secs_f64());
+                    }
+                    j.width = width;
+                    j.height = height;
+                    j.bytes += jpegs.iter().map(Vec::len).sum::<usize>();
+                    j.frames.extend(jpegs);
+                }
+                // Drop the oldest finished jobs while over the memory budget.
+                while jobs.iter().map(|j| j.bytes).sum::<usize>() > KEEP_BYTES {
+                    match jobs.iter().position(|j| j.stage.finished()) {
+                        Some(i) => {
+                            jobs.remove(i);
+                        }
+                        None => break,
+                    }
+                }
             }
-            Text::Gallery(g, cfg) => {
-                let e = g.find(prompt).ok_or_else(|| {
-                    anyhow!(
-                        "This engine has no text encoder: pick one of its {} gallery prompts.",
-                        g.entries.len()
-                    )
-                })?;
-                Ok((g.embeds(e, cfg)?, e.tokens))
+            Out::End { id, stage, error } => {
+                shared.with(id, |j| {
+                    j.stage = stage;
+                    j.error = error;
+                    j.total_s = j.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                });
             }
         }
     }
@@ -229,6 +450,7 @@ pub fn engine<B: Backend>(
     shared: Arc<Shared>,
     rx: mpsc::Receiver<u64>,
 ) -> Result<()> {
+    let m = Model::new(s)?;
     let t0 = Instant::now();
     let stage = |what: &str| {
         eprintln!("engine: {what} ({:.1}s)", t0.elapsed().as_secs_f64());
@@ -237,139 +459,109 @@ pub fn engine<B: Backend>(
         info["loading_s"] = json!(t0.elapsed().as_secs_f64());
     };
     stage(&format!("starting on {}", be.name()));
-    let (pipe, text, model) = match &s.weights {
-        Weights::Synthetic { gallery } => {
-            // head_dim 32: small, but runs VSA on every backend.
-            let (cfg, tcfg) = (WanConfig::tiny_vsa(), TaeConfig::tiny());
-            let src = Synthetic { seed: 1 };
-            let only = match gallery {
-                Some(dir) => {
-                    let g = crate::gallery::Gallery::open(dir)?;
-                    shared.info.lock().unwrap()["gallery"] =
-                        json!(g.entries.iter().map(|e| &e.prompt).collect::<Vec<_>>());
-                    Some(g)
-                }
-                None => None,
-            };
-            let text = Text::Synthetic {
+    let cfg = &m.cfg;
+    let tcfg = match &s.weights {
+        Weights::Synthetic => TaeConfig {
+            latent_channels: cfg.out_channels,
+            ..TaeConfig::tiny()
+        },
+        Weights::Real { tae, .. } => TaeConfig::from_file_name(&tae.to_string_lossy())
+            .unwrap_or_else(|| m.variant.default_tae()),
+    };
+    if tcfg.latent_channels != cfg.out_channels {
+        return Err(anyhow!(
+            "the TAE decodes {}-channel latents; {} makes {} (taew2_1 for Wan 2.1, taew2_2 for 2.2)",
+            tcfg.latent_channels,
+            m.variant.label(),
+            cfg.out_channels
+        ));
+    }
+    let (dit, taehv, text) = match &s.weights {
+        Weights::Synthetic => (
+            WanDit::load_with(&be, cfg.clone(), &Synthetic { seed: 1 }, s.quant)?,
+            TaeHv::load(&be, tcfg, &Synthetic { seed: 2 })?,
+            Text::Synthetic {
                 len: cfg.text_len,
                 dim: cfg.text_dim,
-                only,
-            };
-            let pipe = Pipeline {
-                dit: WanDit::load_with(&be, cfg, &src, s.quant)?,
-                tae: TaeHv::load(&be, tcfg, &src)?,
-                schedule: DmdSchedule::fastwan_1_3b(),
-            };
-            (
-                pipe,
-                text,
-                "synthetic tiny model (random weights: output is noise)".to_string(),
-            )
-        }
+            },
+        ),
         Weights::Real {
             transformer,
+            loras,
             tae,
-            text,
+            text_encoder,
+            tokenizer,
         } => {
-            let cfg = WanConfig::wan21_1_3b();
-            let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy())
-                .unwrap_or_else(TaeConfig::taew2_1);
-            if tcfg.latent_channels != cfg.out_channels {
-                return Err(anyhow!(
-                    "{} is not a Wan 2.1 decoder; use taew2_1.safetensors",
-                    tae.display()
-                ));
-            }
+            stage("opening the text encoder");
+            let text = Text::Umt5(Box::new(longlive_text::PromptEncoder::open(
+                tokenizer,
+                text_encoder,
+                longlive_text::Umt5Config::xxl(),
+            )?));
             stage("checking the checkpoint");
-            let w = SafetensorsDir::open(transformer)?;
-            let miss = missing(&w, &wan_manifest(&cfg));
-            if !miss.is_empty() {
-                return Err(anyhow!(
-                    "{} DiT tensors missing, e.g. {:?}",
-                    miss.len(),
-                    &miss[..miss.len().min(3)]
-                ));
-            }
+            let src =
+                crate::long::open_dit_source(cfg, transformer, loras, m.variant.lora_alpha_rank())?;
+            stage(&format!(
+                "loading the transformer onto the GPU ({})",
+                m.variant.base()
+            ));
+            let dit = WanDit::load_with(&be, cfg.clone(), src.as_ref(), s.quant)?;
+            drop(src);
+            stage("loading the TAEHV decoder");
             let tw = SafetensorsDir::open(tae)?;
             let miss = missing(&tw, &tae_manifest(&tcfg));
             if !miss.is_empty() {
                 return Err(anyhow!(
-                    "{} TAEHV tensors missing, e.g. {:?}",
+                    "{} TAEHV tensors missing from {}, e.g. {:?}",
                     miss.len(),
+                    tae.display(),
                     &miss[..miss.len().min(3)]
                 ));
             }
-            let text = match text {
-                TextSource::Umt5 {
-                    text_encoder,
-                    tokenizer,
-                } => {
-                    stage("opening the text encoder");
-                    Text::Umt5(Box::new(longlive_text::PromptEncoder::open(
-                        tokenizer,
-                        text_encoder,
-                        longlive_text::Umt5Config::xxl(),
-                    )?))
-                }
-                TextSource::Gallery(dir) => {
-                    stage("reading the prompt gallery");
-                    let g = crate::gallery::Gallery::open(dir)?;
-                    shared.info.lock().unwrap()["gallery"] =
-                        json!(g.entries.iter().map(|e| &e.prompt).collect::<Vec<_>>());
-                    Text::Gallery(g, cfg.clone())
-                }
-            };
-            let stored = ["ffn.net.0.proj", "attn1.to_q"]
-                .iter()
-                .find_map(|k| {
-                    let k = format!("blocks.0.{k}.weight");
-                    ["q4", "q8"]
-                        .into_iter()
-                        .find(|q| w.contains_raw(&format!("{k}.{q}")))
-                })
-                .map(|q| if q == "q4" { " · 4-bit" } else { " · int8" })
-                .unwrap_or("");
-            stage("loading the transformer onto the GPU (1.4B parameters)");
-            let dit = WanDit::load_with(&be, cfg, &w, s.quant)?;
-            stage("loading the TAEHV decoder");
-            let tae = TaeHv::load(&be, tcfg, &tw)?;
-            let pipe = Pipeline {
-                dit,
-                tae,
-                schedule: DmdSchedule::fastwan_1_3b(),
-            };
-            let model = format!(
-                "FastWan2.1-T2V-1.3B{stored} · DMD 3 steps · TAEHV{}",
-                if matches!(text, Text::Gallery(..)) {
-                    " · prompt gallery"
-                } else {
-                    ""
-                }
-            );
-            (pipe, text, model)
+            (dit, TaeHv::load(&be, tcfg, &tw)?, text)
         }
     };
-    let mut up = match (&s.weights, &s.upscaler) {
-        (Weights::Synthetic { .. }, _) => Some(longlive_model::upscale::Upscaler::load(
-            &be,
-            longlive_model::upscale::UpConfig::tiny(),
-            &Synthetic { seed: 2 },
-        )?),
-        (_, Some(p)) => {
-            stage("loading the upscaler");
-            Some(crate::upscale::load(&be, p, 4)?)
+    // The text thread: UMT5 on the CPU beside the streaming GPU.
+    {
+        let (tx, trx) = mpsc::channel::<String>();
+        *shared.text.tx.lock().unwrap() = Some(tx);
+        let sh = shared.clone();
+        std::thread::Builder::new()
+            .name("text".into())
+            .spawn(move || {
+                for t in trx {
+                    let r = text.encode(&t).map(Arc::new).map_err(|e| format!("{e:#}"));
+                    sh.text.put(t, r);
+                }
+            })
+            .context("spawn the text thread")?;
+    }
+    if let Some(dir) = &s.gallery {
+        let g = crate::gallery::Gallery::open(dir)?;
+        let mut examples = Vec::new();
+        for e in &g.entries {
+            shared
+                .text
+                .put(e.prompt.clone(), Ok(Arc::new(g.embeds(e, cfg)?)));
+            examples.push(e.prompt.clone());
         }
-        _ => None,
-    };
+        eprintln!("engine: {} gallery prompts cached", examples.len());
+        shared.info.lock().unwrap()["examples"] = json!(examples);
+    }
+    let (out_tx, out_rx) = mpsc::channel::<Out>();
+    {
+        let sh = shared.clone();
+        std::thread::Builder::new()
+            .name("jpeg".into())
+            .spawn(move || jpeg_thread(sh, out_rx))
+            .context("spawn the JPEG thread")?;
+    }
     stage("waiting for the GPU");
     be.sync();
     {
         let mut info = shared.info.lock().unwrap();
         info["ready"] = json!(true);
-        info["model"] = json!(model);
         info["backend"] = json!(be.name());
-        info["upscale"] = json!(s.upscales());
         info["load_s"] = json!(t0.elapsed().as_secs_f64());
     }
     eprintln!(
@@ -379,113 +571,284 @@ pub fn engine<B: Backend>(
     );
 
     for id in rx {
-        let Some((prompt, geometry, seed, upscale)) = shared.with(id, |j| {
+        let Some(go) = shared.with(id, |j| {
+            if j.stop.is_some() {
+                return false;
+            }
             j.started = Some(Instant::now());
             j.stage = Stage::Encoding;
-            (j.prompt.clone(), j.geometry, j.seed, j.upscale)
+            shared.info.lock().unwrap()["running"] = json!(id);
+            true
         }) else {
             continue;
         };
-        if let (Some(u), true) = (up.as_mut(), upscale > 0) {
-            u.set_output_scale(upscale)?;
+        if !go {
+            continue;
         }
-        let t = Instant::now();
-        let run = || -> Result<()> {
-            let (embeds, tokens) = text.encode(&prompt)?;
-            shared.with(id, |j| {
-                j.encode_s = t.elapsed().as_secs_f64();
-                j.tokens = tokens;
-                j.stage = Stage::Preparing;
-            });
-            let opt = Options {
-                geometry,
-                seed,
-                ffn_chunk: usize::MAX,
-                tae_chunk: s.tae_chunk,
-                attention: s.attention,
-            };
-            pipe.generate_with(&be, &embeds, &opt, &mut |ev| match ev {
-                Event::Prepared { secs } => {
-                    shared.with(id, |j| {
-                        j.prepare_s = secs;
-                        j.total_steps = pipe.schedule.len();
-                        j.stage = Stage::Denoising;
-                    });
-                }
-                Event::Step { index, total, secs } => {
-                    shared.with(id, |j| {
-                        j.steps.push(secs);
-                        if index + 1 == total {
-                            j.stage = Stage::Decoding;
-                        }
-                    });
-                }
-                Event::Frames {
-                    count,
-                    width,
-                    height,
-                    rgb,
-                    ..
-                } => {
-                    // Upscaled per decoded chunk, on the device, as it arrives.
-                    let tu = Instant::now();
-                    let upscaled = match (&up, upscale > 0) {
-                        (Some(u), true) => {
-                            let words: Vec<u32> = rgb
-                                .chunks_exact(3)
-                                .map(|p| p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16)
-                                .collect();
-                            let out = crate::upscale::frames(
-                                &be,
-                                u,
-                                &be.upload_words(&words),
-                                count,
-                                height,
-                                width,
-                            );
-                            Some((out, width * upscale, height * upscale))
-                        }
-                        _ => None,
-                    };
-                    let up_s = tu.elapsed().as_secs_f64();
-                    shared.with(id, |j| {
-                        match &upscaled {
-                            Some((out, w, h)) => {
-                                j.width = *w;
-                                j.height = *h;
-                                j.rgb.extend_from_slice(out);
-                                j.upscale_s += up_s;
-                            }
-                            None => {
-                                j.width = width;
-                                j.height = height;
-                                j.rgb.extend_from_slice(rgb);
-                            }
-                        }
-                        j.frames += count;
-                        j.decode_s = j.started.unwrap().elapsed().as_secs_f64()
-                            - j.encode_s
-                            - j.prepare_s
-                            - j.steps.iter().sum::<f64>()
-                            - j.upscale_s;
-                    });
-                }
-            })?;
-            Ok(())
-        };
-        let res = run();
-        shared.with(id, |j| {
-            j.total_s = t.elapsed().as_secs_f64();
-            match res {
-                Ok(()) => j.stage = Stage::Done,
-                Err(e) => {
-                    j.stage = Stage::Failed;
-                    j.error = Some(format!("{e:#}"));
+        let end = match run_job(&be, &m, s, &dit, &taehv, &shared, &out_tx, id) {
+            Ok(None) => Out::End {
+                id,
+                stage: Stage::Done,
+                error: None,
+            },
+            Ok(Some(why)) => {
+                eprintln!("job {id} stopped: {why}");
+                Out::End {
+                    id,
+                    stage: Stage::Stopped,
+                    error: None,
                 }
             }
-        });
+            Err(e) => {
+                eprintln!("job {id} failed: {e:#}");
+                Out::End {
+                    id,
+                    stage: Stage::Failed,
+                    error: Some(format!("{e:#}")),
+                }
+            }
+        };
+        let _ = out_tx.send(end);
+        shared.info.lock().unwrap()["running"] = Value::Null;
     }
     Ok(())
+}
+
+/// What the engine reads from the job table before each block.
+struct Control {
+    stop: Option<String>,
+    extend: usize,
+    switch: Option<Switch>,
+}
+
+fn cut_text(prefix: Option<&str>, prompt: &str) -> String {
+    format!("{}{prompt}", prefix.unwrap_or(""))
+}
+
+/// One streaming rollout. `Ok(Some(reason))` when it was stopped early.
+#[allow(clippy::too_many_arguments)]
+fn run_job<B: Backend>(
+    be: &B,
+    m: &Model,
+    s: &Settings,
+    dit: &WanDit<B>,
+    taehv: &TaeHv<B>,
+    shared: &Shared,
+    out: &mpsc::Sender<Out>,
+    id: u64,
+) -> Result<Option<String>> {
+    let t = Instant::now();
+    let (shots, seed) = shared
+        .with(id, |j| (j.shots.clone(), j.seed))
+        .ok_or_else(|| anyhow!("job {id} was dropped"))?;
+    let prefix = m.variant.cut_prefix();
+    let script = Script {
+        shots: shots
+            .iter()
+            .map(|sh| Shot {
+                prompt: sh.prompt.clone(),
+                blocks: Some(sh.blocks),
+                cut: sh.cut && m.cuts,
+                entities: Vec::new(),
+                location: None,
+            })
+            .collect(),
+        negative: None,
+    };
+    let total: usize = shots.iter().map(|sh| sh.blocks).sum();
+    let mut plan: Vec<BlockPlan> = script.plan(total, prefix);
+    let mut shot_prompts: Vec<String> = shots.iter().map(|sh| sh.prompt.clone()).collect();
+    let mut shot_recall: Vec<Option<usize>> = shots.iter().map(|sh| sh.recall).collect();
+    for p in &plan {
+        shared.text.request(&p.text);
+    }
+    let mut prompts: HashMap<String, Prompt<B>> = HashMap::new();
+    let prepare = |prompts: &mut HashMap<String, Prompt<B>>, text: &str| -> Result<()> {
+        if !prompts.contains_key(text) {
+            let e = shared.text.wait(text)?;
+            prompts.insert(text.to_string(), dit.prepare_prompt(be, &e));
+        }
+        Ok(())
+    };
+    prepare(&mut prompts, &plan[0].text)?;
+    shared.with(id, |j| {
+        j.encode_s = t.elapsed().as_secs_f64();
+        j.stage = Stage::Streaming;
+        j.blocks = plan.len();
+        j.prompt_now = shot_prompts[0].clone();
+    });
+
+    let cfg = &m.cfg;
+    let ccfg = &m.ccfg;
+    let (_, lh, lw) = m.geometry.latent_for(cfg);
+    let mut roll = CausalRollout::new(be, dit, ccfg.clone(), (lh, lw), s.ffn_chunk, seed)?;
+    let mut st = taehv.state();
+    let mut bank = AnchorBank::default();
+    let mut emitted = 0usize;
+    let mut b = 0usize;
+    loop {
+        let ctl = shared
+            .with(id, |j| {
+                let stop = j.stop.clone().or_else(|| {
+                    (j.last_seen.elapsed() > IDLE)
+                        .then(|| "the page stopped asking for frames".to_string())
+                });
+                let extend = std::mem::take(&mut j.extend_blocks);
+                j.blocks += extend;
+                // A cut's first block needs only its prefixed prompt; the
+                // plain one (encoded next) is needed a block later.
+                let ready = j.pending.front().is_some_and(|sw| {
+                    shared.text.ready(&if sw.cut && m.cuts {
+                        cut_text(prefix, &sw.prompt)
+                    } else {
+                        sw.prompt.clone()
+                    })
+                });
+                Control {
+                    stop,
+                    extend,
+                    switch: if ready { j.pending.pop_front() } else { None },
+                }
+            })
+            .ok_or_else(|| anyhow!("job {id} was dropped"))?;
+        if let Some(why) = ctl.stop {
+            return Ok(Some(why));
+        }
+        if ctl.extend > 0
+            && let Some(last) = plan.last().cloned()
+        {
+            for _ in 0..ctl.extend {
+                plan.push(BlockPlan {
+                    text: shot_prompts[last.shot].clone(),
+                    shot: last.shot,
+                    cut: false,
+                    new_shot: false,
+                });
+            }
+        }
+        if let Some(sw) = ctl.switch
+            && b < plan.len()
+        {
+            let si = shot_prompts.len();
+            shot_prompts.push(sw.prompt.clone());
+            shot_recall.push(None);
+            let cut = sw.cut && m.cuts && b > 0;
+            for (k, p) in plan[b..].iter_mut().enumerate() {
+                *p = BlockPlan {
+                    text: if k == 0 && cut {
+                        cut_text(prefix, &sw.prompt)
+                    } else {
+                        sw.prompt.clone()
+                    },
+                    shot: si,
+                    cut: k == 0 && cut,
+                    new_shot: k == 0 && b > 0,
+                };
+            }
+        }
+        if b >= plan.len() {
+            break;
+        }
+        let p = plan[b].clone();
+        let tb = Instant::now();
+        prepare(&mut prompts, &p.text)?;
+        if b == 0 || p.new_shot {
+            let kind = match (b, p.cut) {
+                (0, _) => "start",
+                (_, true) => "cut",
+                _ => "switch",
+            };
+            let prompt = shot_prompts[p.shot].clone();
+            shared.with(id, |j| {
+                j.events
+                    .push(json!({"frame": emitted, "block": b, "kind": kind, "prompt": prompt}));
+                j.prompt_now = prompt;
+            });
+        }
+        // LongLive 1.0 / Self-Forcing: a new shot recaches the window.
+        if p.new_shot && ccfg.switch_recache {
+            roll.switch_prompt(be, &prompts[&p.text], None)?;
+        }
+        // Anchor memory: a cut that recalls an earlier shot refills the
+        // cache with the video's first block and that shot's first block.
+        // A plain cut keeps the release's behaviour (no refill): with
+        // nothing to match it on, a refill drags the previous scene into
+        // the new one.
+        if p.cut
+            && m.memory
+            && let Some(k) = shot_recall[p.shot]
+            && let Some(r) = bank.anchors.iter().find(|a| a.shot == k)
+        {
+            let mut mem: Vec<&Anchor> = Vec::new();
+            if let Some(g) = bank.global() {
+                mem.push(g);
+            }
+            if !mem.iter().any(|g| g.shot == r.shot) {
+                mem.push(r);
+            }
+            let blocks: Vec<(&[f32], &Prompt<B>)> = mem
+                .iter()
+                .map(|a| (a.latent.as_slice(), &prompts[&a.text]))
+                .collect();
+            roll.prefill(be, &blocks, None)?;
+            let shots: Vec<usize> = mem.iter().map(|a| a.shot).collect();
+            shared.with(id, |j| {
+                j.events
+                    .push(json!({"frame": emitted, "block": b, "kind": "memory", "shots": shots}));
+            });
+        }
+        let nf = roll.next_block_frames();
+        let x = roll.next_block_with(
+            be,
+            &BlockInput {
+                prompt: &prompts[&p.text],
+                negative: None,
+                scene_cut: p.cut && !ccfg.switch_recache,
+            },
+        )?;
+        // Keep the video's first block (`G`) and the first block of every
+        // shot a later shot recalls.
+        let keep = b == 0 || shot_recall.iter().flatten().any(|&k| k == p.shot);
+        if m.memory
+            && keep
+            && nf == ccfg.block_frames
+            && bank.anchors.iter().all(|a| a.shot != p.shot)
+        {
+            let mut latent = be.download(x);
+            latent.truncate(cfg.out_channels * nf * lh * lw);
+            bank.remember_first(Anchor {
+                shot: p.shot,
+                latent,
+                text: p.text.clone(),
+                entities: Vec::new(),
+                location: None,
+            });
+        }
+        let chunk = taehv.launch_chunk_dev(be, &mut st, x, nf, lh, lw);
+        let den = tb.elapsed().as_secs_f64();
+        let packed = chunk.pack(be);
+        let (n, h, w) = chunk.dims();
+        let raw = be.download_rgba8(&packed);
+        let rgb = longlive_core::backend::rgba_to_rgb(&raw[..n * h * w * 4]);
+        let dec = tb.elapsed().as_secs_f64() - den;
+        emitted += n;
+        out.send(Out::Frames {
+            id,
+            width: w,
+            height: h,
+            rgb,
+        })
+        .map_err(|_| anyhow!("the JPEG thread is gone"))?;
+        let planned = plan.len();
+        shared.with(id, |j| {
+            j.blocks_done = b + 1;
+            j.blocks = planned;
+            j.denoise.push(den);
+            j.decode.push(dec);
+        });
+        b += 1;
+    }
+    Ok(None)
 }
 
 fn hdr(k: &str, v: &str) -> tiny_http::Header {
@@ -508,7 +871,8 @@ fn send<R: std::io::Read>(
 fn respond_json(req: tiny_http::Request, code: u16, v: &Value, cors: &[tiny_http::Header]) {
     let r = tiny_http::Response::from_string(v.to_string())
         .with_status_code(code)
-        .with_header(hdr("Content-Type", "application/json"));
+        .with_header(hdr("Content-Type", "application/json"))
+        .with_header(hdr("Cache-Control", "no-store"));
     send(req, r, cors);
 }
 
@@ -533,55 +897,154 @@ fn cors_for(req: &tiny_http::Request, allow: Option<&str>) -> Vec<tiny_http::Hea
     }
 }
 
-fn parse_request(body: &str, s: &Settings) -> Result<(String, Geometry, u64, usize), String> {
-    let v: Value = serde_json::from_str(body).map_err(|e| format!("body is not JSON: {e}"))?;
-    let prompt = v["prompt"].as_str().unwrap_or("").trim().to_string();
-    if prompt.is_empty() {
+fn header(req: &tiny_http::Request, k: &str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(k))
+        .map(|h| h.value.as_str().to_string())
+}
+
+/// CSRF guard for every POST: a cross-site form or `text/plain` fetch skips
+/// the CORS preflight, so the type and origin are checked here.
+fn post_allowed(req: &tiny_http::Request, cors: &[tiny_http::Header]) -> bool {
+    let json_body = header(req, "Content-Type").is_some_and(|c| c.starts_with("application/json"));
+    let origin_ok = match header(req, "Origin") {
+        None => true,
+        Some(o) => {
+            !cors.is_empty()
+                // Same origin, direct (http) or behind a TLS proxy / tunnel.
+                || header(req, "Host")
+                    .is_some_and(|h| o == format!("http://{h}") || o == format!("https://{h}"))
+        }
+    };
+    json_body && origin_ok
+}
+
+fn read_json(req: &mut tiny_http::Request) -> Result<Value, String> {
+    let mut body = String::new();
+    req.as_reader()
+        .take(64 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|_| "unreadable body".to_string())?;
+    serde_json::from_str(&body).map_err(|e| format!("body is not JSON: {e}"))
+}
+
+fn check_prompt(p: &str) -> Result<String, String> {
+    let p = p.trim();
+    if p.is_empty() {
         return Err("Write a prompt first.".into());
     }
-    if prompt.chars().count() > 2000 {
-        return Err("Prompts are limited to 2000 characters.".into());
+    if p.chars().count() > MAX_PROMPT {
+        return Err(format!("Prompts are limited to {MAX_PROMPT} characters."));
     }
-    let num = |k: &str, d: u64| v[k].as_u64().unwrap_or(d) as usize;
-    let g = Geometry {
-        width: num("width", 832),
-        height: num("height", 480),
-        frames: num("frames", 81),
+    Ok(p.to_string())
+}
+
+fn seconds_field(v: &Value, k: &str) -> Result<Option<f64>, String> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(x) => match x.as_f64() {
+            Some(s) if s > 0.0 && s.is_finite() => Ok(Some(s)),
+            _ => Err(format!("`{k}` must be a positive number of seconds")),
+        },
+    }
+}
+
+#[derive(Debug)]
+struct NewJob {
+    shots: Vec<ShotReq>,
+    seed: u64,
+}
+
+/// `{shots: [{prompt, seconds?, cut?, recall?}]}` or `{prompt, seconds?}`,
+/// plus `seed?`. `recall` (LongLive 2.0) names an earlier shot, 0-based,
+/// that the shot's cut returns to.
+fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
+    let raw: Vec<Value> = match (v.get("shots"), v.get("prompt")) {
+        (Some(Value::Array(a)), _) => a.clone(),
+        (None, Some(p)) => vec![json!({"prompt": p, "seconds": v.get("seconds")})],
+        _ => return Err("Send `prompt` or a list of `shots`.".into()),
     };
-    g.validate(&WanConfig::wan21_1_3b())
-        .map_err(|e| e.to_string())?;
-    if g.width * g.height > s.max_pixels {
-        return Err(format!(
-            "{}×{} is above this engine's limit of {} pixels per frame.",
-            g.width, g.height, s.max_pixels
-        ));
+    if raw.is_empty() {
+        return Err("Write a prompt first.".into());
     }
-    if g.frames > s.max_frames {
-        return Err(format!(
-            "{} frames is above this engine's limit of {}.",
-            g.frames, s.max_frames
-        ));
+    if raw.len() > MAX_SHOTS {
+        return Err(format!("At most {MAX_SHOTS} shots."));
     }
-    let upscale = v["upscale"].as_u64().unwrap_or(0) as usize;
-    if upscale != 0 && !s.upscales().contains(&upscale) {
-        return Err(match s.upscales().as_slice() {
-            [] => "This engine has no upscaler (start it with --upscaler).".to_string(),
-            u => format!(
-                "Upscale ×{upscale} is not offered here (only {}).",
-                u.iter()
-                    .map(|k| format!("×{k}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+    // One prompt plays 20 s by default; a story's shots 5 s each.
+    let default_s = if raw.len() == 1 { 20.0 } else { 5.0 };
+    let mut shots = Vec::with_capacity(raw.len());
+    for (i, s) in raw.iter().enumerate() {
+        let prompt =
+            check_prompt(s.get("prompt").and_then(Value::as_str).unwrap_or("")).map_err(|e| {
+                if raw.len() > 1 {
+                    format!("Shot {}: {e}", i + 1)
+                } else {
+                    e
+                }
+            })?;
+        let secs = seconds_field(s, "seconds")?.unwrap_or(default_s);
+        let cut = s.get("cut").and_then(Value::as_bool).unwrap_or(true) && m.cuts && i > 0;
+        let recall = match s.get("recall") {
+            None | Some(Value::Null) => None,
+            Some(r) => {
+                let k = r
+                    .as_u64()
+                    .ok_or_else(|| format!("Shot {}: `recall` is a shot number.", i + 1))?
+                    as usize;
+                if !m.memory {
+                    return Err(format!(
+                        "{} has no anchor memory (LongLive 2.0's scene cuts only).",
+                        m.variant.label()
+                    ));
+                }
+                if k >= i {
+                    return Err(format!("Shot {} can only recall an earlier shot.", i + 1));
+                }
+                if !cut {
+                    return Err(format!(
+                        "Shot {} recalls shot {} but does not cut in.",
+                        i + 1,
+                        k + 1
+                    ));
+                }
+                Some(k)
+            }
+        };
+        shots.push(ShotReq {
+            prompt,
+            blocks: m.blocks_for(secs),
+            cut,
+            recall,
         });
     }
-    let seed = v["seed"].as_u64().unwrap_or_else(|| {
+    let total: usize = shots.iter().map(|s| s.blocks).sum();
+    if total > m.max_blocks {
+        return Err(format!(
+            "That is {:.0} s of video; this engine stops at {:.0} s.",
+            m.seconds_of(total),
+            m.seconds_of(m.max_blocks)
+        ));
+    }
+    let seed = v.get("seed").and_then(Value::as_u64).unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64 % 1_000_000_000)
             .unwrap_or(7)
     });
-    Ok((prompt, g, seed, upscale))
+    Ok(NewJob { shots, seed })
+}
+
+fn frames_bundle(j: &Job, from: usize) -> Vec<u8> {
+    let first = from.min(j.frames.len());
+    let last = (first + FRAMES_PER_FETCH).min(j.frames.len());
+    let mut out = Vec::new();
+    out.extend_from_slice(&((last - first) as u32).to_le_bytes());
+    for f in &j.frames[first..last] {
+        out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        out.extend_from_slice(f);
+    }
+    out
 }
 
 /// Serve until killed. `start_engine` builds the backend on the engine thread.
@@ -591,18 +1054,30 @@ pub fn serve(
     + Send
     + 'static,
 ) -> Result<()> {
+    let m = Model::new(&s)?;
+    let synthetic = matches!(s.weights, Weights::Synthetic);
+    let ccfg = &m.ccfg;
     let shared = Arc::new(Shared {
         jobs: Mutex::new(Vec::new()),
         info: Mutex::new(json!({
-            "ready": false, "error": null, "backend": null, "model": null,
-            "synthetic": matches!(s.weights, Weights::Synthetic { .. }), "gallery": null,
-            "max_pixels": s.max_pixels, "max_frames": s.max_frames, "fps": 16,
+            "ready": false, "error": null, "backend": null, "loading": "starting",
+            "synthetic": synthetic,
+            "variant": format!("{:?}", m.variant), "label": m.variant.label(), "base": m.variant.base(),
+            "model": format!("{} · {}{}", m.variant.label(), m.variant.base(),
+                if synthetic { " · synthetic tiny model (random weights: the video is noise)" } else { "" }),
+            "width": m.geometry.width, "height": m.geometry.height, "fps": m.fps(),
+            "block_frames": 4 * ccfg.block_frames,
+            "max_seconds": m.seconds_of(m.max_blocks),
+            "cuts": m.cuts, "memory": m.memory,
+            "switch": if ccfg.switch_recache { "recache" } else { "condition" },
+            "running": null,
         })),
         next: Mutex::new(1),
+        text: TextCache::new(),
     });
     let (tx, rx) = mpsc::channel::<u64>();
     let server = tiny_http::Server::http(&s.addr).map_err(|e| anyhow!("bind {}: {e}", s.addr))?;
-    eprintln!("longlive demo: http://{}/", s.addr);
+    eprintln!("LongLive Studio: http://{}/", s.addr);
     let s = Arc::new(s);
     {
         let (shared, s) = (shared.clone(), s.clone());
@@ -610,8 +1085,7 @@ pub fn serve(
             .name("engine".into())
             .spawn(move || {
                 // A panic (GPU out of memory, a driver validation error, a
-                // failed assertion) must reach the page: without this the
-                // thread died silently and the page waited for ever.
+                // failed assertion) must reach the page.
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     start_engine(&s, shared.clone(), rx)
                 }));
@@ -633,7 +1107,7 @@ pub fn serve(
                     info["error"] = json!(msg.clone());
                 }
                 for j in shared.jobs.lock().unwrap().iter_mut() {
-                    if !matches!(j.stage, Stage::Done | Stage::Failed) {
+                    if !j.stage.finished() {
                         j.stage = Stage::Failed;
                         j.error = Some(msg.clone());
                     }
@@ -647,54 +1121,30 @@ pub fn serve(
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let method = req.method().clone();
         let cors = cors_for(&req, s.allow_origin.as_deref());
+        use tiny_http::Method::{Get, Options, Post};
         match (method, path) {
-            (tiny_http::Method::Options, _) => {
+            (Options, _) => {
                 let code = if cors.is_empty() { 403 } else { 204 };
                 send(req, tiny_http::Response::empty(code), &cors);
             }
-            (tiny_http::Method::Get, "/") | (tiny_http::Method::Get, "/index.html") => {
-                let h = tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8")
-                    .unwrap();
-                send(
-                    req,
-                    tiny_http::Response::from_string(PAGE.replacen(
-                        r#"<meta name="longlive-served" content="">"#,
-                        r#"<meta name="longlive-served" content="engine">"#,
-                        1,
-                    ))
-                    .with_header(h),
-                    &cors,
-                );
+            (Get, "/") | (Get, "/index.html") => {
+                let r = tiny_http::Response::from_string(PAGE.replacen(
+                    r#"<meta name="longlive-served" content="">"#,
+                    r#"<meta name="longlive-served" content="engine">"#,
+                    1,
+                ))
+                .with_header(hdr("Content-Type", "text/html; charset=utf-8"));
+                send(req, r, &cors);
             }
-            (tiny_http::Method::Get, "/api/info") => {
+            (Get, "/api/info") => {
                 let mut info = shared.info.lock().unwrap().clone();
                 let jobs = shared.jobs.lock().unwrap();
                 info["queued"] = json!(jobs.iter().filter(|j| j.stage == Stage::Queued).count());
                 drop(jobs);
                 respond_json(req, 200, &info, &cors);
             }
-            (tiny_http::Method::Post, "/api/generate") => {
-                // CSRF guard: a cross-site form or `text/plain` fetch skips the
-                // CORS preflight, so check the origin and content type here.
-                let header = |k: &str| {
-                    req.headers()
-                        .iter()
-                        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(k))
-                        .map(|h| h.value.as_str().to_string())
-                };
-                let json_body =
-                    header("Content-Type").is_some_and(|c| c.starts_with("application/json"));
-                let origin_ok = match header("Origin") {
-                    None => true,
-                    Some(o) => {
-                        !cors.is_empty()
-                            // Same origin, direct (http) or behind a TLS proxy / tunnel.
-                            || header("Host").is_some_and(|h| {
-                                o == format!("http://{h}") || o == format!("https://{h}")
-                            })
-                    }
-                };
-                if !json_body || !origin_ok {
+            (Post, "/api/generate") => {
+                if !post_allowed(&req, &cors) {
                     respond_json(
                         req,
                         403,
@@ -703,16 +1153,13 @@ pub fn serve(
                     );
                     continue;
                 }
-                let mut body = String::new();
-                if req
-                    .as_reader()
-                    .take(64 * 1024)
-                    .read_to_string(&mut body)
-                    .is_err()
-                {
-                    respond_json(req, 400, &json!({"error": "unreadable body"}), &cors);
-                    continue;
-                }
+                let v = match read_json(&mut req) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        respond_json(req, 400, &json!({"error": e}), &cors);
+                        continue;
+                    }
+                };
                 let info = shared.info.lock().unwrap().clone();
                 if !info["ready"].as_bool().unwrap_or(false) {
                     let msg = info["error"]
@@ -724,134 +1171,148 @@ pub fn serve(
                     respond_json(req, 503, &json!({"error": msg}), &cors);
                     continue;
                 }
-                // Gallery mode: refuse a prompt it cannot encode now, not
-                // after it has waited in the queue.
-                let parsed = parse_request(&body, &s).and_then(|r| {
-                    let info = shared.info.lock().unwrap();
-                    match info["gallery"].as_array() {
-                        Some(g) if !g.iter().any(|p| {
-                            p.as_str().is_some_and(|p| {
-                                p.split_whitespace().eq(r.0.split_whitespace())
-                            })
-                        }) =>
-                        {
-                            Err(format!(
-                                "This engine has no text encoder: pick one of its {} gallery prompts.",
-                                g.len()
-                            ))
-                        }
-                        _ => Ok(r),
+                let nj = match parse_generate(&v, &m) {
+                    Ok(nj) => nj,
+                    Err(e) => {
+                        respond_json(req, 400, &json!({"error": e}), &cors);
+                        continue;
                     }
+                };
+                let mut jobs = shared.jobs.lock().unwrap();
+                if jobs.iter().filter(|j| j.stage == Stage::Queued).count() >= MAX_QUEUE {
+                    drop(jobs);
+                    respond_json(
+                        req,
+                        429,
+                        &json!({"error": "The engine is busy: two videos are already waiting. Try again when one finishes."}),
+                        &cors,
+                    );
+                    continue;
+                }
+                let id = {
+                    let mut n = shared.next.lock().unwrap();
+                    *n += 1;
+                    *n - 1
+                };
+                // Start encoding now, while the job waits for the GPU, in the
+                // order the blocks need them (a cut's prefixed prompt first).
+                for sh in &nj.shots {
+                    if sh.cut {
+                        shared
+                            .text
+                            .request(&cut_text(m.variant.cut_prefix(), &sh.prompt));
+                    }
+                    shared.text.request(&sh.prompt);
+                }
+                let blocks = nj.shots.iter().map(|s| s.blocks).sum();
+                jobs.push(Job {
+                    id,
+                    seed: nj.seed,
+                    prompt_now: nj.shots[0].prompt.clone(),
+                    shots: nj.shots,
+                    stage: Stage::Queued,
+                    blocks,
+                    blocks_done: 0,
+                    denoise: Vec::new(),
+                    decode: Vec::new(),
+                    encode_s: 0.0,
+                    started: None,
+                    first_frame_s: None,
+                    total_s: 0.0,
+                    width: m.geometry.width,
+                    height: m.geometry.height,
+                    frames: Vec::new(),
+                    bytes: 0,
+                    events: Vec::new(),
+                    pending: VecDeque::new(),
+                    extend_blocks: 0,
+                    stop: None,
+                    last_seen: Instant::now(),
+                    error: None,
                 });
-                match parsed {
-                    Err(e) => respond_json(req, 400, &json!({"error": e}), &cors),
-                    Ok((prompt, geometry, seed, upscale)) => {
-                        let mut jobs = shared.jobs.lock().unwrap();
-                        if jobs
-                            .iter()
-                            .filter(|j| matches!(j.stage, Stage::Queued))
-                            .count()
-                            >= MAX_QUEUE
-                        {
-                            drop(jobs);
-                            respond_json(
-                                req,
-                                429,
-                                &json!({"error": "Three clips are already waiting. Try again when one finishes."}),
-                                &cors,
-                            );
-                            continue;
+                while jobs.len() > KEEP_JOBS {
+                    match jobs.iter().position(|j| j.stage.finished()) {
+                        Some(i) => {
+                            jobs.remove(i);
                         }
-                        let id = {
-                            let mut n = shared.next.lock().unwrap();
-                            *n += 1;
-                            *n - 1
-                        };
-                        jobs.push(Job {
-                            id,
-                            prompt,
-                            geometry,
-                            seed,
-                            stage: Stage::Queued,
-                            tokens: 0,
-                            encode_s: 0.0,
-                            prepare_s: 0.0,
-                            steps: Vec::new(),
-                            total_steps: 3,
-                            decode_s: 0.0,
-                            started: None,
-                            total_s: 0.0,
-                            width: 0,
-                            height: 0,
-                            frames: 0,
-                            rgb: Vec::new(),
-                            error: None,
-                            upscale,
-                            upscale_s: 0.0,
-                        });
-                        // Drop the oldest finished jobs (their frames are the memory).
-                        while jobs.len() > KEEP_JOBS
-                            || jobs.iter().map(|j| j.rgb.len()).sum::<usize>() > KEEP_BYTES
-                        {
-                            match jobs
-                                .iter()
-                                .position(|j| matches!(j.stage, Stage::Done | Stage::Failed))
-                            {
-                                Some(i) => {
-                                    jobs.remove(i);
-                                }
-                                None => break,
-                            }
-                        }
-                        drop(jobs);
-                        let _ = tx.send(id);
-                        respond_json(req, 200, &json!({"id": id, "seed": seed}), &cors);
+                        None => break,
                     }
                 }
+                drop(jobs);
+                let _ = tx.send(id);
+                respond_json(req, 200, &json!({"id": id, "seed": nj.seed}), &cors);
             }
-            (tiny_http::Method::Get, p) if p.starts_with("/api/jobs/") => {
+            (method, p) if p.starts_with("/api/jobs/") => {
                 let rest = &p["/api/jobs/".len()..];
-                let (id_s, frames) = match rest.strip_suffix("/frames") {
-                    Some(i) => (i, true),
-                    None => (rest, false),
-                };
+                let (id_s, action) = rest.split_once('/').unwrap_or((rest, ""));
                 let Ok(id) = id_s.parse::<u64>() else {
                     respond_json(req, 404, &json!({"error": "no such job"}), &cors);
                     continue;
                 };
-                if frames {
-                    let from = query
-                        .split('&')
-                        .find_map(|kv| kv.strip_prefix("from="))
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(0);
-                    let body = shared.with(id, |j| {
-                        let px = j.width * j.height * 3;
-                        let first = from.min(j.frames);
-                        let count = j.frames - first;
-                        let mut out = Vec::with_capacity(16 + count * px);
-                        for v in [j.width, j.height, first, count] {
-                            out.extend_from_slice(&(v as u32).to_le_bytes());
+                match (method, action) {
+                    (Get, "") => {
+                        let st = {
+                            let jobs = shared.jobs.lock().unwrap();
+                            let queued: Vec<u64> = jobs
+                                .iter()
+                                .filter(|j| j.stage == Stage::Queued)
+                                .map(|j| j.id)
+                                .collect();
+                            drop(jobs);
+                            shared.with(id, |j| {
+                                j.last_seen = Instant::now();
+                                j.status(queued.iter().position(|q| *q == id))
+                            })
+                        };
+                        match st {
+                            Some(v) => respond_json(req, 200, &v, &cors),
+                            None => respond_json(req, 404, &json!({"error": "no such job"}), &cors),
                         }
-                        out.extend_from_slice(&j.rgb[first * px..(first + count) * px]);
-                        out
-                    });
-                    match body {
-                        Some(b) => {
-                            let h = tiny_http::Header::from_bytes(
-                                "Content-Type",
-                                "application/octet-stream",
-                            )
-                            .unwrap();
-                            send(req, tiny_http::Response::from_data(b).with_header(h), &cors);
+                    }
+                    (Get, "frames") => {
+                        let from = query
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("from="))
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        match shared.with(id, |j| {
+                            j.last_seen = Instant::now();
+                            frames_bundle(j, from)
+                        }) {
+                            Some(b) => send(
+                                req,
+                                tiny_http::Response::from_data(b)
+                                    .with_header(hdr("Content-Type", "application/octet-stream"))
+                                    .with_header(hdr("Cache-Control", "no-store")),
+                                &cors,
+                            ),
+                            None => respond_json(req, 404, &json!({"error": "no such job"}), &cors),
                         }
-                        None => respond_json(req, 404, &json!({"error": "no such job"}), &cors),
                     }
-                } else {
-                    match shared.with(id, |j| j.status()) {
-                        Some(v) => respond_json(req, 200, &v, &cors),
-                        None => respond_json(req, 404, &json!({"error": "no such job"}), &cors),
+                    (Post, act @ ("prompt" | "extend" | "stop")) => {
+                        if !post_allowed(&req, &cors) {
+                            respond_json(
+                                req,
+                                403,
+                                &json!({"error": "Requests must be JSON and come from this engine's page or its --allow-origin site."}),
+                                &cors,
+                            );
+                            continue;
+                        }
+                        let v = match read_json(&mut req) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                respond_json(req, 400, &json!({"error": e}), &cors);
+                                continue;
+                            }
+                        };
+                        let r = control(&shared, &m, id, act, &v);
+                        match r {
+                            Ok(v) => respond_json(req, 200, &v, &cors),
+                            Err((code, e)) => respond_json(req, code, &json!({"error": e}), &cors),
+                        }
                     }
+                    _ => respond_json(req, 404, &json!({"error": "not found"}), &cors),
                 }
             }
             _ => respond_json(req, 404, &json!({"error": "not found"}), &cors),
@@ -860,20 +1321,235 @@ pub fn serve(
     Ok(())
 }
 
+/// `prompt` / `extend` / `stop` on a job.
+fn control(
+    shared: &Shared,
+    m: &Model,
+    id: u64,
+    act: &str,
+    v: &Value,
+) -> Result<Value, (u16, String)> {
+    let switch = if act == "prompt" {
+        let prompt = check_prompt(v.get("prompt").and_then(Value::as_str).unwrap_or(""))
+            .map_err(|e| (400, e))?;
+        let cut = v.get("cut").and_then(Value::as_bool).unwrap_or(false) && m.cuts;
+        Some(Switch { prompt, cut })
+    } else {
+        None
+    };
+    let extend = if act == "extend" {
+        let s = seconds_field(v, "seconds")
+            .map_err(|e| (400, e))?
+            .unwrap_or(10.0);
+        m.blocks_for(s)
+    } else {
+        0
+    };
+    shared
+        .with(id, |j| {
+            if j.stage.finished() {
+                return Err((409, format!("This video has already {}.", match j.stage {
+                    Stage::Done => "finished",
+                    Stage::Stopped => "stopped",
+                    _ => "failed",
+                })));
+            }
+            j.last_seen = Instant::now();
+            match act {
+                "stop" => {
+                    j.stop = Some("stopped from the page".into());
+                    if j.stage == Stage::Queued {
+                        j.stage = Stage::Stopped;
+                    }
+                    Ok(json!({"ok": true}))
+                }
+                "extend" => {
+                    let planned = j.blocks + j.extend_blocks;
+                    let add = extend.min(m.max_blocks.saturating_sub(planned));
+                    if add == 0 {
+                        return Err((400, format!(
+                            "This engine stops at {:.0} s of video.",
+                            m.seconds_of(m.max_blocks)
+                        )));
+                    }
+                    j.extend_blocks += add;
+                    Ok(json!({"ok": true, "blocks": planned + add, "seconds": m.seconds_of(planned + add)}))
+                }
+                _ => {
+                    let sw = switch.clone().expect("parsed above");
+                    if j.pending.len() >= MAX_PENDING {
+                        return Err((429, "Four switches are already waiting for the next blocks.".into()));
+                    }
+                    // The cut's prefixed prompt first: its first block needs it.
+                    if sw.cut {
+                        shared.text.request(&cut_text(m.variant.cut_prefix(), &sw.prompt));
+                    }
+                    shared.text.request(&sw.prompt);
+                    j.pending.push_back(sw);
+                    Ok(json!({"ok": true, "pending": j.pending.len()}))
+                }
+            }
+        })
+        .unwrap_or_else(|| Err((404, "no such job".into())))
+}
+
 use std::io::Read as _;
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn model(v: Variant) -> Model {
+        Model::new(&Settings {
+            addr: String::new(),
+            variant: v,
+            weights: Weights::Synthetic,
+            quant: WeightQuant::default(),
+            width: None,
+            height: None,
+            max_seconds: 60.0,
+            ffn_chunk: usize::MAX,
+            gallery: None,
+            allow_origin: None,
+        })
+        .unwrap()
+    }
+
     /// The page decides "served by the engine" from this marker, which the
-    /// GET / handler fills in; if the placeholder drifted, the engine's own
-    /// page would offer browser mode and lose its engine.
+    /// GET / handler fills in.
     #[test]
     fn page_has_the_served_marker() {
         assert_eq!(
-            super::PAGE
-                .matches(r#"<meta name="longlive-served" content="">"#)
+            PAGE.matches(r#"<meta name="longlive-served" content="">"#)
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn one_prompt_or_a_story() {
+        let m = model(Variant::Longlive);
+        let j = parse_generate(&json!({"prompt": " a fox ", "seconds": 9, "seed": 3}), &m).unwrap();
+        // LongLive 1.0: 12 video frames a block at 16 fps.
+        assert_eq!(
+            j.shots,
+            vec![ShotReq {
+                prompt: "a fox".into(),
+                blocks: 12,
+                cut: false,
+                recall: None,
+            }]
+        );
+        assert_eq!(j.seed, 3);
+        // Wan 2.1 variants have no cuts: a story's shots are switches.
+        let j = parse_generate(
+            &json!({"shots": [{"prompt": "a"}, {"prompt": "b", "seconds": 3}]}),
+            &m,
+        )
+        .unwrap();
+        assert_eq!(
+            j.shots
+                .iter()
+                .map(|s| (s.blocks, s.cut))
+                .collect::<Vec<_>>(),
+            vec![(7, false), (4, false)]
+        );
+        let m2 = model(Variant::Longlive2);
+        let j = parse_generate(
+            &json!({"shots": [{"prompt": "a"}, {"prompt": "b"}, {"prompt": "c", "cut": false}, {"prompt": "d", "recall": 0}]}),
+            &m2,
+        )
+        .unwrap();
+        assert_eq!(
+            j.shots
+                .iter()
+                .map(|s| (s.cut, s.recall))
+                .collect::<Vec<_>>(),
+            vec![(false, None), (true, None), (false, None), (true, Some(0))]
+        );
+    }
+
+    #[test]
+    fn refusals() {
+        let m = model(Variant::Longlive);
+        assert!(parse_generate(&json!({"prompt": "  "}), &m).is_err());
+        assert!(
+            parse_generate(&json!({"prompt": "a", "seconds": 600}), &m)
+                .unwrap_err()
+                .contains("stops at")
+        );
+        assert!(parse_generate(&json!({"prompt": "a", "seconds": -1}), &m).is_err());
+        let two = |second: Value| json!({"shots": [{"prompt": "a"}, second]});
+        assert!(
+            parse_generate(&two(json!({"prompt": "b", "recall": 0})), &m)
+                .unwrap_err()
+                .contains("memory")
+        );
+        let m2 = model(Variant::Longlive2);
+        assert!(parse_generate(&two(json!({"prompt": "b", "recall": 0})), &m2).is_ok());
+        assert!(parse_generate(&two(json!({"prompt": "b", "recall": 1})), &m2).is_err());
+        assert!(
+            parse_generate(&two(json!({"prompt": "b", "recall": 0, "cut": false})), &m2)
+                .unwrap_err()
+                .contains("cut")
+        );
+        assert!(parse_generate(&json!({"shots": []}), &m).is_err());
+        assert!(parse_generate(&json!({"prompt": "x".repeat(MAX_PROMPT + 1)}), &m).is_err());
+    }
+
+    #[test]
+    fn text_cache_waits_for_its_thread() {
+        let c = Arc::new(TextCache::new());
+        let (tx, rx) = mpsc::channel::<String>();
+        *c.tx.lock().unwrap() = Some(tx);
+        let c2 = c.clone();
+        let h = std::thread::spawn(move || {
+            for t in rx {
+                c2.put(t.clone(), Ok(Arc::new(vec![t.len() as f32])));
+            }
+        });
+        assert!(!c.ready("abc"));
+        assert_eq!(*c.wait("abc").unwrap(), vec![3.0]);
+        assert!(c.ready("abc"));
+        *c.tx.lock().unwrap() = None;
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn frames_come_in_bounded_bundles() {
+        let mut j = Job {
+            id: 1,
+            seed: 0,
+            shots: vec![],
+            stage: Stage::Streaming,
+            blocks: 1,
+            blocks_done: 0,
+            denoise: vec![],
+            decode: vec![],
+            encode_s: 0.0,
+            started: None,
+            first_frame_s: None,
+            total_s: 0.0,
+            width: 1,
+            height: 1,
+            frames: (0..100u8).map(|i| vec![i; i as usize + 1]).collect(),
+            bytes: 0,
+            events: vec![],
+            pending: VecDeque::new(),
+            extend_blocks: 0,
+            stop: None,
+            last_seen: Instant::now(),
+            error: None,
+            prompt_now: String::new(),
+        };
+        let b = frames_bundle(&j, 90);
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 91);
+        assert_eq!(
+            u32::from_le_bytes(frames_bundle(&j, 0)[..4].try_into().unwrap()),
+            FRAMES_PER_FETCH as u32
+        );
+        j.frames.clear();
+        assert_eq!(frames_bundle(&j, 5), 0u32.to_le_bytes());
     }
 }

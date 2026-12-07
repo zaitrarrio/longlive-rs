@@ -1,0 +1,32 @@
+new binary ok
+ll2 engine ready after 18 s
+{"backend":"cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)","base":"Wan2.2-TI2V-5B","block_frames":32,"cuts":true,"error":null,"fps":24,"height":704,"label":"LongLive 2.0","load_s":14.919458768,"loading":"waiting for the GPU","loading_s":14.919424078,"max_seconds":120.0,"memory":true,"model":"LongLive 2.0 · Wan2.2-TI2V-5B","queued":0,"ready":true,"running":null,"switch":"condition","synthetic":false,"variant":"Longlive2","width":1280}
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+engine: loading the transformer onto the GPU (Wan2.2-TI2V-5B) (0.3s)
+engine: loading the TAEHV decoder (14.9s)
+engine: waiting for the GPU (14.9s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 14.9s
+### ll2-live30-fix
+ll2-live30-fix: prompt at 12.05 s (frame 93) -> 200 {'ok': True, 'pending': 1}
+ll2-live30-fix: prompt at 20.09 s (frame 221) -> 200 {'ok': True, 'pending': 1}
+== ll2-live30-fix: stage done 
+   blocks 23 / 23, frames 733 (30.5 s of video), total 57.9 s wall
+   encode 4.20 s, first frame 5.83 s after the job started (POST to first frame fetched 6.03 s)
+   per block: denoise 2.163 s, decode 0.158 s; steady 2.390 s = 13.4 fps generated vs 24 played; whole job 12.7 fps
+   event start   block   0 frame     0  A red fox trots through fresh snow in a birch forest at dawn, its brea
+   event cut     block   6 frame   189  A cosy wooden cabin interior at night, a fire crackling in a stone fir
+   event switch  block   9 frame   285  A cosy wooden cabin interior at night, a red fox curled up asleep in f
+   switch posted at 12.05 s (frame 93), first new frame 189 fetchable at 19.49 s: 7.44 s later
+   switch posted at 20.09 s (frame 221), first new frame 285 fetchable at 26.53 s: 6.44 s later
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+engine: loading the transformer onto the GPU (Wan2.2-TI2V-5B) (0.3s)
+engine: loading the TAEHV decoder (14.9s)
+engine: waiting for the GPU (14.9s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 14.9s
+
