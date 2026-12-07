@@ -106,7 +106,21 @@ State and invariants only; the reasoning is in `docs/design.md`.
   and `M` (the first block of the best-matching earlier shot by location 2
   / shared character 1, ties to the latest; the first shot's last block
   when shot 0 wins; else the latest block). Anchors are latents (~5 MB a
-  block at 704p), never K/V (~2.6 GB a block).
+  block at 704p), never K/V (~2.6 GB a block). This prefill's positions
+  (consecutive) and contexts (every earlier block) are not the release's.
+- Agentic LongLive's memory chain (`memory_chain.rs`, Window cache, no
+  CFG) is the release's at the K/V level: `CausalRollout::write_block`
+  (one clean forward at RoPE `position`, attending to context `KvBlock`s
+  that keep their write positions; leaves scratch, so `load_blocks` must
+  follow) and `load_blocks(blocks, video_start)` (cache emptied, blocks
+  numbered from frame 0 in order, the next block at `video_start` with
+  gap φ and pinned whatever its `scene_cut`); `MemoryChain::build` (G at
+  0, a new M one block after the newest lower-watermark M, attending to G
+  + its two newest, keep 4, restart on a new G or a clock past 1024 within
+  the next shot) and `start_shot(route)` (`Continue` [G, M…], `NewPlace`
+  [G], `Recall(i)` [G, bank[i] rewritten at F after G], `NewG`). It keeps
+  K/V, as the release does. Held to `make_agentic_memory_fixture.py`
+  (`tests/agentic_memory.rs`, ~3e-7); change it only with that test green.
 - LongLive-Plug (`longlive plug`): a dense Wan DiT (Wan2.1-14B, Wan2.2-TI2V-
   5B; Wan2.1-1.3B has no published adapters) with `W += 1.0·ΔW_few +
   0.5·ΔW_cfg`, ΔW = (alpha / r)·B·A, UniPC 4 steps at shift 5 after a shift-1 scheduler, guidance 1. The merge

@@ -290,6 +290,47 @@ pub struct KvCache<B: Backend> {
     rel_ranks: Vec<Option<usize>>,
 }
 
+/// One block's keys and values in every layer, `[heads, frames · tpf,
+/// head_dim]` each, keys rotated at the frame they were written at:
+/// Agentic LongLive's memory block (`_Engine.write_block` returns one,
+/// `load_blocks` puts them in the cache).
+pub struct KvBlock<B: Backend> {
+    k: Vec<B::Buf>,
+    v: Vec<B::Buf>,
+    frames: usize,
+    tpf: usize,
+    heads: usize,
+    head_dim: usize,
+    /// The temporal RoPE position of its first frame.
+    position: usize,
+}
+
+impl<B: Backend> KvBlock<B> {
+    /// Latent frames held.
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// The RoPE frame the block was written at.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn layers(&self) -> usize {
+        self.k.len()
+    }
+
+    /// Layer `li`'s keys, `[heads, frames · tpf, head_dim]`.
+    pub fn k(&self, li: usize) -> &B::Buf {
+        &self.k[li]
+    }
+
+    /// Layer `li`'s values, `[heads, frames · tpf, head_dim]`.
+    pub fn v(&self, li: usize) -> &B::Buf {
+        &self.v[li]
+    }
+}
+
 /// A pinned shot sink: frames `start .. start + len`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Pin {
@@ -448,6 +489,139 @@ impl<B: Backend> KvCache<B> {
         self.block_slot = 0;
         self.ema_ready = false;
         self.rel_ranks = vec![None; self.cap];
+    }
+
+    /// Agentic LongLive's `load_blocks` on the ring: empty the cache, then
+    /// block `j`'s K/V into the slots after the blocks before it, as frames
+    /// numbered from 0 in that order (the release's buffer order, which is
+    /// also its eviction order: the first `sink_frames` are the global
+    /// sink, the rest leave oldest first). The keys keep the RoPE they were
+    /// written with.
+    pub fn load_blocks(&mut self, be: &B, blocks: &[&KvBlock<B>]) -> Result<()> {
+        self.check_blocks_op()?;
+        let total: usize = blocks.iter().map(|b| b.frames).sum();
+        if total > self.cap {
+            return Err(Error::Geometry(format!(
+                "{total} memory frames do not fit a {}-frame cache",
+                self.cap
+            )));
+        }
+        for (j, b) in blocks.iter().enumerate() {
+            if (b.layers(), b.heads, b.head_dim, b.tpf)
+                != (self.k.len(), self.heads, self.head_dim, self.tpf)
+            {
+                return Err(Error::Geometry(format!(
+                    "memory block {j} is {} layers × {} heads × {} channels at {} tokens per frame, the cache {} × {} × {} at {}",
+                    b.layers(),
+                    b.heads,
+                    b.head_dim,
+                    b.tpf,
+                    self.k.len(),
+                    self.heads,
+                    self.head_dim,
+                    self.tpf
+                )));
+            }
+        }
+        self.reset();
+        let (tpf, stride) = (self.tpf, self.cap * self.tpf);
+        let mut at = 0;
+        for b in blocks {
+            let rows = b.frames * tpf;
+            for li in 0..self.k.len() {
+                for (src, dst) in [(&b.k[li], &self.k[li]), (&b.v[li], &self.v[li])] {
+                    be.kv_store(
+                        src,
+                        rows,
+                        0,
+                        rows,
+                        self.heads,
+                        self.head_dim,
+                        dst,
+                        at * tpf,
+                        stride,
+                        self.half,
+                    );
+                }
+            }
+            for f in at..at + b.frames {
+                self.slot_frame[f] = Some(f);
+            }
+            at += b.frames;
+        }
+        Ok(())
+    }
+
+    /// The K/V of cached frames `start .. start + frames` (one run of
+    /// slots) as a block written at RoPE frame `position`.
+    pub fn read_block(
+        &self,
+        be: &B,
+        start: usize,
+        frames: usize,
+        position: usize,
+    ) -> Result<KvBlock<B>> {
+        self.check_blocks_op()?;
+        if self.half {
+            return Err(Error::Geometry(
+                "memory blocks are read from an f32 cache (half_kv off)".into(),
+            ));
+        }
+        let runs = self.runs_for(start, frames, false);
+        let [run] = runs[..] else {
+            return Err(Error::Geometry(format!(
+                "frames {start}..{} are not one run of cache slots",
+                start + frames
+            )));
+        };
+        if run.frames != frames {
+            return Err(Error::Geometry(format!(
+                "frames {start}..{} are not all cached",
+                start + frames
+            )));
+        }
+        let (tpf, hd, heads) = (self.tpf, self.head_dim, self.heads);
+        let rows = frames * tpf;
+        let read = |bufs: &[B::Buf]| -> Vec<B::Buf> {
+            bufs.iter()
+                .map(|src| {
+                    let dst = be.alloc(heads * rows * hd);
+                    be.kv_store(
+                        src,
+                        self.cap * tpf,
+                        run.slot * tpf,
+                        rows,
+                        heads,
+                        hd,
+                        &dst,
+                        0,
+                        rows,
+                        false,
+                    );
+                    dst
+                })
+                .collect()
+        };
+        Ok(KvBlock {
+            k: read(&self.k),
+            v: read(&self.v),
+            frames,
+            tpf,
+            heads,
+            head_dim: hd,
+            position,
+        })
+    }
+
+    /// Memory blocks hold keys rotated at absolute frames: the window
+    /// policy only.
+    fn check_blocks_op(&self) -> Result<()> {
+        if self.memory != Memory::Window {
+            return Err(Error::Geometry(
+                "memory blocks need the window cache (keys rotated before they are stored)".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Latent frames currently cached, sorted.
@@ -823,6 +997,13 @@ pub struct CausalRollout<'a, B: Backend> {
     image: Option<B::Buf>,
     /// The last `cap` clean latent frames, `[C, h, w]` each, for a recache.
     history: Vec<(usize, B::Buf)>,
+    /// [`Self::load_blocks`] put memory in the cache: the next block starts
+    /// a shot (the RoPE gap φ and its pinned first chunk) whatever its
+    /// `scene_cut`, as the release's `generate` does after a load.
+    memory_shot: bool,
+    /// [`Self::write_block`] left memory scratch in the cache: no block
+    /// runs before [`Self::load_blocks`] (or [`Self::prefill`]).
+    memory_scratch: bool,
     /// Latent `(height, width)`.
     pub latent_hw: (usize, usize),
 }
@@ -921,6 +1102,8 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
             rope_offset: 0.0,
             image: None,
             history: Vec::new(),
+            memory_shot: false,
+            memory_scratch: false,
             latent_hw,
             cfg,
         })
@@ -1085,10 +1268,17 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
     pub fn next_block_with(&mut self, be: &B, input: &BlockInput<'_, B>) -> Result<&B::Buf> {
         let c = &self.dit.cfg;
         let (lh, lw) = self.latent_hw;
+        if self.memory_scratch {
+            return Err(Error::Geometry(
+                "write_block left memory scratch in the cache: load_blocks before the next block"
+                    .into(),
+            ));
+        }
         let nf = self.next_block_frames();
         let start = self.next_frame;
         let n = c.in_channels * nf * lh * lw;
-        let scene_cut = input.scene_cut && self.blocks_done > 0;
+        let scene_cut = (input.scene_cut || self.memory_shot) && self.blocks_done > 0;
+        self.memory_shot = false;
         if scene_cut && self.cfg.shot_rope_offset != 0.0 {
             self.shot += 1;
             self.rope_offset += self.cfg.shot_rope_offset as f64;
@@ -1217,6 +1407,12 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
     /// `scene_cut` to add the shot gap φ and pin its first chunk, as the
     /// release does after a prefill. The first memory block falls in the
     /// global sink when `sink_frames ≤ block_frames`.
+    ///
+    /// This is the anchor memory's approximation of the release (blocks at
+    /// consecutive positions, each attending to every block before it); the
+    /// release's own chain, positions and contexts is
+    /// [`crate::memory_chain::MemoryChain`] over [`Self::write_block`] /
+    /// [`Self::load_blocks`].
     pub fn prefill(
         &mut self,
         be: &B,
@@ -1245,6 +1441,8 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
         }
         self.rope_offset = 0.0;
         self.history.clear();
+        self.memory_scratch = false;
+        self.memory_shot = false;
         for (j, (latent, prompt)) in blocks.iter().enumerate() {
             if latent.len() != n {
                 return Err(Error::Geometry(format!(
@@ -1288,6 +1486,112 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
         self.next_frame = blocks.len() * f;
         // A prefilled cache counts as a started video: the next block may cut.
         self.blocks_done = self.blocks_done.max(1);
+        Ok(())
+    }
+
+    /// Memory blocks need the window cache and one forward per block.
+    fn check_memory_blocks(&self) -> Result<()> {
+        if self.cfg.memory != Memory::Window {
+            return Err(Error::Geometry(
+                "memory blocks need the window cache (LongLive 2.0)".into(),
+            ));
+        }
+        if self.neg.is_some() {
+            return Err(Error::Geometry(
+                "memory blocks run without CFG (Agentic LongLive's LongLive 2.0, guidance 1)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Agentic LongLive's `_Engine.write_block`: one clean forward (t = 0,
+    /// RoPE offset 0) of the memory block `latent` (`[C, block_frames, h,
+    /// w]`, normalised) under `prompt` at temporal position `position`,
+    /// attending to the `context` blocks (which keep the positions they were
+    /// written at), returning its K/V. The cache is used as scratch (reset,
+    /// then the context and the block): [`Self::load_blocks`] must follow
+    /// before the next block. The context and the block must fit the cache.
+    pub fn write_block(
+        &mut self,
+        be: &B,
+        latent: &[f32],
+        prompt: &Prompt<B>,
+        position: usize,
+        context: &[&KvBlock<B>],
+    ) -> Result<KvBlock<B>> {
+        self.check_memory_blocks()?;
+        let c = &self.dit.cfg;
+        let (lh, lw) = self.latent_hw;
+        let f = self.cfg.block_frames;
+        let n = c.in_channels * f * lh * lw;
+        if latent.len() != n {
+            return Err(Error::Geometry(format!(
+                "memory block has {} values, expected {n}",
+                latent.len()
+            )));
+        }
+        let ctx: usize = context.iter().map(|b| b.frames()).sum();
+        if ctx + f > self.cfg.cap_frames {
+            return Err(Error::Geometry(format!(
+                "a memory context of {ctx} frames and a {f}-frame block do not fit a {}-frame cache",
+                self.cfg.cap_frames
+            )));
+        }
+        self.memory_scratch = true;
+        self.memory_shot = false;
+        self.cache.load_blocks(be, context)?;
+        // The block takes the slots after the context; its RoPE is its own
+        // position, not its slot.
+        self.cache.begin_block(be, ctx, f)?;
+        let rope = rope_table_at(c, (f, lh / c.patch, lw / c.patch), position as f64);
+        let (cos, sin) = (be.upload_table(&rope.cos), be.upload_table(&rope.sin));
+        be.write(&self.x, latent);
+        self.workspace(be, f);
+        let ws = &self.ws[&f];
+        self.dit.forward_causal(
+            be,
+            ws,
+            &self.x,
+            &self.clean_mods,
+            prompt,
+            &self.v,
+            (&cos, &sin),
+            &self.cache,
+        );
+        self.cache.read_block(be, ctx, f, position)
+    }
+
+    /// Agentic LongLive's `_Engine.load_blocks`: the cache emptied and
+    /// `blocks` put in, in order; generation continues at latent frame
+    /// `video_start` (the release's reference clock, `global_end_index =
+    /// video_start · seq`). The next block starts a shot after the memory as
+    /// the release's `generate` does: the RoPE gap φ
+    /// (`shot_rope_offset`, the offset restarting from 0) and its first chunk
+    /// pinned as the shot sink, whatever its `scene_cut`; its text carries
+    /// [`crate::script::SCENE_CUT_PREFIX`] from the second shot on (the
+    /// caller's prompt). No blocks: a fresh start at `video_start` (0 in the
+    /// release) with no gap. Video K/V of earlier shots are gone.
+    pub fn load_blocks(
+        &mut self,
+        be: &B,
+        blocks: &[&KvBlock<B>],
+        video_start: usize,
+    ) -> Result<()> {
+        self.check_memory_blocks()?;
+        let total: usize = blocks.iter().map(|b| b.frames()).sum();
+        if video_start < total {
+            return Err(Error::Geometry(format!(
+                "{total} memory frames cannot precede a video starting at frame {video_start}"
+            )));
+        }
+        self.cache.load_blocks(be, blocks)?;
+        self.memory_scratch = false;
+        self.history.clear();
+        self.rope_offset = 0.0;
+        self.next_frame = video_start;
+        self.memory_shot = !blocks.is_empty();
+        self.blocks_done = usize::from(!blocks.is_empty());
         Ok(())
     }
 

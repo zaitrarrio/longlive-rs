@@ -1453,7 +1453,7 @@ fn causal_longlive<B: Backend>(p: &mut Pair<'_, B>) {
     // full block and a remembered one. Both backends get the CPU's memory
     // latents, so only the prefill path differs.
     let mut g = CausalRollout::new(be, &gd, v2.clone(), (4, 6), 7, 21).unwrap();
-    let mut c = CausalRollout::new(cpu, &cd, v2, (4, 6), 7, 21).unwrap();
+    let mut c = CausalRollout::new(cpu, &cd, v2.clone(), (4, 6), 7, 21).unwrap();
     let (mut gl, mut cl): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let mut kept: Vec<(Vec<f32>, usize)> = Vec::new();
     // (prompt, memory blocks as indices into `kept`, scene cut)
@@ -1509,6 +1509,113 @@ fn causal_longlive<B: Backend>(p: &mut Pair<'_, B>) {
     }
     p.record(
         "tiny LongLive 2.0 rollout with anchor-memory prefills (latent)",
+        gl,
+        cl,
+    );
+    memory_chain(p, &gd, &cd, &gp, &cp, v2);
+}
+
+/// Agentic LongLive's memory chain (`memory_chain`): K/V blocks written
+/// with `write_block`, read back out of the cache and loaded into it for
+/// four shots (`[G, M0]`, `[G, M0, M1]`, a recall `[G, M0']`, a new place
+/// `[G]`), two blocks each; GPU latents vs the CPU's.
+fn memory_chain<B: Backend>(
+    p: &mut Pair<'_, B>,
+    gd: &WanDit<B>,
+    cd: &WanDit<Cpu>,
+    gp: &[crate::dit::Prompt<B>],
+    cp: &[crate::dit::Prompt<Cpu>],
+    v2: crate::causal::CausalConfig,
+) {
+    use crate::causal::{BlockInput, CausalConfig, CausalRollout};
+    use crate::memory_chain::{MemoryChain, MemoryPicture, ROPE_FRAMES, ShotRoute};
+    use std::sync::Arc;
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = &cd.cfg;
+    let ccfg = CausalConfig {
+        cap_frames: 8,
+        independent_first_frame: false,
+        ..v2
+    };
+    let mut rng = Rng::new(9);
+    let latents: Vec<Arc<[f32]>> = (0..4)
+        .map(|_| rng.normal(cfg.in_channels * 2 * 4 * 6).into())
+        .collect();
+    fn pictures<X: Backend>(
+        latents: &[Arc<[f32]>],
+        dit: &WanDit<X>,
+        be: &X,
+        texts: &[Vec<f32>],
+    ) -> Vec<MemoryPicture<X>> {
+        latents
+            .iter()
+            .enumerate()
+            .map(|(i, l)| MemoryPicture {
+                key: format!("pic{i}"),
+                watermark: i as i64 - 1,
+                latent: l.clone(),
+                prompt: Arc::new(dit.prepare_prompt(be, &texts[i % texts.len()])),
+            })
+            .collect()
+    }
+    let mut trng = Rng::new(10);
+    let texts: Vec<Vec<f32>> = (0..2)
+        .map(|_| trng.normal(cfg.text_len * cfg.text_dim))
+        .collect();
+    let (gpics, cpics) = (
+        pictures(&latents, gd, be, &texts),
+        pictures(&latents, cd, cpu, &texts),
+    );
+    let mut g = CausalRollout::new(be, gd, ccfg.clone(), (4, 6), 7, 23).unwrap();
+    let mut c = CausalRollout::new(cpu, cd, ccfg, (4, 6), 7, 23).unwrap();
+    let (mut gch, mut cch) = (
+        MemoryChain::<B>::new(2, ROPE_FRAMES),
+        MemoryChain::<Cpu>::new(2, ROPE_FRAMES),
+    );
+    let (mut gl, mut cl) = (Vec::new(), Vec::new());
+    // (route, Ms as picture indices; picture 0 is G)
+    let plan = [
+        (ShotRoute::Continue, vec![1]),
+        (ShotRoute::Continue, vec![1, 2]),
+        (ShotRoute::Recall(0), vec![2, 3]),
+        (ShotRoute::NewPlace, vec![3]),
+    ];
+    for (shot, (route, ms)) in plan.into_iter().enumerate() {
+        let gms: Vec<_> = ms.iter().map(|&i| gpics[i].clone()).collect();
+        let cms: Vec<_> = ms.iter().map(|&i| cpics[i].clone()).collect();
+        gch.start_shot(be, &mut g, route, Some(&gpics[0]), &gms, 6)
+            .unwrap();
+        cch.start_shot(cpu, &mut c, route, Some(&cpics[0]), &cms, 6)
+            .unwrap();
+        let n = cfg.in_channels * 2 * 4 * 6;
+        for b in 0..2 {
+            let pi = if b == 0 && shot > 0 { 1 } else { 0 };
+            let x = g
+                .next_block_with(
+                    be,
+                    &BlockInput {
+                        prompt: &gp[pi],
+                        negative: None,
+                        scene_cut: false,
+                    },
+                )
+                .unwrap();
+            gl.extend(&be.download(x)[..n]);
+            let x = c
+                .next_block_with(
+                    cpu,
+                    &BlockInput {
+                        prompt: &cp[pi],
+                        negative: None,
+                        scene_cut: false,
+                    },
+                )
+                .unwrap();
+            cl.extend(&cpu.download(x)[..n]);
+        }
+    }
+    p.record(
+        "tiny LongLive 2.0 rollout from a K/V memory chain (latent)",
         gl,
         cl,
     );
