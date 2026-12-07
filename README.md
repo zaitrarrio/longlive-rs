@@ -36,8 +36,9 @@ and [MovieBench](https://github.com/showlab/MovieBench):
 **Status.** Every cache policy is held to a PyTorch transcription of
 LongLive's cache at ~3e-7, UniPC to the release's scheduler, the Plug merge
 to Plug's own script, and every LongLive rollout runs GPU-vs-CPU in `longlive
-check` (83 / 83 on the CPU, lavapipe, and an RTX PRO 6000 Server Edition
-with CUDA and WebGPU). On that card with the real weights
+check` (101 / 101 on the CPU and lavapipe; 83 / 83, before the Wan 2.2 VAE
+encoder's cases, on an RTX PRO 6000 Server Edition with CUDA and WebGPU).
+On that card with the real weights
 (`docs/runs/2026-12-06-runpod-pro6000-real-weights`), LongLive 1.0
 streams 832×480 at 20.8 fps (first frames in 0.38 s) and LongLive 2.0
 streams 1280×704 at 13.1 fps, decode included; multi-shot stories, anchor
@@ -115,7 +116,15 @@ Every block is 8 latent frames, the first one included (the release's T2V
 `inference.yaml`). Each shot after the first is a cut: "The scene
 transitions. " before its first block, a pinned shot sink and the RoPE gap
 of 8 frames. I2V: encode
-the image with `scripts/encode_image_wan22.py` and pass `--image-latent`.
+the image on the device and pass `--image-latent`:
+
+```bash
+./target/release/longlive encode-image picture.png --vae wan22/vae --out picture.safetensors
+```
+
+(the Wan 2.2 VAE encoder, matched to diffusers; `scripts/encode_image_wan22.py`
+is no longer needed). `--memory-block` writes an Agentic LongLive memory
+block instead (the picture fitted to the canvas, held for one 8-latent block).
 `--guidance S --negative-prompt …` turns on CFG.
 
 ### Stories and memory

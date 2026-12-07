@@ -18,6 +18,7 @@ use longlive_model::{
 };
 use std::path::{Path, PathBuf};
 
+mod encode_image;
 mod gallery;
 mod long;
 mod plug;
@@ -267,6 +268,10 @@ enum Cmd {
     /// LongLive-Plug: few-step + CFG adapters merged into a dense Wan DiT
     /// (Wan2.1-14B or Wan2.2-TI2V-5B families), 4 UniPC steps.
     Plug(Box<plug::PlugArgs>),
+    /// A picture as a Wan 2.2 VAE latent on the device: LongLive 2.0's I2V
+    /// `--image-latent`, or (`--memory-block`) an Agentic LongLive memory
+    /// block.
+    EncodeImage(Box<encode_image::EncodeImageArgs>),
     /// RunPod serverless worker: take jobs (`{"args": [...], "uploads": {...}}`),
     /// run `longlive <args>` for each, PUT the named outputs, post the result.
     Worker {
@@ -559,6 +564,7 @@ fn main() -> Result<()> {
         }
         Cmd::Plug(args) => with_backend!(args.backend, |be| plug::run(&be, &args))?,
         Cmd::Long(args) => with_backend!(args.backend, |be| long::run(&be, &args))?,
+        Cmd::EncodeImage(args) => with_backend!(args.backend, |be| encode_image::run(&be, &args))?,
         Cmd::Worker {
             test_input,
             work_dir,

@@ -1,5 +1,9 @@
 """Encode an image as LongLive 2.0's I2V conditioning latent.
 
+Superseded by `longlive encode-image IMAGE --vae VAE_DIR --out OUT.safetensors`
+(the same latent, computed on the device without Python); kept as the
+reference the Rust encoder was written against.
+
     pip install torch diffusers safetensors pillow
     python3 -I scripts/encode_image_wan22.py IMAGE VAE_DIR OUT.safetensors [--width 1280 --height 704]
 
