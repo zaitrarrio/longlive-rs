@@ -2,7 +2,8 @@
 
 RunPod EU-RO-1, two pods, one after the other, on the EU weights volume (`fv-weights-h3-ltx-500`):
 - round A: `cmd1.log` … `cmd3.log`, `boot.log`;
-- round B: `cmd4.log`, `boot2.log`, run after the memory redesign below.
+- round B: `cmd4.log`, `boot2.log`, run after the memory redesign below;
+- round C: `cmd5.log`, `boot3.log`, a story whose cut leaves the scene and comes back.
 
 The logs have their URLs stripped. Each pod terminated itself after its last command.
 
@@ -69,7 +70,15 @@ Round B (`cmd4.log`) ran the same seeded story twice through the new engine: `ll
 - **The tram shot ghosts into the kitchen in both runs, with no memory at all in the plain one.** Round A's ghosting was therefore not caused by memory. The kitchen → tram cut does not take on this seed with or without it. This is like round 2's MovieBench office → exterior cuts (`2026-12-06-runpod-pro6000-round2`), while fox → cabin takes.
 - The return to the kitchen is clean in both runs, with or without recall. On this story, recall changes the sample but adds nothing visible, because the cache never left the kitchen.
 
-What remains open: a story whose cut does take and then comes back, to show what recall is for.
+Round C (`cmd5.log`) ran the page's "Forest and back" preset twice with seed 7, once plain and once with shot 3 recalling shot 1 (memory event `[0]`):
+- shot 1, 6 s: the fox in the snowy birch forest;
+- shot 2, 5 s: a cut to the cabin interior;
+- shot 3, 5 s: a cut back to the forest.
+
+`forest-recall-vs-plain.jpg` shows frames 0 / 120 / 170 / 250 / 290 / 330 / 410, plain on top.
+- The cabin cut only half takes inside the story: a fireplace and log wall standing in the snow. The same prompt cut to a clean interior in `ll2-live30`, where it came after 9 s of forest instead of 6.5 s.
+- Both runs return to the forest, because the prompt alone brings it back.
+- **With recall, the fox comes back framed like the opening shot: close and walking toward the camera.** Without recall it is a smaller fox, further away. Recall carries the earlier shot's look, as it should. On one seed, that is the whole evidence.
 
 The redesign stands on cost and clarity, not on this clip:
 - The old automatic refill could only bring back the latest block, which is already in the cache.

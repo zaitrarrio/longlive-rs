@@ -1,0 +1,40 @@
+name, driver_version, power.limit [W], clocks.max.sm [MHz], memory.total [MiB]
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 2430 MHz, 97887 MiB
+ll1-live60.json
+ll1-stop.json
+ll1-story.json
+ll2-forest-plain.json
+ll2-forest-recall.json
+ll2-live30-fix.json
+ll2-live30.json
+ll2-story-memory.json
+ll2-story-plain.json
+ll2-story-recall.json
+engine ready after 19 s
+{"backend":"cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)","base":"Wan2.2-TI2V-5B","block_frames":32,"cuts":true,"error":null,"fps":24,"height":704,"label":"LongLive 2.0","load_s":14.665585227,"loading":"waiting for the GPU","loading_s":14.665543007,"max_seconds":120.0,"memory":true,"model":"LongLive 2.0 · Wan2.2-TI2V-5B","queued":0,"ready":true,"running":null,"switch":"condition","synthetic":false,"variant":"Longlive2","width":1280}
+### ll2-forest-recall
+== ll2-forest-recall: stage done 
+   blocks 13 / 13, frames 413 (17.2 s of video), total 33.0 s wall
+   encode 4.16 s, first frame 5.80 s after the job started (POST to first frame fetched 5.82 s)
+   per block: denoise 2.056 s, decode 0.141 s; steady 2.310 s = 13.9 fps generated vs 24 played; whole job 12.5 fps
+   event start   block   0 frame     0  A red fox trots through fresh snow in a birch forest at dawn, its brea
+   event cut     block   5 frame   157  A cosy wooden cabin interior at night, a fire crackling in a stone fir
+   event cut     block   9 frame   285  The red fox trots on through the snowy birch forest at dawn, low golde
+   event memory  block   9 frame   285  [0]
+### ll2-forest-plain
+== ll2-forest-plain: stage done 
+   blocks 13 / 13, frames 413 (17.2 s of video), total 29.9 s wall
+   encode 0.00 s, first frame 1.64 s after the job started (POST to first frame fetched 1.81 s)
+   per block: denoise 2.119 s, decode 0.160 s; steady 2.399 s = 13.3 fps generated vs 24 played; whole job 13.8 fps
+   event start   block   0 frame     0  A red fox trots through fresh snow in a birch forest at dawn, its brea
+   event cut     block   5 frame   157  A cosy wooden cabin interior at night, a fire crackling in a stone fir
+   event cut     block   9 frame   285  The red fox trots on through the snowy birch forest at dawn, low golde
+LongLive Studio: <url>
+engine: starting on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) (0.0s)
+engine: opening the text encoder (0.0s)
+engine: checking the checkpoint (0.3s)
+engine: loading the transformer onto the GPU (Wan2.2-TI2V-5B) (0.3s)
+engine: loading the TAEHV decoder (14.6s)
+engine: waiting for the GPU (14.7s)
+engine ready on cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) in 14.7s
+
