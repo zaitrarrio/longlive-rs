@@ -111,7 +111,8 @@ pub enum TextDevice {
     /// `LONGLIVE_TEXT_RESERVE_GB` (16) for its activations; else the CPU.
     Auto,
     Cpu,
-    /// The serving GPU (CUDA or WebGPU); an error if it fails.
+    /// The CUDA GPU; an error if it fails (WebGPU and the CPU backend
+    /// encode on the CPU).
     Gpu,
 }
 

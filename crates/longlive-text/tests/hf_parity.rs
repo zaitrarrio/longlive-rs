@@ -95,14 +95,3 @@ where
 fn device_umt5_matches_host() {
     device_vs_host(longlive_cpu::Cpu, 1e-5);
 }
-
-/// The same on WebGPU (lavapipe in CI; skipped without an adapter). Its
-/// weights are f16: the fixture's f32 random weights round on upload, 6e-3
-/// over the two layers on lavapipe.
-#[test]
-fn device_umt5_on_wgpu_matches_host() {
-    match longlive_wgpu::Wgpu::new() {
-        Ok(be) => device_vs_host(be, 1e-2),
-        Err(e) => eprintln!("skipping: {e}"),
-    }
-}

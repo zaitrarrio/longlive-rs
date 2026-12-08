@@ -206,9 +206,10 @@ State and invariants only; the reasoning is in `docs/design.md`.
   embedding table, norms, relative-bias attention and residual stay on the
   host) when CUDA has the encoder + `LONGLIVE_TEXT_RESERVE_GB` (16) free
   after the DiT, else the CPU; an upload error or panic falls back; `gpu`
-  insists (CUDA or WebGPU), `cpu` never. `/api/info` has `text_device`.
-  Held to the host encoder on the CPU backend (exact) and lavapipe (6e-3,
-  f16 weights) in `longlive-text/tests/hf_parity.rs`. A production cut
+  insists (CUDA only: WebGPU encodes on the CPU, no WebGPU parity is
+  kept for it), `cpu` never. `/api/info` has `text_device`. Held to the
+  host encoder on the CPU backend (exact) in
+  `longlive-text/tests/hf_parity.rs`. A production cut
   encodes two prompts (cut-prefixed and plain): on the CPU ~20 s each for
   studio prompts, which held the 2026-12-07 production to 0.14× real time. A job the page has
   not polled for 60 s stops; finished jobs' JPEGs are evicted over 3 GB.

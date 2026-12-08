@@ -346,6 +346,7 @@ fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextO
     use serve::TextDevice;
     // `auto` never stops the engine: an error or a panic in the upload
     // (out of memory) leaves the prompts on the CPU.
+    #[cfg(feature = "cuda")]
     fn guarded(
         be_open: impl FnOnce() -> Result<longlive_text::PromptEncoder>,
         forced: bool,
@@ -407,21 +408,13 @@ fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextO
         }
         #[cfg(not(feature = "cuda"))]
         (BackendKind::Cuda, _) => None,
-        (BackendKind::Wgpu, TextDevice::Auto) => None,
-        (BackendKind::Wgpu, TextDevice::Gpu) => Some(Box::new(move |tok, te| {
-            guarded(
-                || {
-                    let be = longlive_wgpu::Wgpu::new().map_err(|e| anyhow::anyhow!("{e}"))?;
-                    Ok(longlive_text::PromptEncoder::open_on(
-                        tok,
-                        te,
-                        longlive_text::Umt5Config::xxl(),
-                        be,
-                    )?)
-                },
-                true,
-            )
-        })),
+        // GPU prompt encoding is CUDA's: WebGPU keeps UMT5 on the CPU.
+        (BackendKind::Wgpu, dev) => {
+            if dev == TextDevice::Gpu {
+                eprintln!("engine: --text-device gpu runs on CUDA only: the CPU encodes");
+            }
+            None
+        }
     }
 }
 

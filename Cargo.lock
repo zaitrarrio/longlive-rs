@@ -1058,7 +1058,6 @@ dependencies = [
  "half",
  "longlive-core",
  "longlive-cpu",
- "longlive-wgpu",
  "rayon",
  "safetensors",
  "tokenizers",
