@@ -206,6 +206,8 @@ pub fn run_all<B: Backend>(be: &B, tol: f32) -> Vec<CheckResult> {
     blockfp_model(&mut p, WeightQuant::nvfp4(false, Fp4Recipe::H3));
     blockfp_model(&mut p, WeightQuant::nvfp4(true, Fp4Recipe::H3));
     nvfp4_release(&mut p);
+    attn8_ops(&mut p);
+    attn8_models(&mut p);
     p.out
 }
 
@@ -2386,6 +2388,271 @@ fn model_vsa<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
         gl,
         cl,
     );
+}
+
+// ---------------------------------------------------------------- 8-bit attention
+
+/// [`rel`] with a per-element allowance taken off each difference first: the
+/// FP8 P·V cases pass the oracle's rounding-boundary slack.
+fn rel_slack(a: &[f32], b: &[f32], slack: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "output lengths differ");
+    let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())) + 1e-6;
+    let worst = a.iter().zip(b).zip(slack).fold(0f32, |m, ((x, y), s)| {
+        let d = (x - y).abs() - s;
+        if d.is_nan() { f32::INFINITY } else { m.max(d) }
+    });
+    worst / scale
+}
+
+/// `x` with `off` added on channel `c` of every row (rows of `d`): a channel
+/// offset the 8-bit recipes' means must take out.
+fn shift_channel(x: Vec<f32>, d: usize, c: usize, off: f32) -> Vec<f32> {
+    x.into_iter()
+        .enumerate()
+        .map(|(i, v)| if i % d == c { v + off } else { v })
+        .collect()
+}
+
+/// The 8-bit attention ops ([`longlive_core::attn8`]): INT8 Q·Kᵀ and FP8
+/// P·V, dense and over a K/V cache (strided and 16-bit where the backend
+/// reads one in place), against the CPU oracle. K and V carry a channel
+/// offset so the means matter. The inputs are bf16-representable (CUDA
+/// rounds uploads to bf16, and an E4M3 / INT8 code taken from an f32 value
+/// and from its bf16 rounding differ now and then), and the FP8 cases take
+/// the oracle's slack for P roundings within a few f32 ulps of an E4M3
+/// boundary, so a kernel's own `exp2` is not charged for a flip (h3-rs's
+/// checker). Where FP8 P·V does not run natively (CUDA before sm_89) the pv8
+/// call is held to the INT8-only oracle.
+fn attn8_ops<B: Backend>(p: &mut Pair<'_, B>) {
+    use longlive_core::attn8::{attention_pv8_reference_slack, pack_rows};
+    let (be, cpu) = (p.be, &Cpu);
+    let mut rng = Rng::new(88);
+    let slack_case = |p: &mut Pair<'_, B>,
+                      name: String,
+                      got: Vec<f32>,
+                      want: Vec<f32>,
+                      slack: Option<Vec<f32>>| {
+        let e = match &slack {
+            Some(s) => rel_slack(&got, &want, s),
+            None => rel(&got, &want),
+        };
+        p.out.push(CheckResult {
+            name,
+            rel_err: e,
+            ok: e <= p.tol,
+        });
+    };
+    // Dense: odd lengths, one query tile and several, d 16 / 64 / 128.
+    for &(heads, sq, sk, d) in &[
+        (2, 5, 5, 16),
+        (3, 70, 130, 64),
+        (2, 100, 13, 128),
+        (1, 33, 129, 128),
+        (2, 200, 200, 128),
+    ] {
+        let q = bf(rng.normal(heads * sq * d));
+        let k = bf(shift_channel(rng.normal(heads * sk * d), d, 1, 3.0));
+        let v = bf(shift_channel(rng.normal(heads * sk * d), d, 2, 2.0));
+        for pv8 in [false, true] {
+            let (gq, gk, gv, go) = (
+                be.upload(&q),
+                be.upload(&k),
+                be.upload(&v),
+                be.alloc(sq * heads * d),
+            );
+            be.attention_qk8(&gq, &gk, &gv, heads, sq, sk, d, pv8, &go);
+            let native = !pv8 || be.pv8_native(d);
+            let (want, slack) = if pv8 && native {
+                let (w, s) = attention_pv8_reference_slack(&q, &k, &v, heads, sq, sk, d);
+                (w, Some(s))
+            } else {
+                let (cq, ck, cv, co) = (
+                    cpu.upload(&q),
+                    cpu.upload(&k),
+                    cpu.upload(&v),
+                    cpu.alloc(sq * heads * d),
+                );
+                cpu.attention_qk8(&cq, &ck, &cv, heads, sq, sk, d, false, &co);
+                (cpu.download(&co), None)
+            };
+            let name = format!(
+                "attention {} h{heads} {sq}x{sk} d{d}{}",
+                if pv8 { "qk8+pv8" } else { "qk8" },
+                if native { "" } else { " (bf16 P·V here)" }
+            );
+            slack_case(p, name, be.download(&go), want, slack);
+        }
+    }
+    // K/V cache: two store runs, the valid prefix of a larger cache read in
+    // place where the backend can, f32 and 16-bit.
+    for &(heads, sq, valid, cap, d, half) in &[
+        (3, 70, 130, 200, 128, false),
+        (3, 70, 130, 200, 128, true),
+        (2, 33, 64, 96, 64, true),
+        (2, 40, 190, 190, 64, false),
+    ] {
+        let (strided, can_half) = be.kv_caps(d);
+        let half = half && can_half;
+        let cap = if strided { cap } else { valid };
+        let n = valid + 7;
+        let q = bf(rng.normal(heads * sq * d));
+        let k = bf(shift_channel(rng.normal(heads * n * d), d, 1, 3.0));
+        let v = bf(shift_channel(rng.normal(heads * n * d), d, 2, 2.0));
+        let a = valid / 3;
+        for pv8 in [false, true] {
+            let (gq, gk, gv, gkc, gvc, go) = (
+                be.upload(&q),
+                be.upload(&k),
+                be.upload(&v),
+                be.alloc_kv(heads * cap * d, half),
+                be.alloc_kv(heads * cap * d, half),
+                be.alloc(sq * heads * d),
+            );
+            for (src, dst) in [(&gk, &gkc), (&gv, &gvc)] {
+                be.kv_store(src, n, 3, a, heads, d, dst, 0, cap, half);
+                be.kv_store(src, n, 3 + a, valid - a, heads, d, dst, a, cap, half);
+            }
+            be.attention_kv_qk8(&gq, &gkc, &gvc, heads, sq, valid, cap, d, half, pv8, &go);
+            let (cq, ck, cv, ckc, cvc, co) = (
+                cpu.upload(&q),
+                cpu.upload(&k),
+                cpu.upload(&v),
+                cpu.alloc_kv(heads * cap * d, half),
+                cpu.alloc_kv(heads * cap * d, half),
+                cpu.alloc(sq * heads * d),
+            );
+            for (src, dst) in [(&ck, &ckc), (&cv, &cvc)] {
+                cpu.kv_store(src, n, 3, a, heads, d, dst, 0, cap, half);
+                cpu.kv_store(src, n, 3 + a, valid - a, heads, d, dst, a, cap, half);
+            }
+            let native = !pv8 || be.pv8_native(d);
+            let (want, slack) = if pv8 && native {
+                // The oracle over the cache's valid rows as the CPU holds them.
+                let pk = pack_rows(&cpu.download(&ckc), heads, valid, cap, d);
+                let pv = pack_rows(&cpu.download(&cvc), heads, valid, cap, d);
+                let (w, s) = attention_pv8_reference_slack(&q, &pk, &pv, heads, sq, valid, d);
+                (w, Some(s))
+            } else {
+                cpu.attention_kv_qk8(&cq, &ckc, &cvc, heads, sq, valid, cap, d, half, false, &co);
+                (cpu.download(&co), None)
+            };
+            let name = format!(
+                "kv cache {} h{heads} {sq}x{valid}/{cap} d{d}{}{}",
+                if pv8 { "qk8+pv8" } else { "qk8" },
+                if half { " f16" } else { "" },
+                if native { "" } else { " (bf16 P·V here)" }
+            );
+            slack_case(p, name, be.download(&go), want, slack);
+        }
+    }
+}
+
+/// The tiny graph at head_dim 64: the 8-bit tensor-core kernels' smallest
+/// head size, so the model-level cases below run them on CUDA.
+fn tiny_d64() -> WanConfig {
+    WanConfig {
+        head_dim: 64,
+        ..WanConfig::tiny()
+    }
+}
+
+/// The 8-bit recipes through the model: a dense tiny DiT (3 DMD steps), a
+/// rolling-cache rollout (four 2-frame blocks through a 5-frame cache, the
+/// cache 16-bit where the backend stores one) and a MemRoPE rollout (keys
+/// rotated into the scratch every forward), each with `qk8` and with `pv8`,
+/// GPU latents vs the CPU's. The roundings follow the cache as it fills and
+/// rolls (means and scales over the keys attended).
+fn attn8_models<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::causal::{CausalConfig, CausalRollout, Memory};
+    use longlive_core::attn8::Attn8;
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = tiny_d64();
+    let src = Synthetic { seed: 3 };
+    let embeds = Rng::new(5).normal(cfg.text_len * cfg.text_dim);
+    for a8 in [Attn8::Qk8, Attn8::Pv8] {
+        let tag = match a8 {
+            Attn8::Pv8 if !be.pv8_native(cfg.head_dim) => "qk8+pv8 (bf16 P·V here)",
+            Attn8::Pv8 => "qk8+pv8",
+            _ => "qk8",
+        };
+        let mut gd = WanDit::load(be, cfg.clone(), &src).unwrap();
+        let mut cd = WanDit::load(cpu, cfg.clone(), &src).unwrap();
+        gd.set_attn8(a8);
+        // The CPU runs the recipe the device runs.
+        cd.set_attn8(if be.pv8_native(cfg.head_dim) {
+            a8
+        } else {
+            Attn8::Qk8
+        });
+        // Dense DiT.
+        let opt = Options {
+            geometry: Geometry {
+                width: 64,
+                height: 32,
+                frames: 9,
+            },
+            seed: 11,
+            ffn_chunk: 7,
+            tae_chunk: 2,
+            attention: Some(crate::dit::Attention::Dense),
+        };
+        let (gp, cp) = (
+            Pipeline {
+                dit: gd,
+                tae: None,
+                schedule: DmdSchedule::fastwan_1_3b(),
+            },
+            Pipeline {
+                dit: cd,
+                tae: None,
+                schedule: DmdSchedule::fastwan_1_3b(),
+            },
+        );
+        let (mut t1, mut t2) = (Timings::default(), Timings::default());
+        let gl = gp.denoise(be, &embeds, &opt, &mut t1).unwrap();
+        let cl = cp.denoise(cpu, &embeds, &opt, &mut t2).unwrap();
+        p.record(format!("tiny DiT d64 {tag}, 3 DMD steps (latent)"), gl, cl);
+        let (gpr, cpr) = (
+            gp.dit.prepare_prompt(be, &embeds),
+            cp.dit.prepare_prompt(cpu, &embeds),
+        );
+        let base = CausalConfig {
+            block_frames: 2,
+            cap_frames: 5,
+            sink_frames: 1,
+            timesteps: CausalConfig::self_forcing().timesteps,
+            ..CausalConfig::self_forcing()
+        };
+        let rolling = CausalConfig {
+            half_kv: true,
+            memory: Memory::Window,
+            ..base.clone()
+        };
+        let memrope = CausalConfig {
+            cap_frames: 7,
+            memory: Memory::MemRope {
+                alpha_long: 0.01,
+                alpha_short: 0.1,
+            },
+            ..base
+        };
+        for (ccfg, blocks, what) in [(rolling, 4, "rolling cache"), (memrope, 6, "MemRoPE")] {
+            let mut g = CausalRollout::new(be, &gp.dit, ccfg.clone(), (4, 6), 7, 21).unwrap();
+            let mut c = CausalRollout::new(cpu, &cp.dit, ccfg, (4, 6), 7, 21).unwrap();
+            let (mut gl, mut cl) = (Vec::new(), Vec::new());
+            for _ in 0..blocks {
+                let x = g.next_block(be, &gpr).unwrap();
+                gl.extend(be.download(x));
+                let x = c.next_block(cpu, &cpr).unwrap();
+                cl.extend(cpu.download(x));
+            }
+            p.record(
+                format!("tiny causal rollout d64 {tag}, {blocks} blocks, {what} (latent)"),
+                gl,
+                cl,
+            );
+        }
+    }
 }
 
 #[cfg(test)]

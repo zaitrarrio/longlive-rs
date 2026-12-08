@@ -23,7 +23,10 @@ use longlive_core::backend::{
 };
 use std::sync::Arc;
 
-const KERNELS: &str = include_str!("kernels.cu");
+/// `kernels.cu`, then the 8-bit attention kernels (`attn8.cu`).
+const KERNELS: &str = concat!(include_str!("kernels.cu"), include_str!("attn8.cu"));
+
+mod attn8;
 
 #[derive(Clone)]
 pub struct CuBuf {
@@ -121,6 +124,8 @@ pub struct Cuda {
     #[allow(dead_code)]
     module: Arc<CudaModule>,
     f: Kernels,
+    /// The 8-bit attention kernels and their scratch ([`attn8`]).
+    a8: attn8::A8Kernels,
     name: String,
     /// Compute capability major ≥ 8: bf16 mma.sync is available.
     ampere: bool,
@@ -558,6 +563,7 @@ impl Cuda {
             kv4_store: get("fw_kv4_store")?,
             kv4_load: get("fw_kv4_load")?,
         };
+        let a8 = attn8::A8Kernels::load(&module, maj, min)?;
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone()).map_err(err)?;
         let lt = if std::env::var("LONGLIVE_CUDA_NO_LT").is_ok_and(|v| v == "1") {
@@ -573,6 +579,7 @@ impl Cuda {
             lt,
             module,
             f,
+            a8,
             name,
             ampere: maj >= 8,
             q8_scratch: std::sync::Mutex::new(None),
@@ -2022,6 +2029,25 @@ impl Backend for Cuda {
                 Arg::F(scale),
             ],
         );
+    }
+
+    fn attention_qk8(
+        &self,
+        q: &CuBuf,
+        k: &CuBuf,
+        v: &CuBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        pv8: bool,
+        out: &CuBuf,
+    ) {
+        self.attention8(q, k, v, heads, sq, sk, d, pv8, out);
+    }
+
+    fn pv8_native(&self, head_dim: usize) -> bool {
+        self.a8_pv8_native(head_dim)
     }
 
     fn vsa_prepare(&self, spec: &longlive_core::vsa::VsaSpec) -> CuVsa {

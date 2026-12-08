@@ -210,6 +210,9 @@ pub struct WanDit<B: Backend> {
     blocks: Vec<Block<B>>,
     proj_out: Linear<B>,
     time: TimeEmbed,
+    /// 8-bit self-attention ([`longlive_core::attn8`], `--attn8`): dense and
+    /// K/V-cached self-attention only; cross-attention and VSA are unchanged.
+    attn8: longlive_core::attn8::Attn8,
 }
 
 /// Per-step conditioning, on the device: one `[6, dim]` table per block and
@@ -385,6 +388,7 @@ impl<B: Backend> DitBuilder<B> {
             blocks: self.blocks,
             time,
             cfg,
+            attn8: Default::default(),
         })
     }
 }
@@ -531,6 +535,17 @@ impl<B: Backend> WanDit<B> {
             })
             .collect();
         Prompt { kv }
+    }
+
+    /// Set the self-attention's 8-bit recipe ([`longlive_core::attn8`]):
+    /// dense and K/V-cached self-attention run INT8 Q·Kᵀ (and FP8 P·V with
+    /// `Pv8`); cross-attention to the text and VSA layers are unchanged.
+    pub fn set_attn8(&mut self, attn8: longlive_core::attn8::Attn8) {
+        self.attn8 = attn8;
+    }
+
+    pub fn attn8(&self) -> longlive_core::attn8::Attn8 {
+        self.attn8
     }
 
     /// Whether every block carries `to_gate_compress` (a VSA checkpoint).
@@ -738,7 +753,7 @@ impl<B: Backend> WanDit<B> {
             match (&ws.vsa, &bl.gate) {
                 _ if cache.is_some() => {
                     let cache = cache.expect("checked");
-                    cache.attend(be, li, &ws.q, &ws.k, &ws.v, s, &ws.attn);
+                    cache.attend(be, li, &ws.q, &ws.k, &ws.v, s, &ws.attn, self.attn8);
                 }
                 (Some(vsa), Some(gate)) => {
                     // The gate is to_gate_compress of the same normed input,
@@ -756,7 +771,10 @@ impl<B: Backend> WanDit<B> {
                     be.head_split(&ws.tmp, s, d, 0, nh, hd, None, None, eps, &ws.g);
                     be.vsa_attention(&ws.q, &ws.k, &ws.v, &ws.g, vsa, &ws.attn);
                 }
-                _ => be.attention(&ws.q, &ws.k, &ws.v, nh, s, s, hd, &ws.attn),
+                _ => match self.attn8.pv8() {
+                    None => be.attention(&ws.q, &ws.k, &ws.v, nh, s, s, hd, &ws.attn),
+                    Some(pv8) => be.attention_qk8(&ws.q, &ws.k, &ws.v, nh, s, s, hd, pv8, &ws.attn),
+                },
             }
             be.linear(
                 &ws.attn,

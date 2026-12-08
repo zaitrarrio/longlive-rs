@@ -627,6 +627,79 @@ impl Backend for Cpu {
         self.attention(q, &pk, &pv, heads, sq, sk, d, out);
     }
 
+    fn attention_qk8(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        pv8: bool,
+        out: &CpuBuf,
+    ) {
+        let n = heads * sk * d;
+        if pv8 {
+            let o = {
+                let (q, k, v) = (q.r(), k.r(), v.r());
+                longlive_core::attn8::attention_pv8_reference(
+                    &q[..heads * sq * d],
+                    &k[..n],
+                    &v[..n],
+                    heads,
+                    sq,
+                    sk,
+                    d,
+                )
+            };
+            out.w()[..sq * heads * d].copy_from_slice(&o);
+            return;
+        }
+        let (q8, k8) = {
+            let (q, k) = (q.r(), k.r());
+            longlive_core::attn8::attn_qk8_round(&q[..heads * sq * d], &k[..n], heads, sq, sk, d)
+        };
+        self.attention(
+            &self.upload(&q8),
+            &self.upload(&k8),
+            v,
+            heads,
+            sq,
+            sk,
+            d,
+            out,
+        );
+    }
+
+    fn attention_kv_qk8(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        stride: usize,
+        d: usize,
+        _half: bool,
+        pv8: bool,
+        out: &CpuBuf,
+    ) {
+        // The valid rows of each head, then the dense recipe over them.
+        let pack = |b: &CpuBuf| {
+            self.upload(&longlive_core::attn8::pack_rows(
+                &b.r(),
+                heads,
+                sk,
+                stride,
+                d,
+            ))
+        };
+        let (pk, pv) = (pack(k), pack(v));
+        self.attention_qk8(q, &pk, &pv, heads, sq, sk, d, pv8, out);
+    }
+
     fn attention(
         &self,
         q: &CpuBuf,

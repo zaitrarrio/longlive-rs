@@ -284,6 +284,10 @@ pub struct LongArgs {
     /// The NVFP4 release's 4-bit K/V cache: auto (the variant's) | on | off.
     #[arg(long, value_enum, default_value_t = KvQuant::Auto)]
     pub kv_quant: KvQuant,
+    /// 8-bit self-attention: `qk8` (INT8 Q·Kᵀ) or `pv8` (FP8 P·V as well,
+    /// implies qk8), dense and K/V-cached self-attention only. Off by default.
+    #[arg(long, default_value = "off")]
+    pub attn8: longlive_core::attn8::Attn8,
     /// Real-ESRGAN compact model: upscale each block as it decodes.
     #[arg(long)]
     pub upscale: Option<PathBuf>,
@@ -565,7 +569,7 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
     );
 
     let t0 = std::time::Instant::now();
-    let dit = match &a.transformer {
+    let mut dit = match &a.transformer {
         _ if a.synthetic => WanDit::load_with(
             be,
             cfg.clone(),
@@ -582,6 +586,7 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         }
         None => bail!("--transformer is required without --synthetic"),
     };
+    dit.set_attn8(a.attn8);
     let decoder =
         crate::decoder::Decoder::load(be, &a.decoder, &cfg, a.synthetic, a.variant.default_tae())?;
     let up = a

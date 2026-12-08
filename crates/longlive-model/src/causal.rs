@@ -906,6 +906,7 @@ impl<B: Backend> KvCache<B> {
 
     /// Write layer `li`'s block keys/values (`[heads, n, d]`) into their
     /// slots, then attend `q` to every valid cache entry into `out`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend(
         &self,
         be: &B,
@@ -915,8 +916,16 @@ impl<B: Backend> KvCache<B> {
         v: &B::Buf,
         n: usize,
         out: &B::Buf,
+        attn8: longlive_core::attn8::Attn8,
     ) {
         let (hd, tpf, heads) = (self.head_dim, self.tpf, self.heads);
+        // The 8-bit recipes ([`longlive_core::attn8`]) over the attended keys:
+        // the cache's valid rows, the block's own included.
+        let attn_kv =
+            |k: &B::Buf, v: &B::Buf, sk: usize, stride: usize, half: bool| match attn8.pv8() {
+                None => be.attention_kv(q, k, v, heads, n, sk, stride, hd, half, out),
+                Some(pv8) => be.attention_kv_qk8(q, k, v, heads, n, sk, stride, hd, half, pv8, out),
+            };
         let stride = self.cap * tpf;
         if let Some(q4) = &self.kv4 {
             self.attend_kv4(be, q4, li, q, k, v, n, out);
@@ -989,7 +998,7 @@ impl<B: Backend> KvCache<B> {
                 }
                 pv
             };
-            be.attention_kv(q, pk, v, heads, n, rows, kstride, hd, false, out);
+            attn_kv(pk, v, rows, kstride, false);
             return;
         }
         assert!(
@@ -997,18 +1006,7 @@ impl<B: Backend> KvCache<B> {
             "MemRoPE cache without its key RoPE table"
         );
         if valid == self.cap || self.strided {
-            be.attention_kv(
-                q,
-                &self.k[li],
-                &self.v[li],
-                heads,
-                n,
-                valid * tpf,
-                stride,
-                hd,
-                self.half,
-                out,
-            );
+            attn_kv(&self.k[li], &self.v[li], valid * tpf, stride, self.half);
         } else {
             // Pack the prefix so each head is contiguous (f32 caches only).
             let (pk, pv) = self.pack.as_ref().expect("a packing cache");
@@ -1017,7 +1015,10 @@ impl<B: Backend> KvCache<B> {
                 be.copy(&self.k[li], h * stride * hd, pk, h * len, len);
                 be.copy(&self.v[li], h * stride * hd, pv, h * len, len);
             }
-            be.attention(q, pk, pv, heads, n, valid * tpf, hd, out);
+            match attn8.pv8() {
+                None => be.attention(q, pk, pv, heads, n, valid * tpf, hd, out),
+                Some(pv8) => be.attention_qk8(q, pk, pv, heads, n, valid * tpf, hd, pv8, out),
+            }
         }
     }
 }

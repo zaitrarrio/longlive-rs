@@ -572,6 +572,77 @@ without `--kv-quant`, `LONGLIVE_CUDA_LT_NTH` pinned against unpinned, and a
 side-by-side with the release (`release_side_by_side.py` with its NVFP4
 config) where TE / FourOverSix are installed.
 
+## 8-bit attention (`--attn8 qk8 | pv8`, h3-rs's `--qk8` / `--pv8`)
+
+`longlive_core::attn8` is h3-rs's dense recipe without its causal mask and
+GQA (Wan has neither), the oracle every backend is held to:
+
+- INT8 Q·Kᵀ (SageAttention): per head, Q in 64-row tiles with one scale
+  `max|q| / 127` each; K shifted by its per-channel mean over the keys
+  attended (a per-query constant, so softmax does not see it, while the
+  8-bit rounding no longer spends its range on a channel offset) and
+  rounded in 64-row tiles with `max|k − mean| / 127`. Codes are
+  `round_ties_even(x · (1 / scale))` clamped to ±127, the kernels' form
+  (`x / scale` differs in the last bit now and then, and a code flip moves
+  a score). `attn_qk8_round` returns `code · scale` copies, so INT8 Q·Kᵀ is
+  `attention(q', k', v)`.
+- FP8 P·V (SageAttention2): V minus its per-channel mean as E4M3 codes with
+  one scale `max|v − mean| / 448` per head; scores in log2 units; the row
+  maximum rounded up to an integer, so a kernel's running maxima are
+  integers too and every rescale is an exact power of two, which makes the
+  E4M3 rounding of P at any chunk equal the oracle's rounding at the final
+  maximum (E4M3 rounding commutes with powers of two in its normal range);
+  `p = exp2(s − ⌈m⌉ + 6)` (every weight down to 2⁻¹² of the row's largest
+  is normal) rounded to E4M3 for the product and exact for the
+  denominator; `o = Σ p₈ v₈ · scale / Σ p + mean`.
+
+It applies to the DiT's self-attention only (`WanDit::set_attn8`): the
+dense path and the K/V-cached path of a rollout. Cross-attention to the
+512 text rows and VSA layers are unchanged (h3-rs's VSA fine-stage
+variants are not ported). Over a cache, the means and scales are taken
+over exactly the rows attended: the cache's valid frames, the block's own
+just stored among them, whatever the memory policy put there (a rolling
+window, MemRoPE's rotated scratch, a pinned sink), so they follow the
+cache as it fills and rolls. A 16-bit cache is read as stored (f16 values),
+as the f32 recipe would read them.
+
+Backends:
+
+- CPU: the oracle; `attention_kv_qk8` packs the valid rows of each head.
+- WebGPU, an emulation: `attn_qk8.wgsl` computes the means, scales and
+  rounded copies (and V's E4M3 codes) exactly as the oracle, reading K / V
+  in place from a strided cache, f32 or f16 pairs, with correctly rounded
+  divisions (`div_rn`) for the scales; INT8 Q·Kᵀ then runs the exact flash
+  kernel on the copies, FP8 P·V `attn_pv8.wgsl`, a two-pass kernel with one
+  workgroup per (query row, head), a thread per channel and the keys in
+  chunks of 128 summed in the oracle's order (head dims past 128 run the
+  host oracle). It is a conformance path, not a fast one.
+- CUDA: h3-rs's `attn_mma2` body in dense mode (`attn8.cu`, appended to
+  `kernels.cu`): 128 query rows per block, 32-key chunks double-buffered
+  with cp.async, Q's int8 A fragments resident, K staged as int8 rows
+  (16-byte chunks swizzled by the row) and `mma.s8` m16n8k32 steps scaled
+  by the two tiles' scales; with FP8 P·V, V is transposed once per call
+  into `[d][keys]` with each 32-key chunk in the mma B-fragment key order
+  (`fw_attn_v8`), so the P·V half is one k32 `mma.e4m3` per 32 keys fed by
+  `ldmatrix.x2`, P packed by `cvt.rn.satfinite.e4m3x2`. The per-head means
+  are a two-stage fixed-order sum (`fw_attn_kmean{,2}`), the codes and
+  scales `fw_attn_qk8_quant`, `fw_attn_v8_max`. Head dims 64 and 128 (every
+  Wan DiT is 128); other head dims, cards before sm_80 and
+  `LONGLIVE_CUDA_SCALAR_ATTN` run the host oracle. sm_80 – sm_86 have no
+  FP8 tensor cores: `pv8` warns once and runs INT8 Q·Kᵀ with bf16 P·V
+  (`Backend::pv8_native` tells the checker). CUDA's caches are packed
+  (`kv_caps` is neither), so the cached path is the dense kernel over the
+  packed valid rows.
+
+The checker (`attn8_ops`, `attn8_models`): the ops dense and over caches
+(strided, 16-bit) with K and V carrying a channel offset, and a d = 64
+tiny DiT, rolling-cache and MemRoPE rollout with each recipe. As in
+h3-rs, the inputs are bf16-representable (the device rounds uploads to
+bf16, and an E4M3 code of an f32 value and of its bf16 rounding differ now
+and then) and the FP8 cases take the oracle's slack: the P roundings within
+2⁻¹⁴ (relative) of an E4M3 boundary, where a kernel's own `exp2` may land
+on the other side. Not yet run on a GPU; no speed measured.
+
 ## LongLive Studio (`longlive serve`)
 
 LongLive's point is that the video is never finished: it is generated a

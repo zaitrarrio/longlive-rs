@@ -15,14 +15,15 @@ State and invariants only; the reasoning is in `docs/design.md`.
   op means: CPU reference, WGSL kernel, CUDA kernel, and a case in
   `longlive-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
-  `longlive check --backend <b>` passes on that hardware. 169 / 169 on the
-  CPU and on lavapipe (WebGPU) at 2e-3 (the NVFP4 release's recipes and 4-bit K/V cache included), including the LongLive cases (1.0
+  `longlive check --backend <b>` passes on that hardware. 193 / 193 on the
+  CPU and on lavapipe (WebGPU) at 2e-3 (the NVFP4 release's recipes, the 4-bit K/V cache and 8-bit attention included), including the LongLive cases (1.0
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
   sinks, I2V with CFG 3, anchor-memory prefills), the Wan 2.2 VAE
   encoder's ops and tiny model (18 cases) and the Wan VAE decoder's
   (`dup_up3d`, three tiny decoders streamed block by block: 13 cases; the
   CUDA kernels of both compile but have not run on a GPU yet), and the
-  block-scaled formats' linears and tiny DiTs; 83 / 83 (before the VAE cases) on an RTX PRO
+  block-scaled formats' linears and tiny DiTs, and the 8-bit attention
+  recipes' ops and tiny models (24 cases); 83 / 83 (before the VAE cases) on an RTX PRO
   6000 Server Edition (sm_120, 595.112.07) for CUDA at 3e-2 and WebGPU
   (Vulkan on the NVIDIA card, not llvmpipe) at 2e-3. Real weights run clean
   there (`docs/runs/2026-12-06-runpod-pro6000-real-weights`): LongLive 1.0
@@ -236,6 +237,30 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `longlive-model/tests/kv4_release.rs` (one block bit-exact; a rollout with
   cuts / pins / roll at 1e-6, the plain cache 3e-2 off),
   `nvfp4_stored.rs`. Not run on a GPU; TE's GEMM alpha rounding unchecked.
+- 8-bit self-attention (`--attn8 qk8 | pv8` on `long`, `plug`, `serve`;
+  off by default; `longlive_core::attn8`, h3-rs's `--qk8` / `--pv8`
+  without mask or GQA): INT8 Q·Kᵀ (one scale per 64-row tile of Q and of
+  K minus its per-head mean, `x · (1 / scale)` rounded to even) and FP8 P·V
+  (`pv8` implies qk8: V minus its mean as E4M3 with one scale per head,
+  the row maximum rounded up to an integer in log2 units, `p = exp2(s −
+  ⌈m⌉ + 6)` E4M3 for the product, exact for the denominator). Dense and
+  K/V-cached self-attention only (`WanDit::set_attn8`; cross-attention and
+  VSA unchanged); over a cache the means and scales cover the rows
+  attended (valid cache incl. the block, MemRoPE's rotated scratch, f16
+  caches as stored). `Backend::attention_qk8` / `attention_kv_qk8`. CPU:
+  the oracle. WebGPU, an emulation: `attn_qk8.wgsl` rounds copies (reading
+  a strided / f16 cache in place, `div_rn` scales), the exact flash kernel
+  for qk8, `attn_pv8.wgsl` (two-pass, a workgroup per row and head, d ≤
+  128) for pv8. CUDA (`attn8.cu`, concatenated after `kernels.cu`):
+  `fw_attention_{qk8,pv8}_{64,128}` (h3's `attn_mma2` dense body, `mma.s8`,
+  `mma.e4m3` on V transposed into fragment order by `fw_attn_v8`); other
+  head dims, pre-sm_80 and `LONGLIVE_CUDA_SCALAR_ATTN` run the host oracle;
+  sm_80–86 warn and run bf16 P·V for pv8 (`Backend::pv8_native`). `check`
+  holds the ops (dense, strided and f16 caches) to the oracle with
+  bf16-representable inputs and, for pv8, the oracle's E4M3-boundary slack,
+  plus a d = 64 tiny DiT, rolling and MemRoPE rollouts per recipe. Passes on
+  the CPU and lavapipe; the CUDA kernels compile (sm_80 / 89 / 100 / 120)
+  but have not run on a GPU; no speed measured.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero
