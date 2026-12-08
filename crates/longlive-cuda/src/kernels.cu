@@ -1769,6 +1769,73 @@ extern "C" __global__ void __launch_bounds__(128) fw_conv3d_mma(
     }
 }
 
+// ---- frame-major conv3d / conv2d as im2col + cuBLAS (ltx-rs's path) --------
+// fw_im2col_fm: the column block of output frames f0 + blockIdx.z, pixels
+// p0 .. p0 + mc of each: col[z][k][m] (row stride ld, frame stride fstride)
+// for k = (ci, dt, dy, dx) over a frame-major input (frame ti = [cin_a
+// channels of a | cin_b of b], each h × w as stored). The input is read
+// through a nearest ×`up` upsample (conv2d's `upsample`): the logical frame
+// is (h·up) × (w·up) and padding applies to it. Zero outside the volume.
+// Each thread fills 8 consecutive pixels (one index decode, then (oy, ox)
+// advanced by counting) with one 16-byte store: ld and fstride are multiples
+// of 8, so every store is aligned and stays inside its row (m < mc ≤ ld);
+// pixels past mc write zeros into the row's padding.
+extern "C" __global__ void fw_im2col_fm(u64 a_, u64 b_, u64 col_, int mc, int ld, long fstride, int p0, int f0,
+                                        int cin_a, int cin_b, int t, int h, int w, int up,
+                                        int kt, int kh, int kw, int st, int sh, int sw,
+                                        int pt, int ph, int pw, int oh, int ow) {
+    const unsigned short *a = (const unsigned short*)a_, *b = (const unsigned short*)b_;
+    const int k = blockIdx.y;
+    const int dx = k % kw, dy = (k / kw) % kh, dt = (k / (kw * kh)) % kt, ci = k / (kw * kh * kt);
+    const int fo = f0 + blockIdx.z;
+    const int ti = fo * st + dt - pt;
+    const long hw = (long)h * w;
+    const unsigned short* src = nullptr;
+    if (ti >= 0 && ti < t)
+        src = ci < cin_a ? a + ((long)ti * cin_a + ci) * hw : b + ((long)ti * cin_b + (ci - cin_a)) * hw;
+    unsigned short* row = (unsigned short*)col_ + (long)blockIdx.z * fstride + (long)k * ld;
+    const int lh = h * up, lw = w * up;
+    for (int m = (blockIdx.x * blockDim.x + threadIdx.x) * 8; m < mc; m += gridDim.x * blockDim.x * 8) {
+        const int gp = p0 + m;
+        int oy = gp / ow, ox = gp - oy * ow;
+        unsigned short v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            unsigned short e = 0;
+            if (src && m + j < mc) {
+                const int yy = oy * sh + dy - ph, xx = ox * sw + dx - pw;
+                if (yy >= 0 && xx >= 0 && yy < lh && xx < lw) e = src[(long)(yy / up) * w + xx / up];
+            }
+            v[j] = e;
+            if (++ox == ow) { ox = 0; ++oy; }
+        }
+        uint4 q;
+        q.x = v[0] | ((unsigned)v[1] << 16);
+        q.y = v[2] | ((unsigned)v[3] << 16);
+        q.z = v[4] | ((unsigned)v[5] << 16);
+        q.w = v[6] | ((unsigned)v[7] << 16);
+        *(uint4*)(row + m) = q;
+    }
+}
+
+// fw_conv_epilogue_fm: in place on a frame-major out [frames, cout, plane]:
+// + bias[co], then the conv epilogue (1 relu, 2 relu(y + res), 3 PReLU with
+// res = slopes[cout], 4 y + res; res otherwise in out's layout).
+extern "C" __global__ void fw_conv_epilogue_fm(u64 out_, u64 bias_, u64 res_, long n, long plane, int cout,
+                                               int has_bias, int ep) {
+    bf16_t* out = (bf16_t*)out_;
+    const bf16_t *bias = (const bf16_t*)bias_, *res = (const bf16_t*)res_;
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int co = (int)((i / plane) % cout);
+    float v = ld(out, i) + (has_bias ? ld(bias, co) : 0.0f);
+    if (ep == 1) v = fmaxf(v, 0.0f);
+    if (ep == 2) v = fmaxf(v + ld(res, i), 0.0f);
+    if (ep == 3 && v < 0.0f) v *= ld(res, co);
+    if (ep == 4) v += ld(res, i);
+    out[i] = bf(v);
+}
+
 // Per location of a frame-major `[t, c, hw]` volume: RMS norm over the c
 // channels, `x / sqrt(mean_c x² + eps) · gamma[c]`, then SiLU when `silu`
 // (see channel_norm.wgsl). One thread per location.

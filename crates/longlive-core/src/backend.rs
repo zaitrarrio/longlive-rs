@@ -368,6 +368,9 @@ pub trait Backend {
         None
     }
     fn profile_reset(&self) {}
+    /// Time what follows under `phase`, reported as a table of its own (CUDA;
+    /// elsewhere a no-op, one table). Diagnostics only: changes no output.
+    fn profile_phase(&self, _phase: &str) {}
 
     // ---- transformer -----------------------------------------------------
     /// `y[y_row + i, :] = act(x[x_row + i, :] · Wᵀ + b)` for `i < rows`.

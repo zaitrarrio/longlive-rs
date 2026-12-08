@@ -988,6 +988,47 @@ fn ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
             },
             3,
         ),
+        // CUDA's im2col + cuBLAS path (upsampling, cin ≥ 64, ≥ 1024 output
+        // pixels): the residual, concat + PReLU, 1×1 through the upsample.
+        (
+            ConvShape {
+                frames: 2,
+                cin_a: 64,
+                cin_b: 0,
+                cout: 40,
+                h: 12,
+                w: 13,
+                upsample: true,
+                k: 3,
+            },
+            2,
+        ),
+        (
+            ConvShape {
+                frames: 1,
+                cin_a: 40,
+                cin_b: 24,
+                cout: 24,
+                h: 17,
+                w: 16,
+                upsample: true,
+                k: 3,
+            },
+            3,
+        ),
+        (
+            ConvShape {
+                frames: 2,
+                cin_a: 64,
+                cin_b: 0,
+                cout: 16,
+                h: 16,
+                w: 9,
+                upsample: true,
+                k: 1,
+            },
+            0,
+        ),
     ];
     for (s, ep) in cases {
         let a = rng.normal(s.frames * s.cin_a * s.h * s.w);
@@ -1082,6 +1123,63 @@ fn vae_ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
                 t: 2,
                 h: 11,
                 w: 9,
+                k: (1, 1, 1),
+                stride: (1, 1, 1),
+                pad_t: (0, 0),
+                pad_h: (0, 0),
+                pad_w: (0, 0),
+            },
+            0,
+        ),
+        // CUDA's im2col + cuBLAS path (cin ≥ 64, k_len % 8 == 0, ≥ 1024
+        // output voxels; planes not multiples of 8): causal 3³ with the
+        // residual, one cached frame in front, the stride-2 downsample, the
+        // strided time conv, 1×1×1 (the input read as the column block).
+        (k333(64, 40, 2, 20, 27), 4),
+        (
+            Conv3dShape {
+                pad_t: (1, 0),
+                ..k333(72, 64, 3, 23, 24)
+            },
+            0,
+        ),
+        (
+            Conv3dShape {
+                cin: 64,
+                cout: 24,
+                t: 2,
+                h: 50,
+                w: 46,
+                k: (1, 3, 3),
+                stride: (1, 2, 2),
+                pad_t: (0, 0),
+                pad_h: (0, 1),
+                pad_w: (0, 1),
+            },
+            2,
+        ),
+        (
+            Conv3dShape {
+                cin: 64,
+                cout: 32,
+                t: 5,
+                h: 24,
+                w: 23,
+                k: (3, 1, 1),
+                stride: (2, 1, 1),
+                pad_t: (0, 0),
+                pad_h: (0, 0),
+                pad_w: (0, 0),
+            },
+            1,
+        ),
+        (
+            Conv3dShape {
+                cin: 64,
+                cout: 24,
+                t: 3,
+                h: 19,
+                w: 19,
                 k: (1, 1, 1),
                 stride: (1, 1, 1),
                 pad_t: (0, 0),

@@ -648,8 +648,12 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
     let mut st = decoder.stream();
     let mut y4m: Option<crate::Y4m> = None;
     let (mut frames, mut first_frame) = (0, None);
+    // `LONGLIVE_PROFILE=1`: one table for the denoise (memory prefills and
+    // recaches included) and one for the decode, from here on.
+    be.profile_reset();
     let t0 = std::time::Instant::now();
     for (b, p) in plan.iter().enumerate() {
+        be.profile_phase("denoise");
         let tb = std::time::Instant::now();
         let pi = texts.iter().position(|t| *t == p.text).expect("encoded");
         if p.new_shot && script.shots.len() > 1 {
@@ -731,6 +735,7 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
             kept.push((nf, latent));
         }
         let den = tb.elapsed().as_secs_f64();
+        be.profile_phase("decode");
         let crate::decoder::Packed {
             buf: packed,
             frames: n,
@@ -739,6 +744,7 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         } = decoder.block(be, &mut st, x, nf, lh, lw);
         let (rgb, h, w) = match &up {
             Some(up) => {
+                be.profile_phase("upscale");
                 let s = up.output_scale();
                 (
                     crate::upscale::frames(be, up, &packed, n, h, w),
@@ -778,6 +784,9 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         first_frame.unwrap_or(0.0)
     );
     println!("wrote {}", a.out.display());
+    if let Some(r) = be.profile_report() {
+        print!("{r}");
+    }
     if roll.noise_remaining() > 0 {
         println!(
             "note: {} replayed noise draws left unused",

@@ -15,7 +15,7 @@ State and invariants only; the reasoning is in `docs/design.md`.
   op means: CPU reference, WGSL kernel, CUDA kernel, and a case in
   `longlive-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
-  `longlive check --backend <b>` passes on that hardware. 193 / 193 on the
+  `longlive check --backend <b>` passes on that hardware. 201 / 201 on the
   CPU and on lavapipe (WebGPU) at 2e-3 (the NVFP4 release's recipes, the 4-bit K/V cache and 8-bit attention included), including the LongLive cases (1.0
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
   sinks, I2V with CFG 3, anchor-memory prefills), the Wan 2.2 VAE
@@ -181,7 +181,17 @@ State and invariants only; the reasoning is in `docs/design.md`.
   Held to `make_wan_vae_decoder_fixture.py` (torch 2.15, tiny models of
   both layouts; `tests/wan_vae_decoder.rs`, ≤ 5.5e-6). `serve` decodes on
   the engine thread after each block, in order; no second-stream overlap.
-  Not yet run on a GPU or on real weights; no speed measured.
+  On CUDA its convs (conv3d, and conv2d with `upsample`; cin ≥ 64,
+  k_len % 8 == 0, ≥ 1024 output voxels) run ltx-rs's chunked im2col +
+  cuBLAS adapted to frame-major volumes (`conv_gemm_fm`, `fw_im2col_fm`:
+  whole output frames per strided-batched GEMM, or pixel ranges of one
+  frame when its columns exceed `LONGLIVE_CUDA_CONV_CHUNK_MB`, default
+  512; 1×1×1 convs read the input as the column block;
+  `LONGLIVE_CUDA_CONV=mma` keeps `fw_conv3d_mma`); TAEHV and Real-ESRGAN
+  keep the conv2d kernel. `check` has GEMM-path cases (frame planes not
+  multiples of 8); not yet run on a GPU, no speed measured. `long` with
+  `LONGLIVE_PROFILE=1` prints a denoise and a decode table
+  (`Backend::profile_phase`, CUDA only; one table elsewhere).
 - `--synthetic` on `long` runs any variant on the tiny model
   (`WanConfig::tiny` / `tiny_wan22`, tiny TAEHV, hashed text embeddings):
   `crates/longlive-cli/tests/long.rs` drives stories, memory and switches

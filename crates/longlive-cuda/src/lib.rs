@@ -132,6 +132,8 @@ pub struct Cuda {
     /// bf16 scratch for the int8 weight being multiplied (grown on demand;
     /// one stream, so consecutive GEMMs reuse it safely).
     q8_scratch: std::sync::Mutex<Option<CuBuf>>,
+    /// The im2col column block of the conv GEMM path (grown on demand).
+    conv_scratch: std::sync::Mutex<Option<CuBuf>>,
     /// MXFP8 W8A8 per call: (activation codes, swizzled scales, the
     /// emulation's rounded activations).
     mx_scratch: std::sync::Mutex<Option<(CuBuf, CuBuf, CuBuf)>>,
@@ -167,7 +169,37 @@ pub struct Cuda {
     /// `LONGLIVE_PROFILE=1`: seconds and calls per kernel / GEMM shape. Each
     /// timed op synchronises the stream before and after (≈10 µs each), so a
     /// profiled run is a little slower than a plain one.
-    prof: Option<std::sync::Mutex<std::collections::HashMap<String, (f64, usize)>>>,
+    prof: Option<std::sync::Mutex<Prof>>,
+    /// Frame-major conv3d (and the upsampling conv2d) through chunked im2col
+    /// + cuBLAS where the shape suits it (off: `LONGLIVE_CUDA_CONV=mma`).
+    conv_gemm: bool,
+    /// Column-buffer elements per im2col chunk (`LONGLIVE_CUDA_CONV_CHUNK_MB`,
+    /// default 512, ltx-rs's default).
+    conv_chunk_elems: usize,
+}
+
+/// `LONGLIVE_PROFILE=1`'s tables: (seconds, calls) per tag, one table per
+/// phase ([`Backend::profile_phase`]) in first-use order.
+#[derive(Default)]
+struct Prof {
+    phase: String,
+    phases: Vec<(String, ProfTable)>,
+}
+
+/// (seconds, calls) per tag.
+type ProfTable = std::collections::HashMap<String, (f64, usize)>;
+
+impl Prof {
+    fn cur(&mut self) -> &mut ProfTable {
+        let i = match self.phases.iter().position(|(p, _)| *p == self.phase) {
+            Some(i) => i,
+            None => {
+                self.phases.push((self.phase.clone(), Default::default()));
+                self.phases.len() - 1
+            }
+        };
+        &mut self.phases[i].1
+    }
 }
 
 struct Kernels {
@@ -197,6 +229,8 @@ struct Kernels {
     dequant_q4: CudaFunction,
     conv3d: CudaFunction,
     conv3d_mma: CudaFunction,
+    im2col_fm: CudaFunction,
+    conv_epilogue_fm: CudaFunction,
     channel_norm: CudaFunction,
     avg_down3d: CudaFunction,
     dup_up3d: CudaFunction,
@@ -548,6 +582,8 @@ impl Cuda {
             dequant_q4: get("fw_dequant_q4")?,
             conv3d: get("fw_conv3d")?,
             conv3d_mma: get("fw_conv3d_mma")?,
+            im2col_fm: get("fw_im2col_fm")?,
+            conv_epilogue_fm: get("fw_conv_epilogue_fm")?,
             channel_norm: get("fw_channel_norm")?,
             avg_down3d: get("fw_avg_down3d")?,
             dup_up3d: get("fw_dup_up3d")?,
@@ -583,6 +619,7 @@ impl Cuda {
             name,
             ampere: maj >= 8,
             q8_scratch: std::sync::Mutex::new(None),
+            conv_scratch: std::sync::Mutex::new(None),
             mx_scratch: std::sync::Mutex::new(None),
             nv_scratch: std::sync::Mutex::new(None),
             kv4_state: std::sync::Mutex::new(None),
@@ -609,6 +646,13 @@ impl Cuda {
             prof: std::env::var("LONGLIVE_PROFILE")
                 .is_ok_and(|v| v == "1")
                 .then(Default::default),
+            conv_gemm: std::env::var("LONGLIVE_CUDA_CONV").map_or(true, |v| v != "mma"),
+            conv_chunk_elems: std::env::var("LONGLIVE_CUDA_CONV_CHUNK_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(512)
+                .max(1)
+                << 19,
         })
     }
 
@@ -662,7 +706,7 @@ impl Cuda {
         self.stream.synchronize().expect("sync");
         let dt = t.elapsed().as_secs_f64();
         let mut m = prof.lock().unwrap();
-        let e = m.entry(tag()).or_default();
+        let e = m.cur().entry(tag()).or_default();
         e.0 += dt;
         e.1 += 1;
         r
@@ -670,7 +714,7 @@ impl Cuda {
 
     fn kernel_name(&self, f: &CudaFunction) -> &'static str {
         let k = &self.f;
-        let all: [(&CudaFunction, &'static str); 40] = [
+        let all: [(&CudaFunction, &'static str); 42] = [
             (&k.mx_quant, "mxfp8 quant (act)"),
             (&k.mx_quant8, "mxfp8 quant (act, ×8)"),
             (&k.dequant_mxfp8, "dequant mxfp8"),
@@ -707,6 +751,8 @@ impl Cuda {
             (&k.bias_act, "bias_act"),
             (&k.conv3d, "conv3d (scalar)"),
             (&k.conv3d_mma, "conv3d (mma)"),
+            (&k.im2col_fm, "conv im2col (frame-major)"),
+            (&k.conv_epilogue_fm, "conv bias / epilogue"),
             (&k.channel_norm, "channel_norm"),
             (&k.avg_down3d, "avg_down3d"),
             (&k.dup_up3d, "dup_up3d"),
@@ -735,6 +781,224 @@ impl Cuda {
     }
 }
 
+/// A frame-major convolution for [`Cuda::conv_gemm_fm`]: `frames × [cin_a
+/// (+ cin_b), h, w]` read through a nearest ×`up` upsample, kernel / stride /
+/// leading padding per (t, h, w) axis, output `[ot, cout, oh, ow]`.
+struct FmConv {
+    cin_a: usize,
+    cin_b: usize,
+    cout: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    up: usize,
+    k: (usize, usize, usize),
+    stride: (usize, usize, usize),
+    pad: (usize, usize, usize),
+    out: (usize, usize, usize),
+}
+
+impl FmConv {
+    fn k_len(&self) -> usize {
+        (self.cin_a + self.cin_b) * self.k.0 * self.k.1 * self.k.2
+    }
+    fn voxels(&self) -> usize {
+        self.out.0 * self.out.1 * self.out.2
+    }
+    /// ltx-rs's gate for im2col + cuBLAS: wide inputs (cin ≥ 64), a
+    /// reduction whose rows are 16-byte multiples, grid-sized k, and enough
+    /// output voxels to fill a GEMM (1024: a Wan 2.2 decode's latent-sized
+    /// stage is 3520 voxels a frame, under ltx's 4096).
+    fn suits_gemm(&self) -> bool {
+        let kk = self.k_len();
+        self.cin_a + self.cin_b >= 64
+            && kk.is_multiple_of(8)
+            && kk <= 65535
+            && self.voxels() >= 1024
+    }
+}
+
+impl Cuda {
+    /// `out[f, co, p] = epilogue(Σ_k W[co, k]·col_f[k, p] + bias[co])` for a
+    /// frame-major conv (ltx-rs's im2col + cuBLAS path, `fw_conv3d_mma`
+    /// measured ~40 TFLOP/s there). The column block is built a chunk at a
+    /// time (`conv_chunk_elems`): whole output frames, `nf` of them per
+    /// strided-batched GEMM (A = the frames' columns, B = W with stride 0,
+    /// C = `out` frame f with stride `cout · plane`), or, when one frame's
+    /// columns exceed the chunk, pixel ranges of one frame per GEMM (ldc =
+    /// plane). Column rows are padded to a multiple of 8 (16-byte stores).
+    /// A 1×1×1 conv reads its input as the column block. Then one bias /
+    /// epilogue pass in place (the GEMM's bf16 output is rounded once more
+    /// there, as in ltx-rs).
+    #[allow(clippy::too_many_arguments)]
+    fn conv_gemm_fm(
+        &self,
+        tag: &str,
+        a: &CuBuf,
+        b: Option<&CuBuf>,
+        g: &FmConv,
+        w: &CuWeight,
+        bias: Option<&CuBuf>,
+        epc: i32,
+        res: Option<&CuBuf>,
+        out: &CuBuf,
+    ) {
+        let (ot, oh, ow) = g.out;
+        let plane = oh * ow;
+        let (cin, cout, kk) = (g.cin_a + g.cin_b, g.cout, g.k_len());
+        let op = self.ptr(out);
+        if epc == 2 || epc == 4 {
+            // The GEMM writes `out` before the epilogue reads the residual.
+            assert!(
+                res.is_some_and(|r| self.ptr(r) != op),
+                "conv residual must not alias the output"
+            );
+        }
+        let wp = self.ptr(&w.buf);
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        // C (column-major plane × cout per frame, ld plane) = A (mc × kk,
+        // ld lda) · W (kk × cout, ld kk): C[p, co] lands at out[f][co][p].
+        let gemm =
+            |ap: u64, lda: usize, stride_a: usize, f0: usize, nf: usize, p0: usize, mc: usize| {
+                let cp = op + 2 * (f0 * cout * plane + p0) as u64;
+                // SAFETY: the column block / input holds nf frames of kk rows of
+                // lda ≥ mc elements, W is cout × kk, out holds ot frames of cout
+                // × plane; alpha / beta outlive the call.
+                self.timed(
+                    || format!("gemm {tag} cin={cin} cout={cout} k={kk}"),
+                    || unsafe {
+                        cudarc::cublas::result::gemm_strided_batched_ex(
+                            *self.blas.handle(),
+                            blas_sys::cublasOperation_t::CUBLAS_OP_N,
+                            blas_sys::cublasOperation_t::CUBLAS_OP_N,
+                            mc as i32,
+                            cout as i32,
+                            kk as i32,
+                            (&alpha) as *const f32 as *const _,
+                            ap as *const _,
+                            blas_sys::cudaDataType_t::CUDA_R_16BF,
+                            lda as i32,
+                            stride_a as i64,
+                            wp as *const _,
+                            blas_sys::cudaDataType_t::CUDA_R_16BF,
+                            kk as i32,
+                            0,
+                            (&beta) as *const f32 as *const _,
+                            cp as *mut _,
+                            blas_sys::cudaDataType_t::CUDA_R_16BF,
+                            plane as i32,
+                            (cout * plane) as i64,
+                            nf as i32,
+                            blas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                            blas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                        )
+                        .expect("cublas conv gemm");
+                    },
+                );
+                self.count_flops(nf * mc, cout, kk);
+            };
+        let pointwise = g.k == (1, 1, 1)
+            && g.stride == (1, 1, 1)
+            && g.pad == (0, 0, 0)
+            && g.up == 1
+            && g.cin_b == 0;
+        if pointwise {
+            // The input frames are already [cin][plane] column blocks.
+            for f0 in (0..ot).step_by(65535) {
+                let nf = (ot - f0).min(65535);
+                gemm(
+                    self.ptr(a) + 2 * (f0 * cin * plane) as u64,
+                    plane,
+                    cin * plane,
+                    f0,
+                    nf,
+                    0,
+                    plane,
+                );
+            }
+        } else {
+            let whole = plane.next_multiple_of(8);
+            let chunk = self.conv_chunk_elems;
+            // (pixels per chunk, column row stride, frames per chunk)
+            let (mc_max, ld, nf_max) = if kk * whole <= chunk {
+                (plane, whole, (chunk / (kk * whole)).clamp(1, ot.min(65535)))
+            } else {
+                let mc = ((chunk / kk) / 8 * 8).max(256).min(whole);
+                (mc.min(plane), mc, 1)
+            };
+            let need = kk * ld * nf_max;
+            let mut scratch = self.conv_scratch.lock().unwrap();
+            if scratch.as_ref().is_none_or(|c| c.len < need) {
+                *scratch = None;
+                *scratch = Some(self.alloc(need));
+            }
+            let col = self.ptr(scratch.as_ref().unwrap());
+            let (ap, bp) = (self.ptr(a), self.opt(b));
+            let mut f0 = 0;
+            while f0 < ot {
+                let nf = nf_max.min(ot - f0);
+                let mut p0 = 0;
+                while p0 < plane {
+                    let mc = mc_max.min(plane - p0);
+                    self.launch(
+                        &self.f.im2col_fm,
+                        (mc.div_ceil(8 * 256).min(1024) as u32, kk as u32, nf as u32),
+                        (256, 1, 1),
+                        &[
+                            Arg::P(ap),
+                            Arg::P(bp),
+                            Arg::P(col),
+                            Arg::I(mc as i32),
+                            Arg::I(ld as i32),
+                            Arg::L((kk * ld) as i64),
+                            Arg::I(p0 as i32),
+                            Arg::I(f0 as i32),
+                            Arg::I(g.cin_a as i32),
+                            Arg::I(g.cin_b as i32),
+                            Arg::I(g.t as i32),
+                            Arg::I(g.h as i32),
+                            Arg::I(g.w as i32),
+                            Arg::I(g.up as i32),
+                            Arg::I(g.k.0 as i32),
+                            Arg::I(g.k.1 as i32),
+                            Arg::I(g.k.2 as i32),
+                            Arg::I(g.stride.0 as i32),
+                            Arg::I(g.stride.1 as i32),
+                            Arg::I(g.stride.2 as i32),
+                            Arg::I(g.pad.0 as i32),
+                            Arg::I(g.pad.1 as i32),
+                            Arg::I(g.pad.2 as i32),
+                            Arg::I(oh as i32),
+                            Arg::I(ow as i32),
+                        ],
+                    );
+                    gemm(col, ld, kk * ld, f0, nf, p0, mc);
+                    p0 += mc;
+                }
+                f0 += nf;
+            }
+        }
+        if bias.is_some() || epc != 0 {
+            let n = ot * cout * plane;
+            self.launch(
+                &self.f.conv_epilogue_fm,
+                Self::elems(n),
+                (256, 1, 1),
+                &[
+                    Arg::P(op),
+                    Arg::P(self.opt(bias)),
+                    Arg::P(self.opt(res)),
+                    Arg::L(n as i64),
+                    Arg::L(plane as i64),
+                    Arg::I(cout as i32),
+                    Arg::I(bias.is_some() as i32),
+                    Arg::I(epc),
+                ],
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------- MXFP8 / NVFP4 linears
 impl Cuda {
     /// Bytes as u16 words (zero padded).
@@ -756,7 +1020,7 @@ impl Cuda {
     fn count_flops(&self, rows: usize, n: usize, k: usize) {
         if let Some(p) = &self.prof {
             let mut m = p.lock().unwrap();
-            let e = m.entry("gemm FLOP (total)".into()).or_default();
+            let e = m.cur().entry("gemm FLOP (total)".into()).or_default();
             e.0 += 2.0 * rows as f64 * n as f64 * k as f64;
             e.1 += 1;
         }
@@ -1325,32 +1589,40 @@ impl Cuda {
 impl Cuda {
     fn profile_table(&self) -> Option<String> {
         let prof = self.prof.as_ref()?;
-        let m = prof.lock().unwrap();
-        let flops = m.get("gemm FLOP (total)").map_or(0.0, |e| e.0);
-        let mut rows: Vec<(&String, &(f64, usize))> = m
-            .iter()
-            .filter(|(k, _)| k.as_str() != "gemm FLOP (total)")
-            .collect();
-        rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
-        let total: f64 = rows.iter().map(|r| r.1.0).sum();
-        let gemm: f64 = rows
-            .iter()
-            .filter(|r| r.0.starts_with("gemm"))
-            .map(|r| r.1.0)
-            .sum();
-        let mut out = format!(
-            "profile (CUDA, synced per op): {:.1} ms in ops; GEMMs {:.1} ms at {:.1} TFLOP/s\n",
-            total * 1e3,
-            gemm * 1e3,
-            if gemm > 0.0 { flops / gemm / 1e12 } else { 0.0 }
-        );
-        for (k, (t, n)) in rows {
+        let p = prof.lock().unwrap();
+        let mut out = String::new();
+        for (phase, m) in &p.phases {
+            let flops = m.get("gemm FLOP (total)").map_or(0.0, |e| e.0);
+            let mut rows: Vec<(&String, &(f64, usize))> = m
+                .iter()
+                .filter(|(k, _)| k.as_str() != "gemm FLOP (total)")
+                .collect();
+            rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            let total: f64 = rows.iter().map(|r| r.1.0).sum();
+            let gemm: f64 = rows
+                .iter()
+                .filter(|r| r.0.starts_with("gemm"))
+                .map(|r| r.1.0)
+                .sum();
             out += &format!(
-                "  {k:40} {:9.1} ms {:5.1}%  {n:6} calls  {:8.3} ms/call\n",
-                t * 1e3,
-                100.0 * t / total.max(1e-12),
-                t * 1e3 / *n as f64
+                "profile{} (CUDA, synced per op): {:.1} ms in ops; GEMMs {:.1} ms at {:.1} TFLOP/s\n",
+                if phase.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{phase}]")
+                },
+                total * 1e3,
+                gemm * 1e3,
+                if gemm > 0.0 { flops / gemm / 1e12 } else { 0.0 }
             );
+            for (k, (t, n)) in rows {
+                out += &format!(
+                    "  {k:40} {:9.1} ms {:5.1}%  {n:6} calls  {:8.3} ms/call\n",
+                    t * 1e3,
+                    100.0 * t / total.max(1e-12),
+                    t * 1e3 / *n as f64
+                );
+            }
         }
         Some(out)
     }
@@ -1592,10 +1864,17 @@ impl Backend for Cuda {
         self.profile_table()
     }
 
+    fn profile_phase(&self, phase: &str) {
+        if let Some(p) = &self.prof {
+            self.stream.synchronize().expect("sync");
+            phase.clone_into(&mut p.lock().unwrap().phase);
+        }
+    }
+
     fn profile_reset(&self) {
         if let Some(p) = &self.prof {
             self.stream.synchronize().expect("sync");
-            p.lock().unwrap().clear();
+            *p.lock().unwrap() = Prof::default();
         }
     }
 
@@ -1754,19 +2033,13 @@ impl Backend for Cuda {
                         .expect("cublasLt matmul");
                     },
                 );
-                if let Some(pr) = &self.prof {
-                    let mut m = pr.lock().unwrap();
-                    let e = m.entry("gemm FLOP (total)".into()).or_default();
-                    e.0 += 2.0 * rows as f64 * n as f64 * k as f64;
-                    e.1 += 1;
-                }
+                self.count_flops(rows, n, k);
                 return;
             }
         }
         // Row-major y[m,n] = x[m,k]·W[n,k]ᵀ is column-major yᵀ = W·xᵀ:
         // A = W (transposed), B = x, C = y, all with leading dims k, k, n.
         // SAFETY: pointers and extents checked above; alpha/beta outlive the call.
-        let flops = 2.0 * rows as f64 * n as f64 * k as f64;
         self.timed(
             || {
                 format!(
@@ -1799,12 +2072,7 @@ impl Backend for Cuda {
                 .expect("cublas gemm");
             },
         );
-        if let Some(p) = &self.prof {
-            let mut m = p.lock().unwrap();
-            let e = m.entry("gemm FLOP (total)".into()).or_default();
-            e.0 += flops;
-            e.1 += 1;
-        }
+        self.count_flops(rows, n, k);
         if bias.is_some() || act != Act::None {
             let total = rows * n;
             self.launch(
@@ -2196,6 +2464,26 @@ impl Backend for Cuda {
             ConvEpilogue::Add(_) => panic!("conv2d: Add is a conv3d epilogue"),
         };
         let (oh, ow) = s.out_hw();
+        // The Wan VAE decoder's upsampling convs through im2col + cuBLAS
+        // (`conv_gemm_fm`). The other conv2d users (TAEHV, Real-ESRGAN) keep
+        // the kernel below, which their speed was measured on.
+        let g = FmConv {
+            cin_a: s.cin_a,
+            cin_b: s.cin_b,
+            cout: s.cout,
+            t: s.frames,
+            h: s.h,
+            w: s.w,
+            up: if s.upsample { 2 } else { 1 },
+            k: (1, s.k, s.k),
+            stride: (1, 1, 1),
+            pad: (0, s.k / 2, s.k / 2),
+            out: (s.frames, oh, ow),
+        };
+        if s.upsample && g.suits_gemm() && self.conv_gemm && !self.scalar_conv {
+            self.conv_gemm_fm("conv2d", a, b, &g, w, bias, epc, res, out);
+            return;
+        }
         // Tensor-core implicit GEMM on sm_80+ (LONGLIVE_CUDA_SCALAR_CONV=1 for
         // the scalar kernel, to A/B); tiles of 128 pixels instead of 64.
         let mma = self.ampere && !self.scalar_conv;
@@ -2257,6 +2545,25 @@ impl Backend for Cuda {
             ConvEpilogue::Prelu(_) => panic!("conv3d: no PReLU epilogue"),
         };
         let (ot, oh, ow) = s.out_dims();
+        // im2col + cuBLAS where the shape suits it (`LONGLIVE_CUDA_CONV=mma`
+        // keeps the implicit-GEMM kernel below).
+        let g = FmConv {
+            cin_a: s.cin,
+            cin_b: 0,
+            cout: s.cout,
+            t: s.t,
+            h: s.h,
+            w: s.w,
+            up: 1,
+            k: s.k,
+            stride: s.stride,
+            pad: (s.pad_t.0, s.pad_h.0, s.pad_w.0),
+            out: (ot, oh, ow),
+        };
+        if g.suits_gemm() && self.conv_gemm && !self.scalar_conv {
+            self.conv_gemm_fm("conv3d", x, None, &g, w, bias, epc, res, out);
+            return;
+        }
         // Tensor cores on sm_80+, as conv2d (LONGLIVE_CUDA_SCALAR_CONV=1 to A/B).
         let mma = self.ampere && !self.scalar_conv;
         let tile = if mma { 128 } else { 64 };
