@@ -112,6 +112,47 @@ fn longlive1_switches_and_memory_refusal() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `longlive-tri` is LongLive 1.0 with TriAttention's compression on by
+/// default: on the tiny model the synthetic stats stand in for the
+/// compiled-in calibration (which is the real generator's and would be
+/// refused), and `--kv-budget` still sets the budget.
+#[test]
+fn longlive_tri_compresses_by_default() {
+    let dir = std::env::temp_dir().join(format!("longlive-tri-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("tri.y4m");
+    let log = run(&[
+        "--variant",
+        "longlive-tri",
+        "--prompt",
+        "a cat",
+        "--prompt",
+        "~ a dog",
+        "--frames",
+        "45",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(frames(&out), 45, "{log}");
+    assert!(log.contains("LongliveTri: 4 blocks"), "{log}");
+    assert!(log.contains("TriAttention: budget"), "{log}");
+    assert!(log.contains("prompt switch, recache"), "{log}");
+    let log = run(&[
+        "--variant",
+        "longlive-tri",
+        "--kv-budget",
+        "200",
+        "--prompt",
+        "a cat",
+        "--frames",
+        "45",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(log.contains("TriAttention: budget 200 tokens"), "{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `--noise-replay` hands the rollout recorded draws in its own order: the
 /// seed's draws written to a file reproduce the seeded run bit for bit, and
 /// `--latents-out` holds every block's clean latent.

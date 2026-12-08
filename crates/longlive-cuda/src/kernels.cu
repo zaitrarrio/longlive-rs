@@ -1420,6 +1420,85 @@ extern "C" __global__ void fw_kv4_load(u64 src_, int heads, int d, long stride, 
     for (int j = 0; j < 8; j++) dst[o + j] = bf(__fmul_rn(__fmul_rn(e2m1((codes >> (4 * j)) & 15u), sf), gs));
 }
 // ---- end 4-bit K/V cache
+
+// ---- TriAttention (longlive_core::triattn): one thread per (head, scored
+// row) of a bf16 K cache `[heads, stride, d]`. RoPE is inverted at the row's
+// tail-anchored position, phi is the phase of q̄ · conj(k) per frequency
+// pair, cos(δ·ω + φ) is summed over the temporal pairs for the geometric
+// offsets δ (mean or max over them) plus the (|q| − |q̄|)·|k| term; f32
+// scores into out[out_off + h·rows + r]. Spatial pairs see no offset.
+extern "C" __global__ void fw_kv_tri_scores(u64 k_, int heads, long stride, int d, long row0, int rows, u64 stats_,
+                                            long stats_off, u64 omega_, int tpf, int grid_w, long pos0, long cur_end,
+                                            int offsets, int agg_max, int tc, int hc, u64 out_, long out_off) {
+    const bf16_t* k = (const bf16_t*)k_;
+    const float* stats = (const float*)stats_ + stats_off;
+    const float* omega = (const float*)omega_;
+    float* out = (float*)out_ + out_off;
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)heads * rows) return;
+    const int r = (int)(t % rows);
+    const int h = (int)(t / rows);
+    const int freq = d / 2;
+    const long pos = pos0 + r;
+    const float frame = (float)(pos / tpf);
+    const int rem = (int)(pos % tpf);
+    const float hh = (float)(rem / grid_w), ww = (float)(rem % grid_w);
+    const float delta0 = (float)cur_end - frame;
+    const float* q_re = stats + (long)h * freq;
+    const float* q_im = stats + (long)(heads + h) * freq;
+    const float* q_abs = stats + (long)(2 * heads + h) * freq;
+    const long rbase = ((long)h * stride + row0 + r) * d;
+    double base[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double extra = 0;
+    for (int f = 0; f < freq; f++) {
+        const float coord = f < tc ? frame : (f < tc + hc ? hh : ww);
+        const float w = omega[f];
+        const float ang = coord * w;
+        float sa, ca;
+        sincosf(ang, &sa, &ca);
+        const float kr = ld(k, rbase + 2 * f), ki = ld(k, rbase + 2 * f + 1);
+        const float pr = kr * ca + ki * sa;
+        const float pi = ki * ca - kr * sa;
+        const float qr = q_re[f], qi = q_im[f];
+        const float phi = atan2f(qi * pr - qr * pi, qr * pr + qi * pi);
+        const float kabs = hypotf(pr, pi);
+        const float qm = hypotf(qr, qi);
+        const float amp = qm * kabs;
+        extra += (double)((q_abs[f] - qm) * kabs);
+        const float wt = f < tc ? w : 0.0f;
+#pragma unroll
+        for (int o = 0; o < 8; o++) {
+            if (o < offsets) base[o] += (double)(amp * cosf((delta0 + (float)(1 << o)) * wt + phi));
+        }
+    }
+    float acc = agg_max ? __int_as_float(0xff800000) : 0.0f;  // -inf
+#pragma unroll
+    for (int o = 0; o < 8; o++) {
+        if (o < offsets) {
+            const float c = (float)(base[o] + extra);
+            acc = agg_max ? fmaxf(acc, c) : acc + c;
+        }
+    }
+    out[(long)h * rows + r] = agg_max ? acc : acc / (float)offsets;
+}
+
+// dst[h, j] = src[h, keep[keep_off + h·n + j]]: one thread per pair of bf16.
+extern "C" __global__ void fw_kv_gather(u64 src_, int heads, long stride, int d, u64 keep_, long keep_off, int n,
+                                        u64 dst_) {
+    const unsigned* src = (const unsigned*)src_;
+    const unsigned* keep = (const unsigned*)keep_ + keep_off;
+    unsigned* dst = (unsigned*)dst_;
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int words = d / 2;
+    if (t >= (long)heads * n * words) return;
+    const int c = (int)(t % words);
+    const long hj = t / words;
+    const int j = (int)(hj % n);
+    const int h = (int)(hj / n);
+    const long r = keep[(long)h * n + j];
+    dst[((long)h * stride + j) * words + c] = src[((long)h * stride + r) * words + c];
+}
+// ---- end TriAttention
 // ================================================================ end MXFP8 / NVFP4
 
 // Tensor-core implicit-GEMM conv (sm_80+), same contract as fw_conv2d:

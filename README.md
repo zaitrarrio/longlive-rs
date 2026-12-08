@@ -11,6 +11,7 @@ Real-ESRGAN decode), in the layout of h3-rs.
 |---|---|---|
 | **LongLive 1.0** (Wan2.1-T2V-1.3B + rank-256 LoRA) | 3-frame blocks, 12-frame K/V window with a 3-frame sink, 4 DMD steps; interactive prompt switches with KV recache | `long --variant longlive` |
 | LongLive 1.0 Infinity-RoPE | keys rotated at their rank in the cache, so no position grows with the video | `long --variant longlive-infinity` |
+| LongLive 1.0 TriAttention | the 12-frame window pruned to half its tokens after every block by TriAttention's trigonometric score, on the released calibration (compiled in) | `long --variant longlive-tri` |
 | **LongLive 2.0** (Wan2.2-TI2V-5B + rank-128 LoRA) | 1280×704, 8-frame blocks, 32-frame window, 4 UniPC steps; multi-shot scene cuts with pinned shot sinks and a RoPE gap per shot; I2V; CFG | `long --variant longlive2` |
 | **LongLive-Plug** | few-step + distilled-CFG adapters merged into a dense Wan DiT (Wan2.1-14B, Wan2.2-TI2V-5B; no 1.3B adapters are published), 4 UniPC steps | `plug` |
 | Agentic LongLive memory | memory blocks written clean into the cache before a shot | `long --memory anchors` |
@@ -102,6 +103,12 @@ Each `--prompt` is a shot spread evenly over the video (or `--script
 shots.txt`: one per line, `N | prompt` for N blocks, `~` for a switch). A
 new shot recaches the window under its prompt, as LongLive's interactive
 mode does. The Y4M streams out block by block (`ffmpeg -i fox.y4m fox.mp4`).
+
+`--variant longlive-tri` adds TriAttention's KV compression on the released
+calibration of this generator (compiled into the binary): the window pruned
+to `--kv-budget` tokens, half of it by default, after every block and every
+switch. `--kv-compress FILE` runs another converted calibration on any
+LongLive 1.0 variant (`assets/triattention/README.md`); see `docs/design.md`.
 
 ### LongLive 2.0: multi-shot, I2V
 

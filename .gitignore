@@ -33,6 +33,8 @@ target/
 *.safetensors
 !crates/**/fixtures/*.safetensors
 !crates/**/fixtures/**/*.safetensors
+# TriAttention's released calibration (277 KB), compiled into the binary.
+!assets/triattention/*.safetensors
 *.pt
 *.pth
 *.bin

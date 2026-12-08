@@ -59,7 +59,11 @@ State and invariants only; the reasoning is in `docs/design.md`.
   1.3B + rank-256 LoRA, 3-frame blocks, cache 12, sink 3, DMD 1000 / 750 /
   500 / 250 warped onto shift 5), `longlive-infinity` (1.0 with
   Infinity-RoPE: `Memory::Relative`, keys stored unrotated and rotated at
-  their rank in the cache every forward), `longlive2` (Wan2.2-TI2V-5B +
+  their rank in the cache every forward), `longlive-tri` (1.0 with
+  TriAttention's compression on by default: the compiled-in LongLive-1.3B
+  calibration, `TriStats::longlive_1_3b`, half the window;
+  `Variant::default_kv_compress`, the tiny model's synthetic stats under
+  `--synthetic`; `/api/info` `kv_compress`), `longlive2` (Wan2.2-TI2V-5B +
   rank-128 LoRA, 1280×704, 8-frame blocks, cache 32, sink 8, UniPC 4 steps
   at shift 5, whole blocks from frame 0, shot sinks, φ = 8 RoPE frames per
   shot; I2V is `longlive2_i2v`, the release's `independent_first_frame`,
@@ -291,6 +295,30 @@ State and invariants only; the reasoning is in `docs/design.md`.
   the CPU, lavapipe and the RTX PRO 6000 Server Edition's CUDA (`docs/runs/2026-12-08-runpod-pro6000-suite`:
   LongLive 2.0 509 frames, bf16 39.3 s, `qk8` 35.4 s, `pv8` 32.5 s, clean);
   the kernels compile for sm_80 / 89 / 100 / 120.
+- TriAttention KV compression (`--kv-compress STATS` on `long` / `serve`,
+  LongLive 1.0 variants, off by default; `longlive_core::triattn`,
+  `CausalConfig::tri`; docs/design.md "TriAttention KV compression"): the
+  window pruned to `--kv-budget` tokens (default half) after every
+  `--kv-compress-every` frames (a block) and after each switch's recache,
+  by the reference's trigonometric score (`WeianMao/triattention`
+  ee5e2f8, Apache-2.0: RoPE inverted analytically at tail-anchored
+  positions, `cos(δ·ω + φ)` against the calibrated mean query over
+  geometric offsets, per-row normalisation, top-k per (layer, head) or
+  per head, sink and the last frames protected, ties to the lower index;
+  no tie-break noise, `protect_sink: false` not ported). New ops
+  `kv_tri_scores` (one thread per row and head) and `kv_gather` (into a
+  spare buffer, swapped in); the cache becomes a token prefix
+  (`TriState`), so it excludes MemRoPE / Infinity-RoPE, the 4-bit cache,
+  shot sinks and memory blocks. Held to the released compressor's own run
+  on a tiny cache (`make_triattention_fixture.py`, torch 2.15.0+cpu;
+  `tests/triattention.rs`: scores 2e-5, kept rows and compacted caches
+  exact); `check` holds the ops (f32 / f16 caches) and two compressed
+  rollouts with switches to the CPU. The roll / recache / forced-compress
+  bookkeeping is transcribed from the reference, GPU-vs-CPU checked only.
+  Stats: `assets/triattention/longlive-1.3b-calibration-81f.safetensors`
+  (`scripts/convert_triattention_stats.py`, Wan2.1-T2V-1.3B only), also
+  compiled into the binary as `--kv-compress builtin` / `--variant
+  longlive-tri`. Not yet run on real weights or a GPU, no speed number.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero
@@ -319,7 +347,24 @@ State and invariants only; the reasoning is in `docs/design.md`.
   its queue the job waits (`waiting`, a `waiting` event) instead of finishing,
   until `POST …/end`; `recall` may name any earlier shot (a production keeps
   every shot's first block); `prompt` / `extend` are refused; capped by
-  `--max-production-seconds` (default 1800). UMT5 runs on its
+  `--max-production-seconds` (default 1800). Memory pictures (Agentic
+  LongLive's `G` / `M`, LongLive 2.0 with `--vae DIR`, a bf16 cache; the
+  synthetic engine builds a tiny encoder): a shot's `memory` `{g?: {key,
+  image?, text}, m?: [{key, image?, text, watermark?}], route?: keep |
+  drop | recall, recall?: key}` carries base64 PNG / JPEGs (decoded on the
+  HTTP thread, ≤ 8 MiB and 4096 px each, ≤ 5 a shot; a key the job has
+  seen may come without its image; the body cap is then 48 MiB,
+  `/api/info` `max_body_bytes`), their texts encoded by the text thread
+  like prompts; the engine VAE-encodes each new key once
+  (`WanVaeEncoder::memory_block`, 29 frames → one block) and starts the
+  shot with `MemoryChain::start_shot` (keep → `Continue`, drop →
+  `NewPlace`, recall → `Recall` of the bank's picture by key; an unknown
+  key keeps the chain and says so in the event), the cache emptied of the
+  earlier shots' video. Such a shot after the first must cut and carries
+  no anchor `recall`; the `pictures` event records the route, what the
+  chain wrote, `video_start`, the encode and chain times. `/api/info`
+  `pictures` says whether the engine takes them (false on the 4-bit cache
+  and on Wan 2.1 variants). Not yet run on real weights. UMT5 runs on its
   own thread, so a switch lands at the first block after its encoding
   is ready (`TextCache`); `--gallery` seeds that cache. `--text-device
   auto` (default) puts UMT5's projections on the GPU (`longlive_text::

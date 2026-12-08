@@ -58,9 +58,11 @@ use longlive_core::{
     Backend, Error, Result,
     rng::{Noise, Rng},
     rope::rope_table_at,
+    triattn::{Budget, TriConfig, TriScore, TriStats, omega, plan_keep},
     unipc::{UniPc, UniPcSchedule},
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// What the cache keeps once it is full.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,6 +137,20 @@ pub struct CausalConfig {
     /// ([`CausalRollout::switch_prompt`], LongLive 1.0's interactive mode);
     /// LongLive 2.0 marks shots with cuts instead and only switches the text.
     pub switch_recache: bool,
+    /// TriAttention's KV compression of the window ([`KvCompress`]): after
+    /// every `every_frames` generated frames (and after a recache) a cache
+    /// past the token budget is pruned to it with the calibrated
+    /// trigonometric score. Window cache only, no 4-bit cache, no shot sinks.
+    pub tri: Option<KvCompress>,
+}
+
+/// TriAttention (Mao et al., `WeianMao/triattention`, `longlive/
+/// kv_compression.py`) on LongLive 1.0's window: the config and the model's
+/// calibrated query statistics ([`longlive_core::triattn`]).
+#[derive(Debug, Clone)]
+pub struct KvCompress {
+    pub cfg: TriConfig,
+    pub stats: Arc<TriStats>,
 }
 
 impl CausalConfig {
@@ -157,6 +173,7 @@ impl CausalConfig {
             timesteps: [1000.0, 750.0, 500.0, 250.0].map(warp).to_vec(),
             half_kv: false,
             kv_quant: false,
+            tri: None,
             memory: Memory::Window,
             sampler: Sampler::Dmd,
             independent_first_frame: false,
@@ -200,6 +217,7 @@ impl CausalConfig {
             timesteps: Vec::new(),
             half_kv: false,
             kv_quant: false,
+            tri: None,
             memory: Memory::Window,
             sampler: Sampler::UniPc {
                 steps: 4,
@@ -310,6 +328,40 @@ pub struct KvCache<B: Backend> {
     rel_ranks: Vec<Option<usize>>,
     /// The 4-bit cache ([`CausalConfig::kv_quant`]); `k` / `v` are then empty.
     kv4: Option<Kv4Cache<B>>,
+    /// TriAttention's compressed window ([`CausalConfig::tri`]): the cache
+    /// is then a token prefix, not frame slots.
+    tri: Option<TriState<B>>,
+}
+
+/// [`CausalConfig::tri`]'s state. The valid rows are the prefix `[0,
+/// valid)` of every layer's cache (the reference's `local_end_index`), the
+/// current block's rows right after them until [`KvCache::end_block`]
+/// commits them; a roll evicts the oldest non-sink rows (the reference's
+/// `roll_and_insert`), a compression gathers the kept rows into `spare` and
+/// swaps it in. Positions are "tail-anchored" like `_sync_position_state`:
+/// the last valid row sits at `current_end_frame · tpf − 1` and the dynamic
+/// region counts back from it contiguously, whatever rows earlier
+/// compressions removed (the reference rebuilds its position state from
+/// scratch on every call, with that same assumption).
+struct TriState<B: Backend> {
+    cfg: TriConfig,
+    /// `[layers, 3, heads, freq]` ([`TriStats::table`]).
+    stats: B::Buf,
+    layer_len: usize,
+    /// Per-frequency RoPE rates and the token grid's width
+    /// ([`KvCache::set_tri_geometry`]).
+    omega: Option<B::Buf>,
+    grid_w: Option<usize>,
+    /// One K/V-sized buffer the gathers write into.
+    spare: B::Buf,
+    /// Committed rows.
+    valid: usize,
+    /// Rows the current block adds when committed.
+    pending: usize,
+    /// The current forward's store: `(block row offset, cache row, rows)`.
+    write: (usize, usize, usize),
+    last_compressed_frame: usize,
+    layers: usize,
 }
 
 /// [`CausalConfig::kv_quant`]'s storage: per layer one word buffer of K and
@@ -429,6 +481,56 @@ impl<B: Backend> KvCache<B> {
             None
         };
         let per_layer = if kv4.is_some() { 0 } else { layers };
+        let tri = match &cfg.tri {
+            None => None,
+            Some(t) => {
+                if cfg.memory != Memory::Window {
+                    return Err(Error::Geometry(
+                        "TriAttention's KV compression needs the window cache (no MemRoPE / Infinity-RoPE)"
+                            .into(),
+                    ));
+                }
+                if kv4.is_some() {
+                    return Err(Error::Geometry(
+                        "TriAttention's KV compression works on the full-precision cache (no 4-bit K/V cache)"
+                            .into(),
+                    ));
+                }
+                if t.cfg.budget_tokens >= cfg.cap_frames * tpf {
+                    return Err(Error::Geometry(format!(
+                        "TriAttention budget of {} tokens is not below the {}-frame window ({} tokens): nothing would be compressed",
+                        t.cfg.budget_tokens,
+                        cfg.cap_frames,
+                        cfg.cap_frames * tpf
+                    )));
+                }
+                if t.cfg.offset_count() > 8 {
+                    return Err(Error::Geometry(format!(
+                        "TriAttention offset_max_frames {} probes more than 8 offsets",
+                        t.cfg.offset_max_frames
+                    )));
+                }
+                if !head_dim.is_multiple_of(2) {
+                    return Err(Error::Geometry(format!(
+                        "TriAttention needs an even head_dim, got {head_dim}"
+                    )));
+                }
+                t.stats.check(layers, heads, head_dim)?;
+                Some(TriState {
+                    cfg: t.cfg.clone(),
+                    stats: be.upload_table(&t.stats.table()),
+                    layer_len: t.stats.layer_table_len(),
+                    omega: None,
+                    grid_w: None,
+                    spare: be.alloc_kv(n, half),
+                    valid: 0,
+                    pending: 0,
+                    write: (0, 0, 0),
+                    last_compressed_frame: 0,
+                    layers,
+                })
+            }
+        };
         Ok(Self {
             k: (0..per_layer).map(|_| be.alloc_kv(n, half)).collect(),
             v: (0..per_layer).map(|_| be.alloc_kv(n, half)).collect(),
@@ -454,7 +556,35 @@ impl<B: Backend> KvCache<B> {
             rel_bank: None,
             rel_ranks: vec![None; cfg.cap_frames],
             kv4,
+            tri,
         })
+    }
+
+    /// TriAttention's token geometry: the grid's width (a token's `(h, w)`
+    /// within its frame) and the DiT's RoPE theta, from which the
+    /// per-frequency rates are built ([`omega`]). Required before the first
+    /// compression; a no-op without [`CausalConfig::tri`].
+    pub fn set_tri_geometry(&mut self, be: &B, grid_w: usize, rope_theta: f64) {
+        if let Some(t) = self.tri.as_mut() {
+            assert_eq!(
+                grid_w * (self.tpf / grid_w),
+                self.tpf,
+                "grid width divides tokens per frame"
+            );
+            t.omega = Some(be.upload_table(&omega(self.head_dim, rope_theta)));
+            t.grid_w = Some(grid_w);
+        }
+    }
+
+    /// Whether the window is TriAttention-compressed.
+    pub fn compresses(&self) -> bool {
+        self.tri.is_some()
+    }
+
+    /// Valid rows of a compressed cache (`local_end_index`), the current
+    /// block's included.
+    pub fn valid_tokens(&self) -> Option<usize> {
+        self.tri.as_ref().map(|t| t.valid + t.pending)
     }
 
     /// Whether keys are stored without RoPE and rotated at their slot on
@@ -547,6 +677,12 @@ impl<B: Backend> KvCache<B> {
         self.block_slot = 0;
         self.ema_ready = false;
         self.rel_ranks = vec![None; self.cap];
+        if let Some(t) = self.tri.as_mut() {
+            t.valid = 0;
+            t.pending = 0;
+            t.write = (0, 0, 0);
+            t.last_compressed_frame = 0;
+        }
     }
 
     /// Agentic LongLive's `load_blocks` on the ring: empty the cache, then
@@ -674,6 +810,11 @@ impl<B: Backend> KvCache<B> {
     /// Memory blocks hold keys rotated at absolute frames: the window
     /// policy only.
     fn check_blocks_op(&self) -> Result<()> {
+        if self.tri.is_some() {
+            return Err(Error::Geometry(
+                "memory blocks are frame slots (no TriAttention-compressed cache)".into(),
+            ));
+        }
         if self.kv4.is_some() {
             return Err(Error::Geometry(
                 "memory blocks are read from a full-precision cache (no 4-bit K/V cache)".into(),
@@ -749,10 +890,181 @@ impl<B: Backend> KvCache<B> {
                 "a MemRoPE cache cannot be recached after a prompt switch".into(),
             ));
         }
+        if let Some(t) = self.tri.as_mut() {
+            // The reference's recompute: `local_end_index` stays, the replayed
+            // tokens land in `[max(local_end − n, sink), local_end)` (the sink
+            // only when the recache starts at frame 0), so the last
+            // `local_end − write_start` of them overwrite whatever rows the
+            // compressions had kept there. A `local_start` below 0 (a cache
+            // compressed below the replayed length) is clamped to 0 here.
+            let tokens = frames * self.tpf;
+            let floor = if start > 0 { self.sink * self.tpf } else { 0 };
+            let write_start = t.valid.saturating_sub(tokens).max(floor).min(t.valid);
+            let len = t.valid - write_start;
+            t.write = (tokens - len, write_start, len);
+            t.pending = 0;
+            self.last_start = None;
+            self.block_frames = frames;
+            return Ok(());
+        }
         self.runs = self.runs_for(start, frames, start > 0);
         self.last_start = None;
         self.block_frames = frames;
         self.refresh_relative(be);
+        Ok(())
+    }
+
+    /// Commit the block's rows of a TriAttention cache after its clean
+    /// rewrite and compress when due (`maybe_compress` after every block):
+    /// `current_end_frame` is the number of frames generated, the block's
+    /// included. A no-op without [`CausalConfig::tri`].
+    pub fn end_block(&mut self, be: &B, current_end_frame: usize) -> Result<()> {
+        let Some(t) = self.tri.as_mut() else {
+            return Ok(());
+        };
+        t.valid += t.pending;
+        t.pending = 0;
+        t.write = (0, 0, 0);
+        self.maybe_compress(be, current_end_frame, false)
+    }
+
+    /// After a recache ([`KvCache::begin_recache`] and its forward) of a
+    /// TriAttention cache: the interactive recipe's forced compression with
+    /// `current_end_frame = current_start_frame` (`_recache_then_compress`).
+    pub fn recache_done(&mut self, be: &B, done_frames: usize) -> Result<()> {
+        let Some(t) = self.tri.as_mut() else {
+            return Ok(());
+        };
+        t.write = (0, 0, 0);
+        self.maybe_compress(be, done_frames, true)
+    }
+
+    /// `LongLiveKVCompressor.maybe_compress`: nothing before `every_frames`
+    /// frames since the last compression (unless forced) or while the cache
+    /// is within budget; otherwise score the dynamic region on the device,
+    /// rank on the host and gather the kept rows of every layer.
+    fn maybe_compress(&mut self, be: &B, current_end_frame: usize, force: bool) -> Result<()> {
+        let Self {
+            k,
+            v,
+            tri,
+            heads,
+            head_dim,
+            tpf,
+            cap,
+            sink,
+            half,
+            ..
+        } = self;
+        let Some(t) = tri.as_mut() else {
+            return Ok(());
+        };
+        let (heads, hd, tpf, sink_t) = (*heads, *head_dim, *tpf, *sink * *tpf);
+        if !force && current_end_frame - t.last_compressed_frame < t.cfg.every_frames {
+            return Ok(());
+        }
+        if t.valid <= t.cfg.budget_tokens {
+            return Ok(());
+        }
+        let (Some(omega), Some(grid_w)) = (&t.omega, t.grid_w) else {
+            return Err(Error::Geometry(
+                "TriAttention cache without its geometry (KvCache::set_tri_geometry)".into(),
+            ));
+        };
+        let stride = *cap * tpf;
+        let b = Budget::new(&t.cfg, t.valid, sink_t, tpf);
+        let dyn_len = b.dynamic_len;
+        let scores = if b.dynamic_keep > 0 && dyn_len > 0 {
+            let global_end = current_end_frame * tpf;
+            let g = TriScore {
+                tpf,
+                grid_w,
+                // Tail-anchored: the dynamic region's first row sits
+                // `valid − sink` rows before the global end.
+                pos0: global_end.checked_sub(t.valid - sink_t).ok_or_else(|| {
+                    Error::Geometry(format!(
+                        "TriAttention: {} valid rows past a global end of {global_end} tokens",
+                        t.valid
+                    ))
+                })?,
+                current_end_frame,
+                offsets: t.cfg.offset_count(),
+                agg_max: t.cfg.offsets == longlive_core::triattn::OffsetAgg::Max,
+            };
+            let out = be.alloc_words(t.layers * heads * dyn_len);
+            for (li, kl) in k.iter().enumerate() {
+                be.kv_tri_scores(
+                    kl,
+                    heads,
+                    stride,
+                    hd,
+                    *half,
+                    sink_t,
+                    dyn_len,
+                    &t.stats,
+                    li * t.layer_len,
+                    omega,
+                    &g,
+                    &out,
+                    li * heads * dyn_len,
+                );
+            }
+            be.download(&out)
+        } else {
+            Vec::new()
+        };
+        let keep = plan_keep(&t.cfg, &b, &scores, t.layers, heads, t.valid);
+        let uploads: Vec<B::Buf> = keep.iter().map(|k| be.upload_words(k)).collect();
+        for li in 0..t.layers {
+            let kb = &uploads[li.min(uploads.len() - 1)];
+            for bufs in [&mut *k, &mut *v] {
+                be.kv_gather(
+                    &bufs[li], heads, stride, hd, *half, kb, 0, b.new_len, &t.spare,
+                );
+                std::mem::swap(&mut bufs[li], &mut t.spare);
+            }
+        }
+        t.valid = b.new_len;
+        t.last_compressed_frame = current_end_frame;
+        Ok(())
+    }
+
+    /// The reference's `roll_and_insert` on a TriAttention cache: the
+    /// oldest `over` non-sink rows go, the rest move down after the sink.
+    fn tri_roll(&mut self, be: &B, over: usize) -> Result<()> {
+        let Self {
+            k,
+            v,
+            tri,
+            heads,
+            head_dim,
+            tpf,
+            cap,
+            sink,
+            half,
+            ..
+        } = self;
+        let t = tri.as_mut().expect("a TriAttention cache");
+        let (heads, hd, sink_t, stride) = (*heads, *head_dim, *sink * *tpf, *cap * *tpf);
+        if t.valid < sink_t + over {
+            return Err(Error::Geometry(format!(
+                "KV cache of {} rows cannot evict {over} past a {sink_t}-row sink",
+                t.valid
+            )));
+        }
+        let new = t.valid - over;
+        let rows: Vec<u32> = (0..sink_t as u32)
+            .chain((sink_t + over) as u32..t.valid as u32)
+            .collect();
+        let keep: Vec<u32> = (0..heads).flat_map(|_| rows.iter().copied()).collect();
+        let kb = be.upload_words(&keep);
+        for li in 0..t.layers {
+            for bufs in [&mut *k, &mut *v] {
+                be.kv_gather(&bufs[li], heads, stride, hd, *half, &kb, 0, new, &t.spare);
+                std::mem::swap(&mut bufs[li], &mut t.spare);
+            }
+        }
+        t.valid = new;
         Ok(())
     }
 
@@ -782,6 +1094,21 @@ impl<B: Backend> KvCache<B> {
     /// window moves up (on the device, every layer, before the block runs).
     pub fn begin_block(&mut self, be: &B, start: usize, frames: usize) -> Result<()> {
         if self.last_start == Some(start) && self.block_frames == frames {
+            return Ok(());
+        }
+        if self.tri.is_some() {
+            // Appended after the valid rows; the oldest non-sink rows roll
+            // out when they would not fit (the reference's eviction rule).
+            let tokens = frames * self.tpf;
+            let valid = self.tri.as_ref().expect("checked").valid;
+            if valid + tokens > self.cap * self.tpf {
+                self.tri_roll(be, valid + tokens - self.cap * self.tpf)?;
+            }
+            let t = self.tri.as_mut().expect("checked");
+            t.write = (0, t.valid, tokens);
+            t.pending = tokens;
+            self.last_start = Some(start);
+            self.block_frames = frames;
             return Ok(());
         }
         if let Memory::MemRope {
@@ -896,6 +1223,9 @@ impl<B: Backend> KvCache<B> {
 
     /// Valid frames (all of them once the cache is full).
     pub fn frames(&self) -> usize {
+        if let Some(t) = &self.tri {
+            return (t.valid + t.pending).div_ceil(self.tpf);
+        }
         match self.memory {
             Memory::Window | Memory::Relative => {
                 self.slot_frame.iter().filter(|s| s.is_some()).count()
@@ -929,6 +1259,53 @@ impl<B: Backend> KvCache<B> {
         let stride = self.cap * tpf;
         if let Some(q4) = &self.kv4 {
             self.attend_kv4(be, q4, li, q, k, v, n, out);
+            return;
+        }
+        if let Some(t) = &self.tri {
+            // A token prefix: the block's rows (or a recache's tail) stored
+            // once, every query attending to the whole prefix.
+            let (from, row, len) = t.write;
+            if len > 0 {
+                be.kv_store(
+                    k,
+                    n,
+                    from,
+                    len,
+                    heads,
+                    hd,
+                    &self.k[li],
+                    row,
+                    stride,
+                    self.half,
+                );
+                be.kv_store(
+                    v,
+                    n,
+                    from,
+                    len,
+                    heads,
+                    hd,
+                    &self.v[li],
+                    row,
+                    stride,
+                    self.half,
+                );
+            }
+            let rows = t.valid + t.pending;
+            if self.strided {
+                attn_kv(&self.k[li], &self.v[li], rows, stride, self.half);
+            } else {
+                let (pk, pv) = self.pack.as_ref().expect("a packing cache");
+                let len = rows * hd;
+                for h in 0..heads {
+                    be.copy(&self.k[li], h * stride * hd, pk, h * len, len);
+                    be.copy(&self.v[li], h * stride * hd, pv, h * len, len);
+                }
+                match attn8.pv8() {
+                    None => be.attention(q, pk, pv, heads, n, rows, hd, out),
+                    Some(pv8) => be.attention_qk8(q, pk, pv, heads, n, rows, hd, pv8, out),
+                }
+            }
             return;
         }
         // One store per run of slots, all heads at once.
@@ -1198,8 +1575,15 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
         }
         let (gh, gw) = (lh / c.patch, lw / c.patch);
         let tpf = gh * gw;
+        if cfg.tri.is_some() && (cfg.shot_sink || cfg.shot_clean_recache) {
+            return Err(Error::Geometry(
+                "TriAttention's KV compression is LongLive 1.0's window: no shot sinks or shot recaches"
+                    .into(),
+            ));
+        }
         let new_cache = || -> Result<KvCache<B>> {
             let mut cache = KvCache::new(be, c.layers, c.heads, c.head_dim, tpf, &cfg)?;
+            cache.set_tri_geometry(be, gw, c.rope_theta);
             match cfg.memory {
                 Memory::MemRope { .. } => {
                     let t = longlive_core::rope::rope_table(c, (cfg.cap_frames, gh, gw), 0);
@@ -1546,6 +1930,10 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
             }
         }
         self.remember(be, start, nf);
+        self.cache.end_block(be, start + nf)?;
+        if let Some(neg) = self.neg.as_mut() {
+            neg.end_block(be, start + nf)?;
+        }
         self.next_frame += nf;
         self.blocks_done += 1;
         Ok(&self.x)
@@ -1661,6 +2049,11 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
 
     /// Memory blocks need the window cache and one forward per block.
     fn check_memory_blocks(&self) -> Result<()> {
+        if self.cfg.tri.is_some() {
+            return Err(Error::Geometry(
+                "memory blocks are frame slots (no TriAttention-compressed cache)".into(),
+            ));
+        }
         if self.cfg.memory != Memory::Window {
             return Err(Error::Geometry(
                 "memory blocks need the window cache (LongLive 2.0)".into(),
@@ -1830,6 +2223,10 @@ impl<'a, B: Backend> CausalRollout<'a, B> {
                 (&cos, &sin),
                 neg,
             );
+        }
+        self.cache.recache_done(be, done)?;
+        if let Some(neg) = self.neg.as_mut() {
+            neg.recache_done(be, done)?;
         }
         Ok(())
     }

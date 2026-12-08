@@ -144,7 +144,9 @@ critique / best-of-n selection need a VLM in the loop and a budget of
 regenerations, which is a serving decision more than a runtime one; the
 runtime already gives what they need (a seed per run, per-shot scripts, a
 cheap `--synthetic` dry run). Whether the anchor memory helps on real
-weights is **unmeasured**: nothing in this repo has run on a GPU yet. The
+weights is **unmeasured**: the real-weight rounds (`docs/runs/2026-12-06-…`,
+`2026-12-07-runpod-pro6000-studio`) show cuts that take and cuts that do
+not with and without it, and no consistency score was computed. The
 recall's weights (2 / 1) are a first guess, recorded here so a measurement
 can replace them.
 
@@ -641,7 +643,148 @@ h3-rs, the inputs are bf16-representable (the device rounds uploads to
 bf16, and an E4M3 code of an f32 value and of its bf16 rounding differ now
 and then) and the FP8 cases take the oracle's slack: the P roundings within
 2⁻¹⁴ (relative) of an E4M3 boundary, where a kernel's own `exp2` may land
-on the other side. Not yet run on a GPU; no speed measured.
+on the other side. On the RTX PRO 6000 Server Edition (600 W,
+595.112.07) the CUDA kernels pass the checker and LongLive 2.0's 509 frames
+at 1280×704 take 39.3 s in bf16, 35.4 s with `qk8`, 32.5 s with `pv8`,
+clean (`docs/runs/2026-12-08-runpod-pro6000-suite`).
+
+## TriAttention KV compression (`--kv-compress`, `longlive_core::triattn`)
+
+TriAttention (Mao et al., arXiv 2604.04921; `WeianMao/triattention`,
+`longlive/kv_compression.py`, Apache-2.0) prunes LongLive 1.0's
+local-attention window to a token budget without a forward pass: every
+cached key is scored against the model's calibrated mean query per layer,
+head and RoPE frequency pair, by trigonometry alone. The port keeps the
+reference's semantics and holds them to the reference's own numbers:
+
+- **Score.** For a cached key `k` at absolute position `p` (frame `f`,
+  grid `(h, w)`) the RoPE is undone analytically (`k_pre = k · e^{−i·p·ω}`
+  per pair, the three Wan axes with their own `ω`), `φ = arg(q̄ · conj(k_pre))`
+  is the phase against the calibrated mean query `q̄`, and the score at a
+  future query frame `f_end + δ` is `Σ_pairs |q̄||k| cos(δ'·ω_t + φ) + (|q| −
+  |q̄|)|k|`, with `δ' = f_end − f + δ` on the temporal pairs and no offset on
+  the spatial ones (a query in the same grid cell). The offsets `δ = 1, 2, 4,
+  … ≤ offset_max_frames` are averaged (`mean`) or maxed. `scores_reference`
+  is the oracle; `Backend::kv_tri_scores` runs it on the cache in place (one
+  thread per row and head: `kv_tri.wgsl`, `fw_kv_tri_scores`; the CUDA
+  kernel reads the bf16 cache, WebGPU the f32 or packed-f16 one).
+- **Positions are tail-anchored.** The reference rebuilds its position state
+  from scratch on every call (`_sync_position_state`): the sink rows sit at
+  `0 .. sink`, every other row `i` at `global_end − (local_end − sink) + (i −
+  sink)`, so the last valid row is the most recent token and the dynamic
+  region counts back from it contiguously, whatever rows earlier
+  compressions removed. The port repeats that (`TriScore::pos0 = global_end
+  − (valid − sink)`): a kept old row is scored as if it were a recent one.
+  It is the released behaviour, not a derived position, so it is copied,
+  not fixed.
+- **Budget.** `keep_count = min(budget, seq)`; the sink has priority over the
+  tail (`keep_last_frames`), the tail over the dynamic region
+  (`Budget::new`); `dynamic_keep` rows of the dynamic region survive. The
+  released `triattention_120f.yaml` (sink 3, budget 9360 = half of 12 ×
+  1560, keep the last 3 frames) leaves `dynamic_keep = 0`: the sink and the
+  tail fill the budget and every other row goes; the interactive config
+  (sink 1) keeps 3120 dynamic rows. `protect_sink: false` (a sink that can
+  be pruned) is not ported: the port always protects it.
+- **Ranking.** Per row the scores are normalised to zero mean and unit
+  variance (population std, floored at 1e-6), then top-k per (layer, head)
+  (`layer_perhead`: every layer keeps its own rows) or per head over the
+  layers' mean or max (`perhead`: every layer keeps the same rows). Ties go
+  to the lower index; the reference's optional 1e-6 CPU noise is not
+  reproducible and not ported. The kept rows are `sink ∪ picks ∪ tail`,
+  sorted; `Backend::kv_gather` compacts K and V per head into a spare
+  buffer, which is swapped in (`fw_kv_gather`; an in-place gather would race
+  across heads).
+- **When.** After every block's clean rewrite, `maybe_compress` runs when
+  `current_end_frame − last_compressed ≥ every_frames` and the cache holds
+  more than the budget; after a prompt switch's recache the interactive
+  recipe forces one with `current_end_frame = done` (`_recache_then_compress`).
+  The recache itself follows the reference's recompute: `local_end` stays
+  and the replayed tokens land in `[max(local_end − n, sink), local_end)`,
+  the sink only when the recache starts at frame 0, so the last `local_end −
+  write_start` of them overwrite whatever the compressions had kept there
+  (a `local_start` below 0, a cache compressed below the replayed length,
+  is clamped to 0: the reference would slice from a negative index).
+
+The cache becomes a token prefix (`TriState`: `valid` committed rows, the
+block appended after them until `end_block` commits it; a block that does
+not fit rolls the oldest non-sink rows out, the reference's
+`roll_and_insert`), attended whole, so `CausalConfig::tri` excludes MemRoPE
+/ Infinity-RoPE, the 4-bit cache, pinned shot sinks and memory blocks (all
+of them frame-slot machinery). `make_triattention_fixture.py` runs the
+released `LongLiveKVCompressor` on a tiny random cache (four cases: both
+pruning modes, both offset aggregations, both layer aggregations, with and
+without a sink) and `tests/triattention.rs` holds the oracles and the CPU
+ops to its raw scores (2e-5 relative), its kept rows and compacted caches
+(exactly). `check` holds the device ops (f32 and 16-bit caches, both
+aggregations) and two compressed tiny rollouts with switches (every block /
+every other block, so the roll runs too) to the CPU. The cache bookkeeping
+around the compressor (roll, recache writes, the forced compression) is
+transcribed from `causal_model.py` / `patches.py` and checked GPU against
+CPU, not against a PyTorch run end to end: the reference has no
+single-process fixture path for it.
+
+The released calibration (`assets/triattention/`, 30 layers × 12 heads × 64
+pairs, converted torch-free by `scripts/convert_triattention_stats.py` from
+the strided complex views of `calibration_stats_81f.pt`) is for
+Wan2.1-T2V-1.3B only; `TriStats::check` refuses another model. Not yet run
+on real weights or measured: the paper's claim is 2.5–3× faster attention
+at 50 % of the window with equal video quality; here the window is 12
+frames, so the saving is in the K/V-cached attention of LongLive 1.0 and
+small at 480p. `--kv-compress` on `long` and `serve` is opt-in; the variant
+`longlive-tri` turns it on with the released recipe and that calibration
+compiled into the binary (`TriStats::longlive_1_3b`, 277 KB, also
+`--kv-compress builtin`), so a studio catalog entry needs no file beside the
+LongLive 1.0 weights. The budget and the rest of the recipe stay overridable
+(`--kv-budget`, `--kv-compress FILE`), and the variant is otherwise
+`longlive`: the same LoRA, window, switch recache and shapes.
+
+## Scope against the LongLive releases (decided 2026-12-08)
+
+What the LongLive repositories offer that this repo does not port, and why:
+
+- **Sequence-parallel inference** (LongLive 2.0's `inference.yaml`
+  `sequence_parallel`): the DiT's token sequence split across several GPUs
+  with an all-to-all around attention (Ulysses). It is a multi-GPU
+  programme; the engine here runs on one card by design (one backend, one
+  stream, `serve` on one GPU of a box), and the real-weight numbers it
+  reports are one-card numbers. Multi-GPU is out of scope until a one-card
+  path is too slow for a wanted variant, which no measured run shows.
+- **Async decoding** (`inference.streaming_vae` + `vae_device`:
+  the release moves the VAE to a second device and decodes a block while
+  the next denoises): on one card the GPU is busy with the denoise, so the
+  decode cannot overlap with it; the kernels only serialise on the stream.
+  What overlaps already is the host work: `serve` hands each block's frames
+  to the JPEG thread, `long` writes Y4M while the next block's kernels run,
+  and TAEHV / the Wan VAE queue the decode without waiting for the device
+  (`Decoder::block`). The decode is 13–19 % of a LongLive 2.0 block on the
+  Server Edition (0.34 s of 2.59 s with TAEHV, `docs/runs/2026-12-06-
+  runpod-pro6000-real-weights`; the Wan VAE 107 s of a 509-frame clip,
+  `…-12-08-runpod-pro6000-vae-gemm`). A second CUDA stream would only
+  pay where the denoise leaves SMs idle, which the GPU-bound step does not;
+  it would be measured before it was kept.
+- **FP8 PTQ** (TorchAO's recipe in `configs/fp8/`): covered by `--weights
+  mxfp8` (W8A8 block-scaled, cuBLASLt on sm_100+), measured and clean
+  (`…-12-08-runpod-pro6000-suite`); the release's per-tensor FP8 is not
+  reproduced bit for bit, since a stored FP8 file of theirs is not published.
+- **LongLive-H3 and FastH3-Omni as agent generators** (Agentic LongLive's
+  `backends/h3.py`, `workers/longlive_h3/`): the H3 generators are another
+  model family (MiniMax-H3, audio-video, 1344×768 at 24 fps) and live in
+  h3-rs, which runs `Andyson/LongLive-H3` as `h3 generate --variant
+  longlive-h3` (h3-rs PR 16: the chunked sampler with exact K/V caching of
+  finished chunks, held to the release at 4.6e-7). What the agent adds on
+  top of that worker is the *sink layout*: memory pictures entered as short
+  shots at `ref_seconds` on H3's 40-tick rotary clock, the generated media
+  shifted to `video_start_seconds`, with token masks keeping a picture's
+  foreground; that is an h3-rs feature (its `serve` takes `refs` for Ref2VA
+  but has no `ref_seconds` / `video_start_seconds`), and the studio would
+  need a second engine kind for a per-shot (not streaming) generator.
+  Neither is in this repo; longlive-studio's `docs/agentic.md` keeps the
+  plan.
+- **Long-WAM** (the LongLive repo's robot world-action models, Apache-2.0
+  checkpoints for LIBERO / RoboTwin / RoboCasa / YAM): an action-conditioned
+  video model for robot policies, a different input contract (proprioception
+  and actions, not prompts) and a different consumer. Out of scope for a
+  video studio.
 
 ## LongLive Studio (`longlive serve`)
 
@@ -669,6 +812,31 @@ the model's frame rate, catching up to the live edge at up to 1.5× instead
 of skipping frames. The HTTP thread only reads the job table, so polling
 never waits on the GPU. The server binds 127.0.0.1 and answers CORS for one
 origin only.
+
+**Memory pictures.** A production's shot may carry Agentic LongLive's
+pictures (`memory`: `G` with its caption, the Ms with the prompts they
+were drawn from and their watermarks, and the route) as base64 PNG /
+JPEGs. The HTTP thread decodes them (so a bad picture is a 400, not a
+failed job) and requests their texts from the text thread like prompts; a
+key the job already holds may come without its image, so the studio sends
+each picture once. The engine keeps the Wan 2.2 VAE encoder resident
+(`--vae DIR`, the decoder's tree; the synthetic engine builds a tiny one),
+encodes a new key once into a clean block (the picture fitted to the
+canvas, held 29 frames: `memory_block`) and, before the shot's first
+block, runs `MemoryChain::start_shot`: whatever the route, the chain
+writes what is new (`G` at 0, each M after the newest lower-watermark M)
+so later Ms carry the history, then loads the route's blocks into an
+emptied cache and the shot's first block runs at the gap φ, pinned. The
+earlier shots' video K/V are gone, as in the release; a picture shot
+after the first therefore must cut, and the anchor `recall` (a latent
+prefill, the other memory) does not combine with it. The `pictures` event
+records the route, the Ms written, the clock positions, `video_start` and
+the encode / chain times, so a run can be read back. The 4-bit K/V cache
+refuses memory blocks, so the NVFP4 variants take no pictures
+(`/api/info` `pictures`). Held over HTTP on the tiny model
+(`tests/serve.rs`: the chain's positions 16 / 8 / 16 for keep, drop and
+recall); not yet run on real weights, and the release's gain (revisit
+consistency 15 → 55 on LongStory-Online) is not yet measured here.
 
 ## Decode on tensor cores
 

@@ -60,6 +60,7 @@ footer { color: var(--muted); font-size: 0.85rem; }
       <tr><th><code>--variant</code></th><th>What it is</th><th>Measured on an RTX PRO 6000 Server Edition (600 W)</th></tr>
       <tr><td>longlive</td><td>LongLive 1.0: Wan2.1-T2V-1.3B + rank-256 LoRA, 832×480, 16 fps; a new prompt recaches the window</td><td>20.8 fps, first frames 0.38 s</td></tr>
       <tr><td>longlive-infinity</td><td>LongLive 1.0 with Infinity-RoPE: keys rotated at their rank in the cache</td><td>–</td></tr>
+      <tr><td>longlive-tri</td><td>LongLive 1.0 with TriAttention: the window pruned to half its tokens after every block, on the released calibration</td><td>–</td></tr>
       <tr><td>longlive2</td><td>LongLive 2.0: Wan2.2-TI2V-5B, 1280×704, 24 fps, scene cuts with pinned shot sinks, anchor memory, I2V</td><td>12.9–13.2 fps</td></tr>
       <tr><td>history-forcing</td><td>History Forcing with MemRoPE memory (evaluation only: its weights carry no licence)</td><td>19.7 fps</td></tr>
       <tr><td>self-forcing</td><td>Self-Forcing, the causal Wan 1.3B LongLive starts from</td><td>–</td></tr>

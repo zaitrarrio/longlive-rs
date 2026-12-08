@@ -68,6 +68,7 @@ const FP4: &str = include_str!("shaders/fp4.wgsl");
 const KV4_AMAX: &str = include_str!("shaders/kv4_amax.wgsl");
 const KV4_STORE: &str = include_str!("shaders/kv4_store.wgsl");
 const KV4_LOAD: &str = include_str!("shaders/kv4_load.wgsl");
+const KV_TRI: &str = include_str!("shaders/kv_tri.wgsl");
 /// Decoders the MXFP8 / NVFP4 GEMMs' `load_w` calls, powers of two by bitcast.
 const BLOCKFP_DECODE: &str = "
 fn e4m3_val(b: u32) -> f32 {
@@ -1765,6 +1766,96 @@ impl Backend for Wgpu {
         self.dispatch(&pipe, &p, &[src, dst], Self::grid(items.div_ceil(256)));
     }
     // ---- end 4-bit K/V cache
+
+    // ---- TriAttention
+    fn kv_tri_scores(
+        &self,
+        k: &GBuf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        row0: usize,
+        rows: usize,
+        stats: &GBuf,
+        stats_off: usize,
+        omega: &GBuf,
+        g: &longlive_core::triattn::TriScore,
+        out: &GBuf,
+        out_off: usize,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        assert!(g.offsets <= 8, "kv_tri_scores: at most 8 offsets");
+        let (tc, hc, _) = longlive_core::triattn::freq_split(d);
+        let pipe = self.pipeline("kv_tri_scores", || KV_TRI.to_string());
+        let p = [
+            0,
+            heads,
+            stride,
+            d,
+            usize::from(half),
+            row0,
+            rows,
+            stats_off,
+            out_off,
+            g.tpf,
+            g.grid_w,
+            g.pos0,
+            g.current_end_frame,
+            g.offsets,
+            usize::from(g.agg_max),
+            tc,
+            hc,
+            0,
+            0,
+            0,
+        ]
+        .map(|v| v as u32);
+        // `keep` is unused by op 0: the omega buffer stands in for it.
+        self.dispatch(
+            &pipe,
+            &p,
+            &[k, stats, omega, omega, out],
+            Self::grid((heads * rows).div_ceil(256)),
+        );
+    }
+
+    fn kv_gather(
+        &self,
+        src: &GBuf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        keep: &GBuf,
+        keep_off: usize,
+        n: usize,
+        dst: &GBuf,
+    ) {
+        if n == 0 {
+            return;
+        }
+        let pipe = self.pipeline("kv_tri_gather", || KV_TRI.to_string());
+        let words = heads * n * d / if half { 2 } else { 1 };
+        let mut p = [0u32; 20];
+        p[0] = 1;
+        p[1] = heads as u32;
+        p[2] = stride as u32;
+        p[3] = d as u32;
+        p[4] = u32::from(half);
+        p[17] = keep_off as u32;
+        p[18] = n as u32;
+        // stats / omega are unused by op 1: the keep buffer stands in for them.
+        self.dispatch(
+            &pipe,
+            &p,
+            &[src, keep, keep, keep, dst],
+            Self::grid(words.div_ceil(256)),
+        );
+    }
+    // ---- end TriAttention
 
     fn attention_kv(
         &self,
