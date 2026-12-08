@@ -188,6 +188,14 @@ enum Cmd {
         /// well, implies qk8), dense and K/V-cached self-attention only.
         #[arg(long, default_value = "off")]
         attn8: longlive_core::attn8::Attn8,
+        /// TriAttention's KV compression (LongLive 1.0 variants): the
+        /// converted calibration stats (`longlive long --kv-compress`), or
+        /// `synthetic` with --synthetic; the released recipe otherwise.
+        #[arg(long)]
+        kv_compress: Option<PathBuf>,
+        /// Tokens the compressed cache keeps (default: half the window).
+        #[arg(long)]
+        kv_budget: Option<usize>,
         #[arg(long)]
         ffn_chunk: Option<usize>,
         /// Precomputed prompts (`longlive encode --out-dir`): cached at load,
@@ -498,6 +506,8 @@ fn main() -> Result<()> {
             max_production_seconds,
             weights,
             attn8,
+            kv_compress,
+            kv_budget,
             ffn_chunk,
             gallery,
             allow_origin,
@@ -522,6 +532,8 @@ fn main() -> Result<()> {
                 decoder,
                 quant: weights,
                 attn8,
+                kv_compress,
+                kv_budget,
                 width,
                 height,
                 max_seconds,

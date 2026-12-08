@@ -103,6 +103,11 @@ shots.txt`: one per line, `N | prompt` for N blocks, `~` for a switch). A
 new shot recaches the window under its prompt, as LongLive's interactive
 mode does. The Y4M streams out block by block (`ffmpeg -i fox.y4m fox.mp4`).
 
+`--kv-compress assets/triattention/longlive-1.3b-calibration-81f.safetensors`
+adds TriAttention's KV compression (the window pruned to `--kv-budget`
+tokens, half of it by default, after every block and every switch); see
+`docs/design.md`.
+
 ### LongLive 2.0: multi-shot, I2V
 
 ```bash

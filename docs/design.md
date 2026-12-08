@@ -648,6 +648,90 @@ on the other side. On the RTX PRO 6000 Server Edition (600 W,
 at 1280×704 take 39.3 s in bf16, 35.4 s with `qk8`, 32.5 s with `pv8`,
 clean (`docs/runs/2026-12-08-runpod-pro6000-suite`).
 
+## TriAttention KV compression (`--kv-compress`, `longlive_core::triattn`)
+
+TriAttention (Mao et al., arXiv 2604.04921; `WeianMao/triattention`,
+`longlive/kv_compression.py`, Apache-2.0) prunes LongLive 1.0's
+local-attention window to a token budget without a forward pass: every
+cached key is scored against the model's calibrated mean query per layer,
+head and RoPE frequency pair, by trigonometry alone. The port keeps the
+reference's semantics and holds them to the reference's own numbers:
+
+- **Score.** For a cached key `k` at absolute position `p` (frame `f`,
+  grid `(h, w)`) the RoPE is undone analytically (`k_pre = k · e^{−i·p·ω}`
+  per pair, the three Wan axes with their own `ω`), `φ = arg(q̄ · conj(k_pre))`
+  is the phase against the calibrated mean query `q̄`, and the score at a
+  future query frame `f_end + δ` is `Σ_pairs |q̄||k| cos(δ'·ω_t + φ) + (|q| −
+  |q̄|)|k|`, with `δ' = f_end − f + δ` on the temporal pairs and no offset on
+  the spatial ones (a query in the same grid cell). The offsets `δ = 1, 2, 4,
+  … ≤ offset_max_frames` are averaged (`mean`) or maxed. `scores_reference`
+  is the oracle; `Backend::kv_tri_scores` runs it on the cache in place (one
+  thread per row and head: `kv_tri.wgsl`, `fw_kv_tri_scores`; the CUDA
+  kernel reads the bf16 cache, WebGPU the f32 or packed-f16 one).
+- **Positions are tail-anchored.** The reference rebuilds its position state
+  from scratch on every call (`_sync_position_state`): the sink rows sit at
+  `0 .. sink`, every other row `i` at `global_end − (local_end − sink) + (i −
+  sink)`, so the last valid row is the most recent token and the dynamic
+  region counts back from it contiguously, whatever rows earlier
+  compressions removed. The port repeats that (`TriScore::pos0 = global_end
+  − (valid − sink)`): a kept old row is scored as if it were a recent one.
+  It is the released behaviour, not a derived position, so it is copied,
+  not fixed.
+- **Budget.** `keep_count = min(budget, seq)`; the sink has priority over the
+  tail (`keep_last_frames`), the tail over the dynamic region
+  (`Budget::new`); `dynamic_keep` rows of the dynamic region survive. The
+  released `triattention_120f.yaml` (sink 3, budget 9360 = half of 12 ×
+  1560, keep the last 3 frames) leaves `dynamic_keep = 0`: the sink and the
+  tail fill the budget and every other row goes; the interactive config
+  (sink 1) keeps 3120 dynamic rows. `protect_sink: false` (a sink that can
+  be pruned) is not ported: the port always protects it.
+- **Ranking.** Per row the scores are normalised to zero mean and unit
+  variance (population std, floored at 1e-6), then top-k per (layer, head)
+  (`layer_perhead`: every layer keeps its own rows) or per head over the
+  layers' mean or max (`perhead`: every layer keeps the same rows). Ties go
+  to the lower index; the reference's optional 1e-6 CPU noise is not
+  reproducible and not ported. The kept rows are `sink ∪ picks ∪ tail`,
+  sorted; `Backend::kv_gather` compacts K and V per head into a spare
+  buffer, which is swapped in (`fw_kv_gather`; an in-place gather would race
+  across heads).
+- **When.** After every block's clean rewrite, `maybe_compress` runs when
+  `current_end_frame − last_compressed ≥ every_frames` and the cache holds
+  more than the budget; after a prompt switch's recache the interactive
+  recipe forces one with `current_end_frame = done` (`_recache_then_compress`).
+  The recache itself follows the reference's recompute: `local_end` stays
+  and the replayed tokens land in `[max(local_end − n, sink), local_end)`,
+  the sink only when the recache starts at frame 0, so the last `local_end −
+  write_start` of them overwrite whatever the compressions had kept there
+  (a `local_start` below 0, a cache compressed below the replayed length,
+  is clamped to 0: the reference would slice from a negative index).
+
+The cache becomes a token prefix (`TriState`: `valid` committed rows, the
+block appended after them until `end_block` commits it; a block that does
+not fit rolls the oldest non-sink rows out, the reference's
+`roll_and_insert`), attended whole, so `CausalConfig::tri` excludes MemRoPE
+/ Infinity-RoPE, the 4-bit cache, pinned shot sinks and memory blocks (all
+of them frame-slot machinery). `make_triattention_fixture.py` runs the
+released `LongLiveKVCompressor` on a tiny random cache (four cases: both
+pruning modes, both offset aggregations, both layer aggregations, with and
+without a sink) and `tests/triattention.rs` holds the oracles and the CPU
+ops to its raw scores (2e-5 relative), its kept rows and compacted caches
+(exactly). `check` holds the device ops (f32 and 16-bit caches, both
+aggregations) and two compressed tiny rollouts with switches (every block /
+every other block, so the roll runs too) to the CPU. The cache bookkeeping
+around the compressor (roll, recache writes, the forced compression) is
+transcribed from `causal_model.py` / `patches.py` and checked GPU against
+CPU, not against a PyTorch run end to end: the reference has no
+single-process fixture path for it.
+
+The released calibration (`assets/triattention/`, 30 layers × 12 heads × 64
+pairs, converted torch-free by `scripts/convert_triattention_stats.py` from
+the strided complex views of `calibration_stats_81f.pt`) is for
+Wan2.1-T2V-1.3B only; `TriStats::check` refuses another model. Not yet run
+on real weights or measured: the paper's claim is 2.5–3× faster attention
+at 50 % of the window with equal video quality; here the window is 12
+frames, so the saving is in the K/V-cached attention of LongLive 1.0 and
+small at 480p. `--kv-compress` on `long` and `serve` is opt-in.
+
 ## LongLive Studio (`longlive serve`)
 
 LongLive's point is that the video is never finished: it is generated a

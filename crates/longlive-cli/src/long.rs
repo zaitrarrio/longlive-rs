@@ -13,7 +13,7 @@ use longlive_core::{
     weights::{SafetensorsDir, Synthetic, WeightSource, missing, wan_manifest},
 };
 use longlive_model::{
-    causal::{BlockInput, CausalConfig, CausalRollout},
+    causal::{BlockInput, CausalConfig, CausalRollout, KvCompress},
     dit::WanDit,
     memory::{Anchor, AnchorBank, Recall},
     script::{SCENE_CUT_PREFIX, Script},
@@ -165,6 +165,89 @@ pub enum KvQuant {
     Off,
 }
 
+/// TriAttention's ranking unit (`kv_pruning_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KvPruning {
+    /// Top-k per (layer, head): every layer keeps its own rows (the
+    /// released configs).
+    LayerPerHead,
+    /// Top-k per head over the layers' aggregated scores: every layer keeps
+    /// the same rows.
+    PerHead,
+}
+
+/// How the geometric frame offsets combine (`kv_score_aggregation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KvScoreAgg {
+    Mean,
+    Max,
+}
+
+/// How `per-head` pruning aggregates the layers (`kv_perhead_layer_aggregation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KvLayerAgg {
+    /// The mean of the layers' normalised scores (`mean_of_layer_max`).
+    Mean,
+    Max,
+}
+
+/// `--kv-compress …` as a [`KvCompress`] for a model and window.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_compress(
+    stats: &Path,
+    synthetic: bool,
+    cfg: &WanConfig,
+    ccfg: &CausalConfig,
+    tpf: usize,
+    budget: Option<usize>,
+    every: Option<usize>,
+    keep_last: Option<usize>,
+    pruning: KvPruning,
+    score_agg: KvScoreAgg,
+    layer_agg: KvLayerAgg,
+    offset_max: usize,
+) -> Result<KvCompress> {
+    use longlive_core::triattn::{OffsetAgg, Pruning, TriConfig, TriStats};
+    let stats = if stats == Path::new("synthetic") {
+        if !synthetic {
+            bail!("--kv-compress synthetic needs --synthetic; give the converted calibration file");
+        }
+        TriStats::synthetic(cfg.layers, cfg.heads, cfg.head_dim / 2, 11)
+    } else {
+        TriStats::load(stats).with_context(|| format!("reading {}", stats.display()))?
+    };
+    let window = ccfg.cap_frames * tpf;
+    let mut tri = TriConfig::released(budget.unwrap_or(window / 2), ccfg.block_frames);
+    if let Some(e) = every {
+        tri.every_frames = e.max(1);
+    }
+    if let Some(k) = keep_last {
+        tri.keep_last_frames = k;
+    }
+    tri.pruning = match pruning {
+        KvPruning::LayerPerHead => Pruning::LayerPerHead,
+        KvPruning::PerHead => Pruning::PerHead {
+            layer_max: layer_agg == KvLayerAgg::Max,
+        },
+    };
+    tri.offsets = match score_agg {
+        KvScoreAgg::Mean => OffsetAgg::Mean,
+        KvScoreAgg::Max => OffsetAgg::Max,
+    };
+    tri.offset_max_frames = offset_max;
+    if tri.budget_tokens >= window {
+        bail!(
+            "--kv-budget {} is not below the {}-frame window of {window} tokens",
+            tri.budget_tokens,
+            ccfg.cap_frames
+        );
+    }
+    Ok(KvCompress {
+        cfg: tri,
+        stats: std::sync::Arc::new(stats),
+    })
+}
+
 /// Cross-shot memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum MemoryMode {
@@ -258,6 +341,33 @@ pub struct LongArgs {
     /// Latent frames kept at the front of the cache.
     #[arg(long)]
     pub sink_frames: Option<usize>,
+    /// TriAttention's KV compression of the window (LongLive 1.0 variants;
+    /// Mao et al., WeianMao/triattention): the model's calibrated query
+    /// statistics, converted with `scripts/convert_triattention_stats.py`
+    /// (`assets/triattention/longlive-1.3b-calibration-81f.safetensors` for
+    /// Wan2.1-T2V-1.3B), or `synthetic` with --synthetic. The cache is
+    /// pruned to --kv-budget tokens after every --kv-compress-every frames
+    /// and after each prompt switch's recache.
+    #[arg(long)]
+    pub kv_compress: Option<PathBuf>,
+    /// Tokens the compressed cache keeps (default: half the window).
+    #[arg(long)]
+    pub kv_budget: Option<usize>,
+    /// Frames between compressions (default: a block).
+    #[arg(long)]
+    pub kv_compress_every: Option<usize>,
+    /// Most recent frames never pruned (default: a block).
+    #[arg(long)]
+    pub kv_keep_last: Option<usize>,
+    #[arg(long, value_enum, default_value_t = KvPruning::LayerPerHead)]
+    pub kv_pruning: KvPruning,
+    #[arg(long, value_enum, default_value_t = KvScoreAgg::Mean)]
+    pub kv_score_agg: KvScoreAgg,
+    #[arg(long, value_enum, default_value_t = KvLayerAgg::Mean)]
+    pub kv_layer_agg: KvLayerAgg,
+    /// Largest geometric frame offset probed by the score (1, 2, 4, … ≤ this).
+    #[arg(long, default_value_t = 128)]
+    pub kv_offset_max: usize,
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
     /// Replay recorded noise instead of the seed: a safetensors file of
@@ -506,6 +616,26 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         bail!("--guidance needs --negative-prompt (or a story's \"negative\")");
     }
     let (lt, lh, lw) = g.latent_for(&cfg);
+    if let Some(stats) = &a.kv_compress {
+        if a.variant.is_longlive2() || a.variant == Variant::HistoryForcing {
+            bail!("--kv-compress is LongLive 1.0's window (longlive, self-forcing)");
+        }
+        let tpf = (lh / cfg.patch) * (lw / cfg.patch);
+        ccfg.tri = Some(kv_compress(
+            stats,
+            a.synthetic,
+            &cfg,
+            &ccfg,
+            tpf,
+            a.kv_budget,
+            a.kv_compress_every,
+            a.kv_keep_last,
+            a.kv_pruning,
+            a.kv_score_agg,
+            a.kv_layer_agg,
+            a.kv_offset_max,
+        )?);
+    }
     // Blocks: a one-frame first block with `independent_first_frame` and no
     // image, then whole blocks.
     let first = if ccfg.independent_first_frame && a.image_latent.is_none() {
@@ -610,6 +740,18 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         ccfg.sampler,
         script.shots.len()
     );
+    if let Some(t) = &ccfg.tri {
+        println!(
+            "TriAttention: budget {} tokens of {}, every {} frames, last {} kept, {:?}, {:?} over {} offsets",
+            t.cfg.budget_tokens,
+            ccfg.cap_frames * (lh / cfg.patch) * (lw / cfg.patch),
+            t.cfg.every_frames,
+            t.cfg.keep_last_frames,
+            t.cfg.pruning,
+            t.cfg.offsets,
+            t.cfg.offset_count()
+        );
+    }
     let mut roll = CausalRollout::new(
         be,
         &dit,

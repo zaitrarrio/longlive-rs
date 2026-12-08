@@ -291,6 +291,29 @@ State and invariants only; the reasoning is in `docs/design.md`.
   the CPU, lavapipe and the RTX PRO 6000 Server Edition's CUDA (`docs/runs/2026-12-08-runpod-pro6000-suite`:
   LongLive 2.0 509 frames, bf16 39.3 s, `qk8` 35.4 s, `pv8` 32.5 s, clean);
   the kernels compile for sm_80 / 89 / 100 / 120.
+- TriAttention KV compression (`--kv-compress STATS` on `long` / `serve`,
+  LongLive 1.0 variants, off by default; `longlive_core::triattn`,
+  `CausalConfig::tri`; docs/design.md "TriAttention KV compression"): the
+  window pruned to `--kv-budget` tokens (default half) after every
+  `--kv-compress-every` frames (a block) and after each switch's recache,
+  by the reference's trigonometric score (`WeianMao/triattention`
+  ee5e2f8, Apache-2.0: RoPE inverted analytically at tail-anchored
+  positions, `cos(δ·ω + φ)` against the calibrated mean query over
+  geometric offsets, per-row normalisation, top-k per (layer, head) or
+  per head, sink and the last frames protected, ties to the lower index;
+  no tie-break noise, `protect_sink: false` not ported). New ops
+  `kv_tri_scores` (one thread per row and head) and `kv_gather` (into a
+  spare buffer, swapped in); the cache becomes a token prefix
+  (`TriState`), so it excludes MemRoPE / Infinity-RoPE, the 4-bit cache,
+  shot sinks and memory blocks. Held to the released compressor's own run
+  on a tiny cache (`make_triattention_fixture.py`, torch 2.15.0+cpu;
+  `tests/triattention.rs`: scores 2e-5, kept rows and compacted caches
+  exact); `check` holds the ops (f32 / f16 caches) and two compressed
+  rollouts with switches to the CPU. The roll / recache / forced-compress
+  bookkeeping is transcribed from the reference, GPU-vs-CPU checked only.
+  Stats: `assets/triattention/longlive-1.3b-calibration-81f.safetensors`
+  (`scripts/convert_triattention_stats.py`, Wan2.1-T2V-1.3B only). Not yet
+  run on real weights or a GPU, no speed number.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero

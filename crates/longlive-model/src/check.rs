@@ -718,6 +718,128 @@ fn ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
         );
     }
 
+    // TriAttention's KV compression ops on a cache filled through kv_store:
+    // the trigonometric scores of a dynamic region (both offset
+    // aggregations) and the per-head gather of kept rows, f32 and 16-bit.
+    for &(heads, rows, cap, d, half, agg_max) in &[
+        (3, 130, 200, 128, false, false),
+        (3, 130, 200, 128, true, true),
+        (2, 64, 96, 64, true, false),
+        (2, 57, 72, 12, false, true),
+    ] {
+        use longlive_core::triattn::{TriScore, TriStats};
+        let (strided, can_half) = be.kv_caps(d);
+        let half = half && can_half;
+        let (tpf, grid_w) = (6, 3);
+        let sink = tpf;
+        let dyn_len = rows - sink - tpf;
+        let stats = TriStats::synthetic(1, heads, d / 2, 40 + heads as u64).table();
+        let om = longlive_core::triattn::omega(d, 10000.0);
+        let g = TriScore {
+            tpf,
+            grid_w,
+            pos0: 4 * tpf + sink,
+            current_end_frame: (4 * tpf + rows) / tpf + 1,
+            offsets: 8,
+            agg_max,
+        };
+        let k = rng.normal(heads * rows * d);
+        let n = rows / 2;
+        // Sorted distinct rows per head, as a compression keeps them.
+        let keep: Vec<u32> = (0..heads)
+            .flat_map(|h| {
+                let mut idx: Vec<u32> = (0..rows as u32).collect();
+                for i in (1..idx.len()).rev() {
+                    let u = (rng.uniform(1, 1.0)[0] + 1.0) * 0.5;
+                    let j = ((u * (i + 1) as f32) as usize).min(i);
+                    idx.swap(i, j);
+                }
+                idx.truncate(n);
+                idx.sort_unstable();
+                let _ = h;
+                idx
+            })
+            .collect();
+        let q = rng.normal(heads * 5 * d);
+        #[allow(clippy::too_many_arguments)]
+        fn fill<T: Backend>(
+            be: &T,
+            k: &[f32],
+            q: &[f32],
+            keep: &[u32],
+            stats: &[f32],
+            om: &[f32],
+            g: &longlive_core::triattn::TriScore,
+            (heads, rows, cap, d, half): (usize, usize, usize, usize, bool),
+            (sink, dyn_len, n, strided): (usize, usize, usize, bool),
+        ) -> (T::Buf, T::Buf, T::Buf) {
+            let kc = be.alloc_kv(heads * cap * d, half);
+            be.kv_store(&be.upload(k), rows, 0, rows, heads, d, &kc, 0, cap, half);
+            let out = be.alloc_words(heads * dyn_len);
+            be.kv_tri_scores(
+                &kc,
+                heads,
+                cap,
+                d,
+                half,
+                sink,
+                dyn_len,
+                &be.upload_table(stats),
+                0,
+                &be.upload_table(om),
+                g,
+                &out,
+                0,
+            );
+            let dst = be.alloc_kv(heads * cap * d, half);
+            be.kv_gather(&kc, heads, cap, d, half, &be.upload_words(keep), 0, n, &dst);
+            // The gathered rows read back through attention where the cache
+            // is read in place, else as they are (CUDA's bf16 cache).
+            let att = be.alloc(5 * heads * d);
+            if strided {
+                let vdst = be.alloc_kv(heads * cap * d, half);
+                be.kv_gather(
+                    &kc,
+                    heads,
+                    cap,
+                    d,
+                    half,
+                    &be.upload_words(keep),
+                    0,
+                    n,
+                    &vdst,
+                );
+                be.attention_kv(&be.upload(q), &dst, &vdst, heads, 5, n, cap, d, half, &att);
+            }
+            (out, dst, att)
+        }
+        let shape = (heads, rows, cap, d, half);
+        let plan = (sink, dyn_len, n, strided);
+        let (go, gd, ga) = fill(be, &k, &q, &keep, &stats, &om, &g, shape, plan);
+        let (co, cd, ca) = fill(cpu, &k, &q, &keep, &stats, &om, &g, shape, plan);
+        let tag = format!(
+            "h{heads} {rows}/{cap} d{d}{}{}",
+            if half { " f16" } else { "" },
+            if agg_max { " max" } else { "" }
+        );
+        p.record(format!("kv tri scores {tag}"), p.dl(go), cpu.download(&co));
+        if strided {
+            p.record(
+                format!("kv gather {tag} (attention)"),
+                p.dl(ga),
+                cpu.download(&ca),
+            );
+        } else {
+            let (g, c) = (be.download(&gd), cpu.download(&cd));
+            let pick = |x: &[f32]| -> Vec<f32> {
+                (0..heads)
+                    .flat_map(|h| x[h * cap * d..][..n * d].to_vec())
+                    .collect()
+            };
+            p.record_now(format!("kv gather {tag}"), pick(&g), pick(&c));
+        }
+    }
+
     // VSA: partial tiles in every axis, two head dims, two sparsities. The
     // inputs are bf16-representable like the model-grid cases': bf16 upload
     // rounding alone moved (5, 6, 9) by 0.29 from its f32 oracle once the
@@ -1752,10 +1874,61 @@ fn causal_longlive<B: Backend>(p: &mut Pair<'_, B>) {
         (2, false, true),
         (2, false, false),
     ];
+    // TriAttention on the 1.0 window (30 tokens: 5 frames of 6): a budget
+    // of 3 frames with the last frame kept, compressed after every block
+    // (the released recipe) and every other block (so the window also
+    // rolls), per (layer, head) and per head with max offsets.
+    let tri = |every: usize, pruning: longlive_core::triattn::Pruning, agg_max: bool| {
+        use longlive_core::triattn::{OffsetAgg, TriConfig, TriStats};
+        Some(crate::causal::KvCompress {
+            cfg: TriConfig {
+                budget_tokens: 18,
+                every_frames: every,
+                keep_last_frames: 1,
+                pruning,
+                offsets: if agg_max {
+                    OffsetAgg::Max
+                } else {
+                    OffsetAgg::Mean
+                },
+                offset_max_frames: 128,
+                normalize: true,
+            },
+            stats: std::sync::Arc::new(TriStats::synthetic(
+                cfg.layers,
+                cfg.heads,
+                cfg.head_dim / 2,
+                9,
+            )),
+        })
+    };
     let cases: Vec<(String, CausalConfig, &Vec<Step>, bool)> = vec![
         (
             "tiny LongLive 1.0 rollout, prompt switches with recache (latent)".into(),
             v1.clone(),
+            &interactive,
+            false,
+        ),
+        (
+            "tiny LongLive 1.0 rollout, TriAttention-compressed window, switches (latent)".into(),
+            CausalConfig {
+                tri: tri(2, longlive_core::triattn::Pruning::LayerPerHead, false),
+                ..v1.clone()
+            },
+            &interactive,
+            false,
+        ),
+        (
+            "tiny LongLive 1.0 rollout, TriAttention every other block, per head, max (latent)"
+                .into(),
+            CausalConfig {
+                tri: tri(
+                    4,
+                    longlive_core::triattn::Pruning::PerHead { layer_max: true },
+                    true,
+                ),
+                ..v1.clone()
+            },
             &interactive,
             false,
         ),

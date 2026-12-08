@@ -601,6 +601,61 @@ impl Backend for Cpu {
     }
     // ---- end 4-bit K/V cache
 
+    // ---- TriAttention
+    fn kv_tri_scores(
+        &self,
+        k: &CpuBuf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        _half: bool,
+        row0: usize,
+        rows: usize,
+        stats: &CpuBuf,
+        stats_off: usize,
+        omega: &CpuBuf,
+        g: &longlive_core::triattn::TriScore,
+        out: &CpuBuf,
+        out_off: usize,
+    ) {
+        // The 16-bit cache keeps f16-rounded values as f32: read as they are.
+        let (k, stats, omega) = (k.r(), stats.r(), omega.r());
+        let scores = longlive_core::triattn::scores_reference(
+            |h, r, c| k[(h * stride + row0 + r) * d + c],
+            heads,
+            rows,
+            d,
+            &stats[stats_off..][..3 * heads * (d / 2)],
+            &omega[..d / 2],
+            g,
+        );
+        out.w()[out_off..][..heads * rows].copy_from_slice(&scores);
+    }
+
+    fn kv_gather(
+        &self,
+        src: &CpuBuf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        _half: bool,
+        keep: &CpuBuf,
+        keep_off: usize,
+        n: usize,
+        dst: &CpuBuf,
+    ) {
+        let (src, keep) = (src.r(), keep.r());
+        let mut dst = dst.w();
+        for h in 0..heads {
+            for j in 0..n {
+                let r = keep[keep_off + h * n + j].to_bits() as usize;
+                assert!(r < stride, "kv_gather: slot {r} past the cache");
+                dst[(h * stride + j) * d..][..d].copy_from_slice(&src[(h * stride + r) * d..][..d]);
+            }
+        }
+    }
+    // ---- end TriAttention
+
     fn attention_kv(
         &self,
         q: &CpuBuf,

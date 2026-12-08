@@ -246,6 +246,8 @@ struct Kernels {
     kv4_amax: CudaFunction,
     kv4_store: CudaFunction,
     kv4_load: CudaFunction,
+    kv_tri_scores: CudaFunction,
+    kv_gather: CudaFunction,
 }
 
 #[derive(Debug)]
@@ -598,6 +600,8 @@ impl Cuda {
             kv4_amax: get("fw_kv4_amax")?,
             kv4_store: get("fw_kv4_store")?,
             kv4_load: get("fw_kv4_load")?,
+            kv_tri_scores: get("fw_kv_tri_scores")?,
+            kv_gather: get("fw_kv_gather")?,
         };
         let a8 = attn8::A8Kernels::load(&module, maj, min)?;
         let stream = ctx.default_stream();
@@ -714,7 +718,7 @@ impl Cuda {
 
     fn kernel_name(&self, f: &CudaFunction) -> &'static str {
         let k = &self.f;
-        let all: [(&CudaFunction, &'static str); 42] = [
+        let all: [(&CudaFunction, &'static str); 44] = [
             (&k.mx_quant, "mxfp8 quant (act)"),
             (&k.mx_quant8, "mxfp8 quant (act, ×8)"),
             (&k.dequant_mxfp8, "dequant mxfp8"),
@@ -725,6 +729,8 @@ impl Cuda {
             (&k.kv4_amax, "kv4 amax"),
             (&k.kv4_store, "kv4 store"),
             (&k.kv4_load, "kv4 load"),
+            (&k.kv_tri_scores, "kv tri scores"),
+            (&k.kv_gather, "kv gather"),
             (&k.attention_mma_v[0], "attention (mma v1)"),
             (&k.attention_mma_v[1], "attention (mma v2)"),
             (&k.vsa_fine_mma_v[0], "vsa fine (mma v1)"),
@@ -2842,6 +2848,96 @@ impl Backend for Cuda {
         );
     }
     // ---- end 4-bit K/V cache
+
+    // ---- TriAttention
+    fn kv_tri_scores(
+        &self,
+        k: &CuBuf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        row0: usize,
+        rows: usize,
+        stats: &CuBuf,
+        stats_off: usize,
+        omega: &CuBuf,
+        g: &longlive_core::triattn::TriScore,
+        out: &CuBuf,
+        out_off: usize,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        assert!(!half, "the CUDA K/V cache is bf16: no packed half cache");
+        assert!(g.offsets <= 8, "kv_tri_scores: at most 8 offsets");
+        assert!(
+            out.f32 && stats.f32 && omega.f32,
+            "kv_tri_scores: f32 tables and output"
+        );
+        let (tc, hc, _) = longlive_core::triattn::freq_split(d);
+        self.launch(
+            &self.f.kv_tri_scores,
+            Self::elems(heads * rows),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(k)),
+                Arg::I(heads as i32),
+                Arg::L(stride as i64),
+                Arg::I(d as i32),
+                Arg::L(row0 as i64),
+                Arg::I(rows as i32),
+                Arg::P(self.ptr(stats)),
+                Arg::L(stats_off as i64),
+                Arg::P(self.ptr(omega)),
+                Arg::I(g.tpf as i32),
+                Arg::I(g.grid_w as i32),
+                Arg::L(g.pos0 as i64),
+                Arg::L(g.current_end_frame as i64),
+                Arg::I(g.offsets as i32),
+                Arg::I(i32::from(g.agg_max)),
+                Arg::I(tc as i32),
+                Arg::I(hc as i32),
+                Arg::P(self.ptr(out)),
+                Arg::L(out_off as i64),
+            ],
+        );
+    }
+
+    fn kv_gather(
+        &self,
+        src: &CuBuf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        keep: &CuBuf,
+        keep_off: usize,
+        n: usize,
+        dst: &CuBuf,
+    ) {
+        if n == 0 {
+            return;
+        }
+        assert!(!half, "the CUDA K/V cache is bf16: no packed half cache");
+        assert!(d % 2 == 0, "kv_gather: even head_dim");
+        self.launch(
+            &self.f.kv_gather,
+            Self::elems(heads * n * d / 2),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(src)),
+                Arg::I(heads as i32),
+                Arg::L(stride as i64),
+                Arg::I(d as i32),
+                Arg::P(self.ptr(keep)),
+                Arg::L(keep_off as i64),
+                Arg::I(n as i32),
+                Arg::P(self.ptr(dst)),
+            ],
+        );
+    }
+    // ---- end TriAttention
 
     fn alloc_words(&self, n: usize) -> CuBuf {
         // Two u16 per word, flagged f32 so `download` returns the bits as-is.

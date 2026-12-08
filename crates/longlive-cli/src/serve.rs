@@ -116,6 +116,10 @@ pub struct Settings {
     pub quant: WeightQuant,
     /// 8-bit self-attention (`--attn8`).
     pub attn8: longlive_core::attn8::Attn8,
+    /// TriAttention's KV compression (`--kv-compress STATS`, `--kv-budget`;
+    /// LongLive 1.0 variants), the released recipe otherwise.
+    pub kv_compress: Option<PathBuf>,
+    pub kv_budget: Option<usize>,
     pub width: Option<usize>,
     pub height: Option<usize>,
     /// Longest job, in seconds of video.
@@ -174,7 +178,7 @@ impl Model {
     fn new(s: &Settings) -> Result<Self> {
         let synthetic = matches!(s.weights, Weights::Synthetic);
         let v = s.variant;
-        let ccfg = v.rollout();
+        let mut ccfg = v.rollout();
         let cfg = match (synthetic, v.is_longlive2()) {
             // The 4-bit K/V cache packs 64-channel rows.
             (true, true) if ccfg.kv_quant => WanConfig {
@@ -196,6 +200,29 @@ impl Model {
             frames: 4 * ccfg.block_frames + 1,
         };
         geometry.validate(&cfg)?;
+        if let Some(stats) = &s.kv_compress {
+            if v.is_longlive2() || v == Variant::HistoryForcing {
+                return Err(anyhow!(
+                    "--kv-compress is LongLive 1.0's window (longlive, self-forcing)"
+                ));
+            }
+            let (_, lh, lw) = geometry.latent_for(&cfg);
+            let tpf = (lh / cfg.patch) * (lw / cfg.patch);
+            ccfg.tri = Some(crate::long::kv_compress(
+                stats,
+                synthetic,
+                &cfg,
+                &ccfg,
+                tpf,
+                s.kv_budget,
+                None,
+                None,
+                crate::long::KvPruning::LayerPerHead,
+                crate::long::KvScoreAgg::Mean,
+                crate::long::KvLayerAgg::Mean,
+                128,
+            )?);
+        }
         if !(s.max_seconds > 0.0 && s.max_seconds <= 600.0) {
             return Err(anyhow!("--max-seconds must be in (0, 600]"));
         }
@@ -2087,6 +2114,8 @@ mod tests {
             decoder: Default::default(),
             quant: WeightQuant::default(),
             attn8: Default::default(),
+            kv_compress: None,
+            kv_budget: None,
             width: None,
             height: None,
             max_seconds: 60.0,

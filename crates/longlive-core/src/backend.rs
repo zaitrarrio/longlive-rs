@@ -585,6 +585,51 @@ pub trait Backend {
     );
     // ---- end 4-bit K/V cache
 
+    // ---- TriAttention KV compression ([`crate::triattn`]) ----
+    /// TriAttention's key scores for one layer: rows `row0 .. row0 + rows`
+    /// of every head of the cache `k` (`[heads, stride, d]` in `alloc_kv`'s
+    /// storage, `half` as allocated) scored as [`crate::triattn::scores_reference`]
+    /// with the layer's `[3, heads, d / 2]` stats at `stats_off` of
+    /// [`crate::triattn::TriStats::table`] and [`crate::triattn::omega`]'s
+    /// table, into `out` (an [`Backend::alloc_words`] buffer that receives
+    /// f32 values) at `out_off`, `[heads, rows]`.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_tri_scores(
+        &self,
+        k: &Self::Buf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        row0: usize,
+        rows: usize,
+        stats: &Self::Buf,
+        stats_off: usize,
+        omega: &Self::Buf,
+        g: &crate::triattn::TriScore,
+        out: &Self::Buf,
+        out_off: usize,
+    );
+    /// Compact a cache: `dst[h, j] = src[h, keep[keep_off + h · n + j]]` for
+    /// `j < n` over `[heads, stride, d]` rows of `alloc_kv` storage (`half`
+    /// as allocated; `src` and `dst` the same storage, distinct buffers);
+    /// `keep` is an [`Backend::upload_words`] buffer of slot indices. Rows
+    /// past `n` of `dst` are left as they are.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_gather(
+        &self,
+        src: &Self::Buf,
+        heads: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        keep: &Self::Buf,
+        keep_off: usize,
+        n: usize,
+        dst: &Self::Buf,
+    );
+    // ---- end TriAttention
+
     /// [`Backend::attention`] with INT8 Q·Kᵀ ([`crate::attn8`]): equal to
     /// `attention` of [`crate::attn8::attn_qk8_round`]'s copies of Q and K
     /// up to the backend's rounding (CUDA runs int8 tensor cores on the same
