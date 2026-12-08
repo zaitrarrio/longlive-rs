@@ -1,0 +1,117 @@
+cf14fcd56162e482
+scripts ok
+  proj_out.weight [192, 3072] BF16
+  scale_shift_table [1, 2, 3072] BF16
+convert exit 0 1 s
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+all 201 checks pass (tolerance 3e-2)
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+all 201 checks pass (tolerance 3e-2)
+=== profile ll2 vae 125
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 8.6s
+load 28.1s
+Longlive2: 4 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+125 frames (5.2 s at 24 fps) in 31.02s (4.0 fps, first frames at 6.99s)
+wrote /root/clips/p.y4m
+profile [denoise] (CUDA, synced per op): 7447.4 ms in ops; GEMMs 3182.1 ms at 384.3 TFLOP/s
+  attention (mma v2)                          3303.2 ms  44.4%    1200 calls     2.753 ms/call
+  gemm+bias n=3072 k=14336                     983.7 ms  13.2%     600 calls     1.640 ms/call
+  gemm+bias+gelu n=14336 k=3072                915.7 ms  12.3%     600 calls     1.526 ms/call
+  gemm+bias n=3072 k=3072                      681.7 ms   9.2%    1800 calls     0.379 ms/call
+  gemm+bias n=9216 k=3072                      596.3 ms   8.0%     600 calls     0.994 ms/call
+  copy (dtod)                                  595.6 ms   8.0%   51940 calls     0.011 ms/call
+  norm                                         178.6 ms   2.4%    1820 calls     0.098 ms/call
+  head_split (qk-norm + rope)                  140.3 ms   1.9%    2400 calls     0.058 ms/call
+  gate_residual                                 45.8 ms   0.6%     600 calls     0.076 ms/call
+  gemm+bias n=3072 k=192                         2.5 ms   0.0%      20 calls     0.123 ms/call
+  gemm+bias n=192 k=3072                         2.3 ms   0.0%      20 calls     0.114 ms/call
+  patchify                                       0.8 ms   0.0%      40 calls     0.020 ms/call
+  kernel                                         0.6 ms   0.0%      44 calls     0.014 ms/call
+  alloc (zeroed)                                 0.4 ms   0.0%      32 calls     0.013 ms/call
+profile [decode] (CUDA, synced per op): 18460.4 ms in ops; GEMMs 7295.3 ms at 284.5 TFLOP/s
+  conv im2col (frame-major)                   5636.0 ms  30.5%   10545 calls     0.534 ms/call
+  alloc (zeroed)                              2373.0 ms  12.9%    4591 calls     0.517 ms/call
+  gemm conv3d cin=256 cout=256 k=6912         1795.0 ms   9.7%    3750 calls     0.479 ms/call
+  gemm conv3d cin=512 cout=512 k=13824        1583.7 ms   8.6%    1875 calls     0.845 ms/call
+  attention (wide heads)                      1495.8 ms   8.1%      32 calls    46.743 ms/call
+  gemm conv3d cin=1024 cout=1024 k=27648      1178.5 ms   6.4%    1076 calls     1.095 ms/call
+  gemm conv3d cin=1024 cout=512 k=27648        770.8 ms   4.2%     750 calls     1.028 ms/call
+  gemm conv3d cin=512 cout=256 k=13824         732.1 ms   4.0%    1500 calls     0.488 ms/call
+  channel_norm                                 532.3 ms   2.9%     960 calls     0.554 ms/call
+  copy (dtod)                                  525.3 ms   2.8%    4698 calls     0.112 ms/call
+  conv bias / epilogue                         441.6 ms   2.4%    1150 calls     0.384 ms/call
+  gemm conv2d cin=1024 cout=1024 k=9216        405.5 ms   2.2%     282 calls     1.438 ms/call
+  gemm conv2d cin=512 cout=512 k=4608          356.4 ms   1.9%     500 calls     0.713 ms/call
+  gemm conv3d cin=256 cout=12 k=6912           298.0 ms   1.6%     750 calls     0.397 ms/call
+  dup_up3d                                     150.1 ms   0.8%      96 calls     1.563 ms/call
+  gemm conv3d cin=512 cout=256 k=512            84.0 ms   0.5%      32 calls     2.624 ms/call
+  gemm conv3d cin=1024 cout=2048 k=3072         52.0 ms   0.3%      62 calls     0.839 ms/call
+  gemm conv3d cin=1024 cout=512 k=1024          32.4 ms   0.2%      32 calls     1.012 ms/call
+  gemm+bias n=1024 k=1024                        6.9 ms   0.0%     128 calls     0.054 ms/call
+  conv3d (mma)                                   6.8 ms   0.0%      36 calls     0.189 ms/call
+  patchify                                       2.6 ms   0.0%      64 calls     0.041 ms/call
+  kernel                                         1.6 ms   0.0%      36 calls     0.046 ms/call
+=== g-ll2-vae
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 8.4s
+load 28.5s
+Longlive2: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+509 frames (21.2 s at 24 fps) in 107.08s (4.8 fps, first frames at 5.39s)
+wrote /root/clips/g-ll2-vae.y4m
+g-ll2-vae exit 0 wall 151 s
+g-ll2-vae peak MiB 33469
+uploaded g-ll2-vae
+=== g-ll2-vae-mma
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 7.7s
+load 27.4s
+Longlive2: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+509 frames (21.2 s at 24 fps) in 167.21s (3.0 fps, first frames at 8.86s)
+wrote /root/clips/g-ll2-vae-mma.y4m
+g-ll2-vae-mma exit 0 wall 209 s
+g-ll2-vae-mma peak MiB 32797
+uploaded g-ll2-vae-mma
+=== g-ll2-taehv
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 8.7s
+load 26.6s
+Longlive2: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+509 frames (21.2 s at 24 fps) in 42.08s (12.1 fps, first frames at 1.72s)
+wrote /root/clips/g-ll2-taehv.y4m
+g-ll2-taehv exit 0 wall 85 s
+g-ll2-taehv peak MiB 23901
+uploaded g-ll2-taehv
+=== g-ll2-best-vae
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 8.3s
+load 29.8s
+Longlive2: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+509 frames (21.2 s at 24 fps) in 95.16s (5.3 fps, first frames at 4.98s)
+wrote /root/clips/g-ll2-best-vae.y4m
+g-ll2-best-vae exit 0 wall 140 s
+g-ll2-best-vae peak MiB 29087
+uploaded g-ll2-best-vae
+=== g-nv-s4-vae
+cuda NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120)
+1 prompts encoded in 8.6s
+load 6.9s
+Longlive2Nvfp4S4: 16 blocks (8 latent frames each), cache 32 (sink 8, Window), UniPc { steps: 4, shift: 5.0 }, 1 shots
+509 frames (21.2 s at 24 fps) in 102.65s (5.0 fps, first frames at 5.07s)
+wrote /root/clips/g-nv-s4-vae.y4m
+g-nv-s4-vae exit 0 wall 125 s
+g-nv-s4-vae peak MiB 20095
+uploaded g-nv-s4-vae
+=== g-ll1-vae
+1 prompts encoded in 8.0s
+lora /w/longlive-rs/longlive-1.3b-lora.safetensors ×1: 300 modules
+load 7.7s
+Longlive: 40 blocks (3 latent frames each), cache 12 (sink 3, Window), Dmd, 1 shots
+477 frames (29.8 s at 16 fps) in 55.95s (8.5 fps, first frames at 1.01s)
+wrote /root/clips/g-ll1-vae.y4m
+g-ll1-vae exit 0 wall 78 s
+g-ll1-vae peak MiB 13181
+uploaded g-ll1-vae
+DONE-CMD1
+exit 0
+

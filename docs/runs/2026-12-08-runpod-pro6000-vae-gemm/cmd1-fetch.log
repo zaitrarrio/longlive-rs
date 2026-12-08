@@ -1,0 +1,24 @@
+weights ok
+112 /root/plan.txt
+weights: /w/wan22-ti2v-5b/vae/diffusion_pytorch_model.safetensors range 8: cut a slow GET (2.76 MB/s after 4.1 s (recent ranges 27 MB/s)), 48619520 of 67108864 bytes in; fetching the rest again
+weights: 91.7 / 91.8 GB, 0.58 GB/s
+weights: /w/wan22-ti2v-5b/text_encoder/model-00003-of-00003.safetensors range 3: cut a slow GET (2.96 MB/s after 4.2 s (recent ranges 27 MB/s)), 47849472 of 67108864 bytes in; fetching the rest again
+weights: /w/wan22-ti2v-5b/vae/diffusion_pytorch_model.safetensors range 29: cut a slow GET (3.30 MB/s after 4.4 s (recent ranges 27 MB/s)), 43065344 of 67108864 bytes in; fetching the rest again
+weights: /w/wan22-ti2v-5b/vae/diffusion_pytorch_model.safetensors range 31: cut a slow GET (2.18 MB/s after 4.2 s (recent ranges 27 MB/s)), 43720704 of 67108864 bytes in; fetching the rest again
+weights: /w/wan22-ti2v-5b/vae/diffusion_pytorch_model.safetensors range 8: cut a slow GET (2.85 MB/s after 4.0 s (recent ranges 27 MB/s)), 60039168 of 67108864 bytes in; fetching the rest again
+weights: /w/wan22-ti2v-5b/vae/diffusion_pytorch_model.safetensors range 31: cut a slow GET (3.95 MB/s after 4.2 s (recent ranges 26 MB/s)), 60301312 of 67108864 bytes in; fetching the rest again
+weights: 112 files (0 already complete), 91.75 GB moved of 91.75 GB in 166.0 s (0.55 GB/s), 132 slow GETs cut
+fetch exit 0 166 s
+0	/w/*
+16G	/w/agentic-longlive-planner-qwen3-8b
+24M	/w/h3-bin
+18G	/w/longlive-rs
+2.8G	/w/longlive2-5b-nvfp4-s4
+764M	/w/qwen3-8b-eagle3
+35G	/w/qwen3.6-35b-a3b-fp8
+485M	/w/wan21-t2v-14b
+14G	/w/wan22-ti2v-5b
+overlay         300G   87G  214G  29% /
+DONE-FETCH
+exit 0
+
