@@ -199,8 +199,18 @@ State and invariants only; the reasoning is in `docs/design.md`.
   until `POST …/end`; `recall` may name any earlier shot (a production keeps
   every shot's first block); `prompt` / `extend` are refused; capped by
   `--max-production-seconds` (default 1800). UMT5 runs on its
-  own CPU thread, so a switch lands at the first block after its encoding
-  is ready (`TextCache`); `--gallery` seeds that cache. A job the page has
+  own thread, so a switch lands at the first block after its encoding
+  is ready (`TextCache`); `--gallery` seeds that cache. `--text-device
+  auto` (default) puts UMT5's projections on the GPU (`longlive_text::
+  DeviceUmt5`: a second CUDA backend, its own stream; bf16, 9.3 GB; the
+  embedding table, norms, relative-bias attention and residual stay on the
+  host) when CUDA has the encoder + `LONGLIVE_TEXT_RESERVE_GB` (16) free
+  after the DiT, else the CPU; an upload error or panic falls back; `gpu`
+  insists (CUDA or WebGPU), `cpu` never. `/api/info` has `text_device`.
+  Held to the host encoder on the CPU backend (exact) and lavapipe (6e-3,
+  f16 weights) in `longlive-text/tests/hf_parity.rs`. A production cut
+  encodes two prompts (cut-prefixed and plain): on the CPU ~20 s each for
+  studio prompts, which held the 2026-12-07 production to 0.14× real time. A job the page has
   not polled for 60 s stops; finished jobs' JPEGs are evicted over 3 GB.
   It binds 127.0.0.1, sends CORS for one `--allow-origin` only and rejects
   non-JSON / foreign-origin POSTs. `cargo test -p longlive-cli --test

@@ -256,10 +256,15 @@ self-attention. That drives the next steps:
 
 ## Other known gaps
 
-- UMT5 runs on the CPU: about 4.6 GMAC per prompt token over 11.4 GB of
-  bf16 weights, so it is bound by memory bandwidth (expect a few seconds per
-  prompt on a desktop, unmeasured). A GPU path would need ~11.4 GB of VRAM on
-  top of the DiT. Wan's ftfy text fixing is not ported; whitespace and HTML
+- UMT5 is about 4.6 GMAC per prompt token over 11.4 GB of bf16 weights.
+  On the CPU it is bound by memory bandwidth: ~20 s for a 100-word studio
+  prompt on the RTX PRO 6000 pod's host
+  (`longlive-studio/docs/runs/2026-12-07-runpod-pro6000-production`), so
+  `serve` moves the projections (9.3 GB) to the GPU when there is room
+  (`DeviceUmt5`, `--text-device`); the host keeps the 2.1 GB embedding table
+  (a row per token), the norms and the relative-bias attention, which a
+  ≤ 512-token prompt makes cheap, and the f32 residual stream. `long` /
+  `encode` still run it on the CPU. Wan's ftfy text fixing is not ported; whitespace and HTML
   entities are cleaned.
 - On CUDA the latents are bf16; FastVideo keeps them f32. Move `dmd_step`'s
   state to f32 if the 3-step drift shows.
@@ -313,8 +318,9 @@ block it reads the job's controls: stop, extend (more blocks of the last
 shot), and the first queued prompt switch whose embeddings are ready,
 which rewrites the plan from that block on.
 
-The text encoder is the slow part of a switch (UMT5-XXL on the CPU, seconds
-per prompt), so it lives on its own thread with a cache keyed by text; the
+The text encoder is the slow part of a switch (UMT5-XXL: ~20 s per long
+prompt on the CPU, its projections on the GPU when there is room), so it
+lives on its own thread with a cache keyed by text; the
 HTTP thread requests an encoding the moment a prompt arrives, and the
 rollout never waits for a switch: it keeps the old prompt until the new one
 is ready. The decoded block goes to a JPEG thread (parallel encoders), so

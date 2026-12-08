@@ -103,6 +103,25 @@ pub struct Settings {
     pub allow_origin: Option<String>,
 }
 
+/// Where `serve` runs UMT5's projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TextDevice {
+    /// The GPU when the backend is CUDA and the device has room for the
+    /// encoder (~9.3 GB) beside the loaded DiT plus
+    /// `LONGLIVE_TEXT_RESERVE_GB` (16) for its activations; else the CPU.
+    Auto,
+    Cpu,
+    /// The serving GPU (CUDA or WebGPU); an error if it fails.
+    Gpu,
+}
+
+/// Opens the text encoder on the GPU, or answers `None` (stay on the CPU):
+/// `(tokenizer, text_encoder)`. Built by `main` for the chosen backend.
+pub type TextOnGpu = Box<
+    dyn FnOnce(&std::path::Path, &std::path::Path) -> Result<Option<longlive_text::PromptEncoder>>
+        + Send,
+>;
+
 /// What the variant and weights fix before anything loads.
 #[derive(Clone)]
 struct Model {
@@ -378,6 +397,13 @@ impl Text {
             Text::Umt5(enc) => Ok(enc.encode(prompt)?),
         }
     }
+
+    fn device(&self) -> String {
+        match self {
+            Text::Synthetic { .. } => "synthetic".into(),
+            Text::Umt5(enc) => enc.device(),
+        }
+    }
 }
 
 /// What the engine hands the JPEG thread, in order.
@@ -475,6 +501,7 @@ pub fn engine<B: Backend>(
     s: &Settings,
     shared: Arc<Shared>,
     rx: mpsc::Receiver<u64>,
+    text_gpu: Option<TextOnGpu>,
 ) -> Result<()> {
     let m = Model::new(s)?;
     let t0 = Instant::now();
@@ -544,10 +571,25 @@ pub fn engine<B: Backend>(
                     &miss[..miss.len().min(3)]
                 ));
             }
+            // Last, so the device's free memory is what the DiT left.
+            let text = match text_gpu {
+                Some(open) => {
+                    stage("loading the text encoder onto the GPU");
+                    match open(tokenizer, text_encoder)? {
+                        Some(enc) => Text::Umt5(Box::new(enc)),
+                        None => text,
+                    }
+                }
+                None => text,
+            };
             (dit, TaeHv::load(&be, tcfg, &tw)?, text)
         }
     };
-    // The text thread: UMT5 on the CPU beside the streaming GPU.
+    let text_device = text.device();
+    eprintln!("engine: prompts encode on {text_device}");
+    shared.info.lock().unwrap()["text_device"] = json!(text_device);
+    // The text thread: UMT5 (projections on the CPU or on their own GPU
+    // stream) beside the streaming rollout.
     {
         let (tx, trx) = mpsc::channel::<String>();
         *shared.text.tx.lock().unwrap() = Some(tx);
@@ -1735,7 +1777,10 @@ mod tests {
     fn production_shots_number_from_their_place() {
         let m = model(Variant::Longlive2);
         let sh = parse_shots(
-            &[json!({"prompt": "b", "seconds": 2}), json!({"prompt": "c", "recall": 0})],
+            &[
+                json!({"prompt": "b", "seconds": 2}),
+                json!({"prompt": "c", "recall": 0}),
+            ],
             1,
             5.0,
             &m,

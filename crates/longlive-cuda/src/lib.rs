@@ -438,6 +438,11 @@ impl Cuda {
 }
 
 impl Cuda {
+    /// `(free, total)` device memory in bytes.
+    pub fn mem_info(&self) -> Option<(usize, usize)> {
+        self.ctx.mem_get_info().ok()
+    }
+
     /// 32-bit words (u32 tables or f32 scratch), via the f32 table path.
     fn words(&self, bits: &[u32]) -> CuBuf {
         let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();

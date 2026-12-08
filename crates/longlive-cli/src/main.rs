@@ -187,6 +187,11 @@ enum Cmd {
         /// https://longlive-rs.pages.dev for the hosted studio.
         #[arg(long)]
         allow_origin: Option<String>,
+        /// Where UMT5 runs its projections: `auto` puts them on a CUDA GPU
+        /// that has room beside the DiT, `gpu` insists, `cpu` keeps them on
+        /// the host.
+        #[arg(long, value_enum, default_value = "auto")]
+        text_device: serve::TextDevice,
     },
     /// Write a quantized copy of the DiT: block linears as int8 / 4-bit codes,
     /// everything else f16 (the browser download format; see
@@ -332,6 +337,94 @@ fn allow_software() -> bool {
 }
 static ALLOW_SW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// UMT5-XXL's projections in bf16 (24 layers × 193 M) plus staging.
+#[cfg(feature = "cuda")]
+const UMT5_GPU_BYTES: usize = 9_800_000_000;
+
+/// How `serve` opens UMT5 on the GPU, if it does.
+fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextOnGpu> {
+    use serve::TextDevice;
+    // `auto` never stops the engine: an error or a panic in the upload
+    // (out of memory) leaves the prompts on the CPU.
+    fn guarded(
+        be_open: impl FnOnce() -> Result<longlive_text::PromptEncoder>,
+        forced: bool,
+    ) -> Result<Option<longlive_text::PromptEncoder>> {
+        if forced {
+            return be_open().map(Some);
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(be_open)) {
+            Ok(Ok(enc)) => Ok(Some(enc)),
+            Ok(Err(e)) => {
+                eprintln!("engine: the text encoder stays on the CPU: {e:#}");
+                Ok(None)
+            }
+            Err(_) => {
+                eprintln!("engine: the text encoder stays on the CPU (the GPU upload panicked)");
+                Ok(None)
+            }
+        }
+    }
+    match (kind, dev) {
+        (_, TextDevice::Cpu) | (BackendKind::Cpu, _) | (BackendKind::Auto, _) => {
+            if dev == TextDevice::Gpu {
+                eprintln!("engine: --text-device gpu on the CPU backend: the CPU encodes");
+            }
+            None
+        }
+        #[cfg(feature = "cuda")]
+        (BackendKind::Cuda, dev) => {
+            let auto = dev == TextDevice::Auto;
+            Some(Box::new(move |tok, te| {
+                guarded(
+                    || {
+                        let be = longlive_cuda::Cuda::new(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        if auto && let Some((free, _)) = be.mem_info() {
+                            let reserve = std::env::var("LONGLIVE_TEXT_RESERVE_GB")
+                                .ok()
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .unwrap_or(16.0);
+                            let need = UMT5_GPU_BYTES + (reserve * 1e9) as usize;
+                            if free < need {
+                                bail!(
+                                    "{:.1} GB free on the GPU after the DiT, {:.1} GB wanted \
+                                     (encoder + LONGLIVE_TEXT_RESERVE_GB {reserve})",
+                                    free as f64 / 1e9,
+                                    need as f64 / 1e9
+                                );
+                            }
+                        }
+                        Ok(longlive_text::PromptEncoder::open_on(
+                            tok,
+                            te,
+                            longlive_text::Umt5Config::xxl(),
+                            be,
+                        )?)
+                    },
+                    !auto,
+                )
+            }))
+        }
+        #[cfg(not(feature = "cuda"))]
+        (BackendKind::Cuda, _) => None,
+        (BackendKind::Wgpu, TextDevice::Auto) => None,
+        (BackendKind::Wgpu, TextDevice::Gpu) => Some(Box::new(move |tok, te| {
+            guarded(
+                || {
+                    let be = longlive_wgpu::Wgpu::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Ok(longlive_text::PromptEncoder::open_on(
+                        tok,
+                        te,
+                        longlive_text::Umt5Config::xxl(),
+                        be,
+                    )?)
+                },
+                true,
+            )
+        })),
+    }
+}
+
 fn resolve(kind: BackendKind) -> BackendKind {
     if kind != BackendKind::Auto {
         return kind;
@@ -403,7 +496,10 @@ fn main() -> Result<()> {
             ffn_chunk,
             gallery,
             allow_origin,
+            text_device,
         } => {
+            let backend = resolve(backend);
+            let text_gpu = text_on_gpu(backend, text_device);
             let w = if synthetic {
                 serve::Weights::Synthetic
             } else {
@@ -429,7 +525,7 @@ fn main() -> Result<()> {
                 allow_origin,
             };
             serve::serve(settings, move |s, shared, rx| {
-                with_backend!(backend, |be| serve::engine(be, s, shared, rx))
+                with_backend!(backend, |be| serve::engine(be, s, shared, rx, text_gpu))
             })?;
         }
         Cmd::Encode {

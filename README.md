@@ -194,7 +194,7 @@ crates/longlive-wgpu    WebGPU backend (src/shaders/*.wgsl)
 crates/longlive-cuda    CUDA backend (src/kernels.cu, NVRTC + cuBLAS)
 crates/longlive-model   Wan DiT, causal rollout (K/V ring, sinks, shots, memory), scripts, TAEHV,
                        ×4 upscaler, dense DMD / UniPC pipelines, conformance checker
-crates/longlive-text    tokenizer + UMT5-XXL encoder (CPU, bf16 weights in place)
+crates/longlive-text    tokenizer + UMT5-XXL encoder (CPU, bf16 weights in place; projections on the GPU in `serve`)
 crates/longlive-cli     the `longlive` binary (check / bench / long / plug / generate / serve / worker)
 web/                   demo.html (LongLive Studio, served by `longlive serve`), landing.html, WebGPU test page
 scripts/reference/     PyTorch fixtures (diffusers' Wan, LongLive's cache, UniPC, Plug's merge)
