@@ -319,7 +319,24 @@ State and invariants only; the reasoning is in `docs/design.md`.
   its queue the job waits (`waiting`, a `waiting` event) instead of finishing,
   until `POST …/end`; `recall` may name any earlier shot (a production keeps
   every shot's first block); `prompt` / `extend` are refused; capped by
-  `--max-production-seconds` (default 1800). UMT5 runs on its
+  `--max-production-seconds` (default 1800). Memory pictures (Agentic
+  LongLive's `G` / `M`, LongLive 2.0 with `--vae DIR`, a bf16 cache; the
+  synthetic engine builds a tiny encoder): a shot's `memory` `{g?: {key,
+  image?, text}, m?: [{key, image?, text, watermark?}], route?: keep |
+  drop | recall, recall?: key}` carries base64 PNG / JPEGs (decoded on the
+  HTTP thread, ≤ 8 MiB and 4096 px each, ≤ 5 a shot; a key the job has
+  seen may come without its image; the body cap is then 48 MiB,
+  `/api/info` `max_body_bytes`), their texts encoded by the text thread
+  like prompts; the engine VAE-encodes each new key once
+  (`WanVaeEncoder::memory_block`, 29 frames → one block) and starts the
+  shot with `MemoryChain::start_shot` (keep → `Continue`, drop →
+  `NewPlace`, recall → `Recall` of the bank's picture by key; an unknown
+  key keeps the chain and says so in the event), the cache emptied of the
+  earlier shots' video. Such a shot after the first must cut and carries
+  no anchor `recall`; the `pictures` event records the route, what the
+  chain wrote, `video_start`, the encode and chain times. `/api/info`
+  `pictures` says whether the engine takes them (false on the 4-bit cache
+  and on Wan 2.1 variants). Not yet run on real weights. UMT5 runs on its
   own thread, so a switch lands at the first block after its encoding
   is ready (`TextCache`); `--gallery` seeds that cache. `--text-device
   auto` (default) puts UMT5's projections on the GPU (`longlive_text::

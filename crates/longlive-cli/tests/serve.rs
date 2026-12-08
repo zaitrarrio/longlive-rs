@@ -399,3 +399,124 @@ fn production_takes_shots_waits_and_ends() {
         409
     );
 }
+
+/// A small PNG as the request carries it (base64).
+fn png_b64(seed: u8, w: u32, h: u32) -> String {
+    use base64::Engine as _;
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([(x as u8).wrapping_mul(seed), (y as u8) ^ seed, seed])
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+}
+
+/// Memory pictures (Agentic LongLive) on a LongLive 2.0 production: `G` and
+/// an `M` are VAE-encoded once and written through the K/V chain before the
+/// shot; a later shot recalls the `M` by key; the chain's events say what
+/// was written and loaded. The 1.0 variant and ill-formed requests are
+/// refused up front.
+#[test]
+fn production_starts_shots_from_memory_pictures() {
+    let e = start("longlive2");
+    let info = e.get("/api/info");
+    assert_eq!(info["pictures"], json!(true), "{info}");
+    assert!(info["max_body_bytes"].as_u64().unwrap() >= 32 << 20);
+    let g = json!({"key": "g-1", "image": png_b64(3, 40, 24), "text": "Mara and her lantern"});
+    let m1 = json!({"key": "m-1", "image": png_b64(7, 64, 32), "text": "the lighthouse stairs", "watermark": 0});
+    let id = e
+        .post(
+            "/api/generate",
+            json!({"production": true, "seed": 5, "shots": [
+                {"prompt": "Mara climbs the stairs", "seconds": 1.5, "memory": {"g": g, "m": [m1], "route": "keep"}}
+            ]}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    // Known keys come without their image; a new place drops the Ms; a
+    // recall names an M an earlier shot gave.
+    let m2 = json!({"key": "m-2", "image": png_b64(9, 48, 48), "text": "the black sand cove", "watermark": 1});
+    let r = e
+        .post(
+            &format!("/api/jobs/{id}/shots"),
+            json!({"shots": [
+                {"prompt": "Mara walks the cove", "seconds": 1.5, "memory": {"g": {"key": "g-1"}, "m": [{"key": "m-1"}, m2], "route": "drop"}},
+                {"prompt": "Mara is back on the stairs", "seconds": 1.5, "memory": {"g": {"key": "g-1"}, "m": [{"key": "m-2"}], "route": "recall", "recall": "m-1"}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(r["shots"], 3);
+    // Refused: pictures with an anchor recall, without a cut, an unknown
+    // recall, a picture without its image.
+    for (shot, why) in [
+        (
+            json!({"prompt": "x", "recall": 0, "memory": {"g": {"key": "g-1"}}}),
+            "anchor recall",
+        ),
+        (
+            json!({"prompt": "x", "cut": false, "memory": {"g": {"key": "g-1"}}}),
+            "no cut",
+        ),
+        (
+            json!({"prompt": "x", "memory": {"g": {"key": "g-1"}, "route": "recall", "recall": "m-9"}}),
+            "unknown recall",
+        ),
+        (
+            json!({"prompt": "x", "memory": {"g": {"key": "g-new", "text": "t"}}}),
+            "no image",
+        ),
+        (
+            json!({"prompt": "x", "memory": {"g": {"key": "g-2", "image": "not base64!", "text": "t"}}}),
+            "bad base64",
+        ),
+    ] {
+        let (code, v) = e
+            .post(&format!("/api/jobs/{id}/shots"), json!({"shots": [shot]}))
+            .unwrap_err();
+        assert_eq!(code, 400, "{why}: {v}");
+    }
+    e.post(&format!("/api/jobs/{id}/end"), json!({})).unwrap();
+    let v = e.wait(id, "done");
+    let ev = v["events"].as_array().unwrap();
+    let pics: Vec<&Value> = ev.iter().filter(|e| e["kind"] == "pictures").collect();
+    assert_eq!(pics.len(), 3, "{ev:?}");
+    // Shot 1: G written at 0 (a restart), M1 after it, the video a block later.
+    assert_eq!(pics[0]["route"], "keep");
+    assert_eq!(pics[0]["restart"], json!(true));
+    assert_eq!(pics[0]["written"], json!([0]));
+    assert_eq!(pics[0]["blocks"], 2);
+    assert_eq!(pics[0]["video_start"], 16);
+    // Shot 2: M2 written (the chain goes on), only G loaded.
+    assert_eq!(pics[1]["route"], "drop");
+    assert_eq!(pics[1]["written"], json!([1]));
+    assert_eq!(pics[1]["blocks"], 1);
+    assert_eq!(pics[1]["video_start"], 8);
+    // Shot 3: back to M1's place: [G, M1 rewritten at F], nothing new written.
+    assert_eq!(pics[2]["route"], "recall");
+    assert_eq!(pics[2]["written"], json!([]));
+    assert_eq!(pics[2]["blocks"], 2);
+    assert_eq!(pics[2]["video_start"], 16);
+    assert!(pics[2]["note"].is_null(), "{}", pics[2]);
+    let kinds: Vec<&str> = ev.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "cut").count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(v["shots"][2]["memory"]["recall"], "m-1");
+    assert_eq!(v["shots"][2]["memory"]["m"], json!(["m-2"]));
+    assert_eq!(v["blocks_done"], v["blocks"]);
+    assert_eq!(e.frames(id) as u64, v["frames"].as_u64().unwrap());
+
+    // LongLive 1.0 has no cuts, hence no memory pictures.
+    let e1 = start("longlive");
+    assert_eq!(e1.get("/api/info")["pictures"], json!(false));
+    let (code, v) = e1
+        .post(
+            "/api/generate",
+            json!({"shots": [{"prompt": "x", "memory": {"g": {"key": "g", "image": png_b64(1, 8, 8), "text": "t"}}}]}),
+        )
+        .unwrap_err();
+    assert_eq!(code, 400, "{v}");
+}

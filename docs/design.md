@@ -144,7 +144,9 @@ critique / best-of-n selection need a VLM in the loop and a budget of
 regenerations, which is a serving decision more than a runtime one; the
 runtime already gives what they need (a seed per run, per-shot scripts, a
 cheap `--synthetic` dry run). Whether the anchor memory helps on real
-weights is **unmeasured**: nothing in this repo has run on a GPU yet. The
+weights is **unmeasured**: the real-weight rounds (`docs/runs/2026-12-06-…`,
+`2026-12-07-runpod-pro6000-studio`) show cuts that take and cuts that do
+not with and without it, and no consistency score was computed. The
 recall's weights (2 / 1) are a first guess, recorded here so a measurement
 can replace them.
 
@@ -641,7 +643,10 @@ h3-rs, the inputs are bf16-representable (the device rounds uploads to
 bf16, and an E4M3 code of an f32 value and of its bf16 rounding differ now
 and then) and the FP8 cases take the oracle's slack: the P roundings within
 2⁻¹⁴ (relative) of an E4M3 boundary, where a kernel's own `exp2` may land
-on the other side. Not yet run on a GPU; no speed measured.
+on the other side. On the RTX PRO 6000 Server Edition (600 W,
+595.112.07) the CUDA kernels pass the checker and LongLive 2.0's 509 frames
+at 1280×704 take 39.3 s in bf16, 35.4 s with `qk8`, 32.5 s with `pv8`,
+clean (`docs/runs/2026-12-08-runpod-pro6000-suite`).
 
 ## LongLive Studio (`longlive serve`)
 
@@ -669,6 +674,31 @@ the model's frame rate, catching up to the live edge at up to 1.5× instead
 of skipping frames. The HTTP thread only reads the job table, so polling
 never waits on the GPU. The server binds 127.0.0.1 and answers CORS for one
 origin only.
+
+**Memory pictures.** A production's shot may carry Agentic LongLive's
+pictures (`memory`: `G` with its caption, the Ms with the prompts they
+were drawn from and their watermarks, and the route) as base64 PNG /
+JPEGs. The HTTP thread decodes them (so a bad picture is a 400, not a
+failed job) and requests their texts from the text thread like prompts; a
+key the job already holds may come without its image, so the studio sends
+each picture once. The engine keeps the Wan 2.2 VAE encoder resident
+(`--vae DIR`, the decoder's tree; the synthetic engine builds a tiny one),
+encodes a new key once into a clean block (the picture fitted to the
+canvas, held 29 frames: `memory_block`) and, before the shot's first
+block, runs `MemoryChain::start_shot`: whatever the route, the chain
+writes what is new (`G` at 0, each M after the newest lower-watermark M)
+so later Ms carry the history, then loads the route's blocks into an
+emptied cache and the shot's first block runs at the gap φ, pinned. The
+earlier shots' video K/V are gone, as in the release; a picture shot
+after the first therefore must cut, and the anchor `recall` (a latent
+prefill, the other memory) does not combine with it. The `pictures` event
+records the route, the Ms written, the clock positions, `video_start` and
+the encode / chain times, so a run can be read back. The 4-bit K/V cache
+refuses memory blocks, so the NVFP4 variants take no pictures
+(`/api/info` `pictures`). Held over HTTP on the tiny model
+(`tests/serve.rs`: the chain's positions 16 / 8 / 16 for keep, drop and
+recall); not yet run on real weights, and the release's gain (revisit
+consistency 15 → 55 on LongStory-Online) is not yet measured here.
 
 ## Decode on tensor cores
 

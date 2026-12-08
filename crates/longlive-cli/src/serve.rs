@@ -16,14 +16,27 @@
 //! ```text
 //! GET  /                          the studio page (web/demo.html)
 //! GET  /api/info                  variant, canvas, fps, limits, ready / error
-//! POST /api/generate              {shots: [{prompt, seconds?, cut?, recall?}] | prompt, seconds?, seed?} → {id}
+//! POST /api/generate              {shots: [{prompt, seconds?, cut?, recall?, memory?}] | prompt, seconds?, seed?} → {id}
 //! GET  /api/jobs/<id>             blocks, timings, events, frames ready
 //! GET  /api/jobs/<id>/frames?from=N
 //!                                 u32 LE count, then per frame u32 LE length + JPEG
 //! POST /api/jobs/<id>/prompt      {prompt, cut?}: switch at the next block
 //! POST /api/jobs/<id>/extend      {seconds}: keep the last shot going
 //! POST /api/jobs/<id>/stop
+//! POST /api/jobs/<id>/shots       a production's shots (`add_shots`); /end
 //! ```
+//!
+//! Memory pictures (Agentic LongLive, LongLive 2.0 with `--vae`): a shot's
+//! `memory` is `{g?: {key, image?, text}, m?: [{key, image?, text,
+//! watermark?}], route?: keep | drop | recall, recall?: key}`. `image` is a
+//! base64 PNG / JPEG (decoded on the HTTP thread; a key already given in
+//! the job may come without one), `text` the caption (`G`) or the revealed
+//! prompt the picture was drawn from (`M`). The engine VAE-encodes each new
+//! picture once into a clean 8-latent block (`WanVaeEncoder::memory_block`)
+//! and starts the shot through the release's K/V chain
+//! ([`MemoryChain::start_shot`]): `G` at frame 0, the Ms after it, the
+//! shot's first block at the gap φ, pinned. A picture shot after the first
+//! must cut, and carries no anchor `recall`.
 //!
 //! It binds 127.0.0.1 by default and sends no CORS headers, so other web
 //! pages cannot queue jobs on your GPU. `--allow-origin <url>` opens the API
@@ -32,6 +45,7 @@
 use crate::decoder::{Decoder, DecoderKind, Packed};
 use crate::long::Variant;
 use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
 use longlive_core::{
     Backend, config::WanConfig, geometry::Geometry, quant::WeightQuant, rng::Rng,
     weights::Synthetic,
@@ -40,7 +54,10 @@ use longlive_model::{
     causal::{BlockInput, CausalConfig, CausalRollout},
     dit::{Prompt, WanDit},
     memory::{Anchor, AnchorBank},
+    memory_chain::{MemoryChain, MemoryPicture, ROPE_FRAMES, ShotRoute},
+    resize::Rgb8,
     script::{BlockPlan, Script, Shot},
+    wan_vae::{WanVaeConfig, WanVaeEncoder},
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -64,6 +81,17 @@ const MAX_PENDING: usize = 4;
 const MAX_PROMPT: usize = 2000;
 /// Frames per `/frames` response.
 const FRAMES_PER_FETCH: usize = 48;
+/// A request body without pictures.
+const MAX_BODY: usize = 256 * 1024;
+/// A `generate` / `shots` body on an engine that takes memory pictures.
+const MAX_BODY_PICTURES: usize = 48 << 20;
+/// Memory pictures one shot may carry (`G` + the chain's four Ms).
+const MAX_PICTURES_PER_SHOT: usize = 5;
+/// One picture's encoded bytes (base64-decoded PNG / JPEG).
+const MAX_PICTURE_BYTES: usize = 8 << 20;
+/// One picture's longest side.
+const MAX_PICTURE_SIDE: u32 = 4096;
+const MAX_PICTURE_KEY: usize = 120;
 const JPEG_QUALITY: u8 = 88;
 
 pub enum Weights {
@@ -136,6 +164,10 @@ struct Model {
     cuts: bool,
     /// Anchor memory is offered (cuts without recache).
     memory: bool,
+    /// Memory pictures are taken: anchor memory, a bf16 cache (the 4-bit
+    /// one refuses memory blocks) and a VAE encoder (`--vae`, or the tiny
+    /// one of the synthetic engine).
+    pictures: bool,
 }
 
 impl Model {
@@ -174,9 +206,12 @@ impl Model {
         let max_production_blocks =
             crate::story::blocks_for(s.max_production_seconds, cfg.fps, ccfg.block_frames);
         let cuts = v.cut_prefix().is_some();
+        let memory = cuts && !ccfg.switch_recache;
+        let pictures = memory && !ccfg.kv_quant && (synthetic || s.decoder.vae.is_some());
         Ok(Self {
             variant: v,
-            memory: cuts && !ccfg.switch_recache,
+            memory,
+            pictures,
             cuts,
             cfg,
             ccfg,
@@ -234,6 +269,57 @@ struct ShotReq {
     /// An earlier shot (0-based) whose first block is refilled into the
     /// cache before this shot's cut (anchor memory, LongLive 2.0).
     recall: Option<usize>,
+    /// Agentic LongLive's memory pictures for this shot's start.
+    memory: Option<ShotMemory>,
+}
+
+/// A memory picture as the request gives it; the engine encodes it once per
+/// key.
+#[derive(Clone, Debug, PartialEq)]
+struct PictureReq {
+    key: String,
+    /// The caption (`G`) or the revealed prompt it was drawn from (`M`).
+    text: String,
+    /// The revealed prompt index an `M` was drawn from (the chain's order).
+    watermark: i64,
+    image: Arc<Rgb8>,
+}
+
+/// `LongLiveBackend._route`'s decision for a shot.
+#[derive(Clone, Debug, PartialEq)]
+enum PictureRoute {
+    /// `[G, M…]`: the chain continues.
+    Keep,
+    /// `[G]`: a place not seen before.
+    Drop,
+    /// `[G, M_loc]`: back to the place of the named `M`.
+    Recall(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ShotMemory {
+    g: Option<PictureReq>,
+    ms: Vec<PictureReq>,
+    route: PictureRoute,
+}
+
+impl ShotMemory {
+    fn pictures(&self) -> impl Iterator<Item = &PictureReq> {
+        self.g.iter().chain(self.ms.iter())
+    }
+
+    fn summary(&self) -> Value {
+        json!({
+            "g": self.g.as_ref().map(|g| &g.key),
+            "m": self.ms.iter().map(|m| &m.key).collect::<Vec<_>>(),
+            "route": match &self.route {
+                PictureRoute::Keep => "keep",
+                PictureRoute::Drop => "drop",
+                PictureRoute::Recall(_) => "recall",
+            },
+            "recall": match &self.route { PictureRoute::Recall(k) => Some(k), _ => None },
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -284,7 +370,7 @@ impl Job {
     fn status(&self, queue_position: Option<usize>) -> Value {
         json!({
             "id": self.id, "stage": self.stage.name(), "seed": self.seed,
-            "shots": self.shots.iter().enumerate().map(|(i, s)| json!({"prompt": s.prompt, "blocks": s.blocks, "cut": s.cut, "recall": s.recall, "started": i < self.shots_started})).collect::<Vec<_>>(),
+            "shots": self.shots.iter().enumerate().map(|(i, s)| json!({"prompt": s.prompt, "blocks": s.blocks, "cut": s.cut, "recall": s.recall, "memory": s.memory.as_ref().map(ShotMemory::summary), "started": i < self.shots_started})).collect::<Vec<_>>(),
             "production": self.production, "ended": self.ended, "waiting": self.waiting,
             "shots_started": self.shots_started,
             "blocks": self.blocks, "blocks_done": self.blocks_done,
@@ -574,6 +660,40 @@ pub fn engine<B: Backend>(
         }
     };
     dit.set_attn8(s.attn8);
+    // Memory pictures: the Wan VAE encoder, after the DiT and the decoder.
+    let encoder = if m.pictures {
+        stage("loading the VAE encoder for memory pictures");
+        let enc = match &s.weights {
+            Weights::Synthetic => WanVaeEncoder::from_source(
+                &be,
+                &Synthetic { seed: 5 },
+                WanVaeConfig::tiny(8, cfg.out_channels),
+            )?,
+            Weights::Real { .. } => {
+                let dir = s.decoder.vae.as_ref().expect("pictures need --vae");
+                WanVaeEncoder::load(&be, dir)
+                    .with_context(|| format!("loading the VAE encoder from {}", dir.display()))?
+            }
+        };
+        let v = &enc.cfg;
+        if v.z_dim != cfg.in_channels
+            || v.spatial_factor() != cfg.vae_spatial
+            || v.temporal_factor() != cfg.vae_temporal
+        {
+            return Err(anyhow!(
+                "the VAE encodes {}-channel latents at ×{} / ×{}; the model takes {}-channel ones at ×{} / ×{} (Wan 2.2's VAE for TI2V-5B)",
+                v.z_dim,
+                v.spatial_factor(),
+                v.temporal_factor(),
+                cfg.in_channels,
+                cfg.vae_spatial,
+                cfg.vae_temporal
+            ));
+        }
+        Some(enc)
+    } else {
+        None
+    };
     let text_device = text.device();
     eprintln!("engine: prompts encode on {text_device}");
     shared.info.lock().unwrap()["text_device"] = json!(text_device);
@@ -642,7 +762,17 @@ pub fn engine<B: Backend>(
         if !go {
             continue;
         }
-        let end = match run_job(&be, &m, s, &dit, &decoder, &shared, &out_tx, id) {
+        let end = match run_job(
+            &be,
+            &m,
+            s,
+            &dit,
+            &decoder,
+            encoder.as_ref(),
+            &shared,
+            &out_tx,
+            id,
+        ) {
             Ok(None) => Out::End {
                 id,
                 stage: Stage::Done,
@@ -693,6 +823,7 @@ fn run_job<B: Backend>(
     s: &Settings,
     dit: &WanDit<B>,
     decoder: &Decoder<B>,
+    encoder: Option<&WanVaeEncoder<B>>,
     shared: &Shared,
     out: &mpsc::Sender<Out>,
     id: u64,
@@ -720,6 +851,9 @@ fn run_job<B: Backend>(
     let mut plan: Vec<BlockPlan> = script.plan(total, prefix);
     let mut shot_prompts: Vec<String> = shots.iter().map(|sh| sh.prompt.clone()).collect();
     let mut shot_recall: Vec<Option<usize>> = shots.iter().map(|sh| sh.recall).collect();
+    let mut shot_memory: Vec<Option<ShotMemory>> =
+        shots.iter().map(|sh| sh.memory.clone()).collect();
+    let mut shot_blocks: Vec<usize> = shots.iter().map(|sh| sh.blocks).collect();
     for p in &plan {
         shared.text.request(&p.text);
     }
@@ -745,6 +879,10 @@ fn run_job<B: Backend>(
     let mut roll = CausalRollout::new(be, dit, ccfg.clone(), (lh, lw), s.ffn_chunk, seed)?;
     let mut st = decoder.stream();
     let mut bank = AnchorBank::default();
+    // Memory pictures: encoded once per key, written through the chain.
+    let mut chain: MemoryChain<B> = MemoryChain::new(ccfg.block_frames, ROPE_FRAMES);
+    let mut pictures: HashMap<String, MemoryPicture<B>> = HashMap::new();
+    let memory_frames = 4 * ccfg.block_frames - 3;
     let mut emitted = 0usize;
     let mut b = 0usize;
     loop {
@@ -796,6 +934,8 @@ fn run_job<B: Backend>(
             plan.extend(fresh.into_iter().skip(b));
             shot_prompts = new_shots.iter().map(|sh| sh.prompt.clone()).collect();
             shot_recall = new_shots.iter().map(|sh| sh.recall).collect();
+            shot_memory = new_shots.iter().map(|sh| sh.memory.clone()).collect();
+            shot_blocks = new_shots.iter().map(|sh| sh.blocks).collect();
             let planned = plan.len();
             shared.with(id, |j| j.blocks = planned);
         }
@@ -817,6 +957,8 @@ fn run_job<B: Backend>(
             let si = shot_prompts.len();
             shot_prompts.push(sw.prompt.clone());
             shot_recall.push(None);
+            shot_memory.push(None);
+            shot_blocks.push(plan.len() - b);
             let cut = sw.cut && m.cuts && b > 0;
             for (k, p) in plan[b..].iter_mut().enumerate() {
                 *p = BlockPlan {
@@ -867,6 +1009,79 @@ fn run_job<B: Backend>(
         // LongLive 1.0 / Self-Forcing: a new shot recaches the window.
         if p.new_shot && ccfg.switch_recache {
             roll.switch_prompt(be, &prompts[&p.text], None)?;
+        }
+        // Memory pictures: the shot starts through the release's chain
+        // (`G` at frame 0, the Ms after it, this shot's first block at the
+        // gap φ, pinned), the cache emptied of the earlier shots' video.
+        if (b == 0 || p.new_shot)
+            && let Some(mem) = shot_memory.get(p.shot).cloned().flatten()
+            && let Some(enc) = encoder
+        {
+            let t0 = Instant::now();
+            for pic in mem.pictures() {
+                if pictures.contains_key(&pic.key) {
+                    continue;
+                }
+                let e = shared.text.wait(&pic.text)?;
+                let prompt = Arc::new(dit.prepare_prompt(be, &e));
+                let latent = enc
+                    .memory_block(
+                        be,
+                        &pic.image,
+                        m.geometry.width,
+                        m.geometry.height,
+                        memory_frames,
+                    )
+                    .with_context(|| format!("encoding memory picture {}", pic.key))?;
+                pictures.insert(
+                    pic.key.clone(),
+                    MemoryPicture {
+                        key: pic.key.clone(),
+                        watermark: pic.watermark,
+                        latent: latent.into(),
+                        prompt,
+                    },
+                );
+            }
+            let encode_s = t0.elapsed().as_secs_f64();
+            let g = mem.g.as_ref().map(|g| pictures[&g.key].clone());
+            let ms: Vec<MemoryPicture<B>> =
+                mem.ms.iter().map(|x| pictures[&x.key].clone()).collect();
+            let mut note = None;
+            let route = match &mem.route {
+                PictureRoute::Keep => ShotRoute::Continue,
+                PictureRoute::Drop => ShotRoute::NewPlace,
+                PictureRoute::Recall(key) => {
+                    match chain.bank().iter().position(|x| x.key == *key) {
+                        Some(i) => ShotRoute::Recall(i),
+                        None => {
+                            note = Some(format!(
+                                "recall of {key}: not a memory picture of this job; kept the chain"
+                            ));
+                            ShotRoute::Continue
+                        }
+                    }
+                }
+            };
+            let frames = MemoryChain::<B>::shot_frames(
+                shot_blocks.get(p.shot).copied().unwrap_or(1),
+                ccfg.block_frames,
+                ccfg.shot_rope_offset,
+            );
+            let start = chain
+                .start_shot(be, &mut roll, route, g.as_ref(), &ms, frames)
+                .context("starting the shot from its memory pictures")?;
+            let chain_s = t0.elapsed().as_secs_f64() - encode_s;
+            let summary = mem.summary();
+            shared.with(id, |j| {
+                j.events.push(json!({
+                    "frame": emitted, "block": b, "kind": "pictures", "shot": p.shot,
+                    "g": summary["g"], "m": summary["m"], "route": summary["route"],
+                    "restart": start.restart, "written": start.written, "positions": start.positions,
+                    "blocks": start.blocks, "video_start": start.video_start,
+                    "encode_s": encode_s, "chain_s": chain_s, "note": note,
+                }));
+            });
         }
         // Anchor memory: a cut that recalls an earlier shot refills the
         // cache with the video's first block and that shot's first block.
@@ -1023,13 +1238,25 @@ fn post_allowed(req: &tiny_http::Request, cors: &[tiny_http::Header]) -> bool {
     json_body && origin_ok
 }
 
-fn read_json(req: &mut tiny_http::Request) -> Result<Value, String> {
+fn read_json(req: &mut tiny_http::Request, cap: usize) -> Result<Value, String> {
     let mut body = String::new();
     req.as_reader()
-        .take(256 * 1024)
+        .take(cap as u64 + 1)
         .read_to_string(&mut body)
         .map_err(|_| "unreadable body".to_string())?;
+    if body.len() > cap {
+        return Err(format!("the body is over {} KiB", cap / 1024));
+    }
     serde_json::from_str(&body).map_err(|e| format!("body is not JSON: {e}"))
+}
+
+/// The body cap of `generate` / `shots`: pictures need room.
+fn body_cap(m: &Model) -> usize {
+    if m.pictures {
+        MAX_BODY_PICTURES
+    } else {
+        MAX_BODY
+    }
 }
 
 fn check_prompt(p: &str) -> Result<String, String> {
@@ -1061,14 +1288,29 @@ struct NewJob {
 }
 
 /// Shots `raw[i]` numbered from `first` in their job: `{prompt, seconds?,
-/// cut?, recall?}`. `recall` (LongLive 2.0) names an earlier shot of the job,
-/// 0-based, that the shot's cut returns to.
+/// cut?, recall?, memory?}`. `recall` (LongLive 2.0) names an earlier shot
+/// of the job, 0-based, that the shot's cut returns to. `earlier` are the
+/// job's kept shots, whose memory pictures a new shot may name by key alone.
 fn parse_shots(
     raw: &[Value],
     first: usize,
     default_s: f64,
     m: &Model,
+    earlier: &[ShotReq],
 ) -> Result<Vec<ShotReq>, String> {
+    let mut known: HashMap<String, PictureReq> = HashMap::new();
+    let mut known_m: HashSet<String> = HashSet::new();
+    fn learn(sh: &ShotReq, known: &mut HashMap<String, PictureReq>, known_m: &mut HashSet<String>) {
+        for pic in sh.memory.iter().flat_map(ShotMemory::pictures) {
+            known.insert(pic.key.clone(), pic.clone());
+        }
+        for pic in sh.memory.iter().flat_map(|mm| mm.ms.iter()) {
+            known_m.insert(pic.key.clone());
+        }
+    }
+    for sh in earlier {
+        learn(sh, &mut known, &mut known_m);
+    }
     let label = |i: usize| {
         if raw.len() > 1 || first > 0 {
             format!("Shot {}: ", first + i + 1)
@@ -1111,14 +1353,190 @@ fn parse_shots(
                 Some(k)
             }
         };
-        shots.push(ShotReq {
+        let memory = match s.get("memory") {
+            None | Some(Value::Null) => None,
+            Some(mv) => {
+                if !m.pictures {
+                    return Err(format!(
+                        "{} takes no memory pictures ({}).",
+                        m.variant.label(),
+                        if !m.memory {
+                            "LongLive 2.0's scene cuts only"
+                        } else if m.ccfg.kv_quant {
+                            "the 4-bit K/V cache holds no memory blocks"
+                        } else {
+                            "start the engine with --vae, the Wan 2.2 VAE"
+                        }
+                    ));
+                }
+                if recall.is_some() {
+                    return Err(format!(
+                        "Shot {}: `memory` pictures and an anchor `recall` do not go together.",
+                        n + 1
+                    ));
+                }
+                if n > 0 && !cut {
+                    return Err(format!(
+                        "Shot {} starts from memory pictures but does not cut in.",
+                        n + 1
+                    ));
+                }
+                Some(
+                    parse_memory(mv, n, &known, &known_m)
+                        .map_err(|e| format!("Shot {}: {e}", n + 1))?,
+                )
+            }
+        };
+        let sh = ShotReq {
             prompt,
             blocks: m.blocks_for(secs),
             cut,
             recall,
-        });
+            memory,
+        };
+        learn(&sh, &mut known, &mut known_m);
+        shots.push(sh);
     }
     Ok(shots)
+}
+
+/// A shot's `memory` field (`{g?, m?, route?, recall?}`); `known` are the
+/// pictures the job has by key, `known_m` the Ms a recall may name.
+fn parse_memory(
+    v: &Value,
+    shot: usize,
+    known: &HashMap<String, PictureReq>,
+    known_m: &HashSet<String>,
+) -> Result<ShotMemory, String> {
+    if !v.is_object() {
+        return Err("`memory` is an object {g?, m?, route?, recall?}.".into());
+    }
+    let g = match v.get("g") {
+        None | Some(Value::Null) => None,
+        Some(gv) => Some(parse_picture(gv, known, shot as i64 - 1).map_err(|e| format!("G: {e}"))?),
+    };
+    let mut ms = Vec::new();
+    match v.get("m") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            for (i, mv) in a.iter().enumerate() {
+                ms.push(
+                    parse_picture(mv, known, shot as i64 - 1)
+                        .map_err(|e| format!("M {}: {e}", i + 1))?,
+                );
+            }
+        }
+        Some(_) => return Err("`memory.m` is a list of pictures.".into()),
+    }
+    if g.iter().count() + ms.len() > MAX_PICTURES_PER_SHOT {
+        return Err(format!(
+            "at most {MAX_PICTURES_PER_SHOT} memory pictures a shot."
+        ));
+    }
+    if g.is_none() && ms.is_empty() && !matches!(v.get("route"), Some(Value::String(_))) {
+        return Err("`memory` names no picture.".into());
+    }
+    let mut seen = HashSet::new();
+    for p in g.iter().chain(ms.iter()) {
+        if !seen.insert(&p.key) {
+            return Err(format!("picture {} is given twice.", p.key));
+        }
+    }
+    let route = match v.get("route").and_then(Value::as_str).unwrap_or("keep") {
+        "keep" => PictureRoute::Keep,
+        "drop" | "new" => PictureRoute::Drop,
+        "recall" => {
+            let key = v
+                .get("recall")
+                .and_then(Value::as_str)
+                .ok_or("`route: recall` names the M to return to in `recall`.")?;
+            if !known_m.contains(key) && !ms.iter().any(|p| p.key == key) {
+                return Err(format!("recall of {key}: no earlier shot gave that M."));
+            }
+            PictureRoute::Recall(key.to_string())
+        }
+        other => return Err(format!("`route` is keep, drop or recall, not {other:?}.")),
+    };
+    Ok(ShotMemory { g, ms, route })
+}
+
+/// `{key, image?, mime?, text?, watermark?}`: a new picture needs `image`
+/// (base64 PNG / JPEG) and `text`; a known key may give neither.
+fn parse_picture(
+    v: &Value,
+    known: &HashMap<String, PictureReq>,
+    default_watermark: i64,
+) -> Result<PictureReq, String> {
+    let key = v
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or("a picture needs a `key`.")?;
+    if key.chars().count() > MAX_PICTURE_KEY
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+    {
+        return Err(format!(
+            "a picture key is up to {MAX_PICTURE_KEY} letters, digits and - _ . : /"
+        ));
+    }
+    let text = match v.get("text").and_then(Value::as_str).map(str::trim) {
+        Some(t) if !t.is_empty() => Some(check_prompt(t)?),
+        _ => None,
+    };
+    let watermark = match v.get("watermark") {
+        None | Some(Value::Null) => None,
+        Some(w) => Some(w.as_i64().ok_or("`watermark` is a shot number.")?),
+    };
+    let image = match v.get("image").and_then(Value::as_str) {
+        Some(b64) => Some(decode_picture(b64)?),
+        None => None,
+    };
+    let old = known.get(key);
+    let image = match (image, old) {
+        (Some(img), _) => Arc::new(img),
+        (None, Some(o)) => o.image.clone(),
+        (None, None) => return Err(format!("picture {key}: a new picture needs its `image`.")),
+    };
+    let text = match (text, old) {
+        (Some(t), _) => t,
+        (None, Some(o)) => o.text.clone(),
+        (None, None) => return Err(format!("picture {key}: a new picture needs its `text`.")),
+    };
+    Ok(PictureReq {
+        key: key.to_string(),
+        text,
+        watermark: watermark
+            .or(old.map(|o| o.watermark))
+            .unwrap_or(default_watermark),
+        image,
+    })
+}
+
+/// A base64 PNG / JPEG as RGB.
+fn decode_picture(b64: &str) -> Result<Rgb8, String> {
+    let b64 = b64.trim();
+    let b64 = b64.split_once(";base64,").map(|(_, d)| d).unwrap_or(b64);
+    if b64.len() > MAX_PICTURE_BYTES / 3 * 4 + 4 {
+        return Err(format!(
+            "a picture is at most {} MiB.",
+            MAX_PICTURE_BYTES >> 20
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("`image` is not base64: {e}"))?;
+    let img =
+        image::load_from_memory(&bytes).map_err(|e| format!("`image` is not a PNG / JPEG: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || w > MAX_PICTURE_SIDE || h > MAX_PICTURE_SIDE {
+        return Err(format!(
+            "a picture is at most {MAX_PICTURE_SIDE} pixels a side ({w}x{h})."
+        ));
+    }
+    Ok(Rgb8::new(w as usize, h as usize, img.to_rgb8().into_raw()))
 }
 
 /// `{shots: [{prompt, seconds?, cut?, recall?}]}` or `{prompt, seconds?}`,
@@ -1151,7 +1569,7 @@ fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
     } else {
         5.0
     };
-    let shots = parse_shots(&raw, 0, default_s, m)?;
+    let shots = parse_shots(&raw, 0, default_s, m, &[])?;
     let total: usize = shots.iter().map(|s| s.blocks).sum();
     if total > max_blocks {
         return Err(format!(
@@ -1219,7 +1637,8 @@ pub fn serve(
             "width": m.geometry.width, "height": m.geometry.height, "fps": m.fps(),
             "block_frames": 4 * ccfg.block_frames,
             "max_seconds": m.seconds_of(m.max_blocks),
-            "cuts": m.cuts, "memory": m.memory,
+            "cuts": m.cuts, "memory": m.memory, "pictures": m.pictures,
+            "max_body_bytes": body_cap(&m),
             "switch": if ccfg.switch_recache { "recache" } else { "condition" },
             "running": null,
         })),
@@ -1304,7 +1723,7 @@ pub fn serve(
                     );
                     continue;
                 }
-                let v = match read_json(&mut req) {
+                let v = match read_json(&mut req, body_cap(&m)) {
                     Ok(v) => v,
                     Err(e) => {
                         respond_json(req, 400, &json!({"error": e}), &cors);
@@ -1354,6 +1773,9 @@ pub fn serve(
                             .request(&cut_text(m.variant.cut_prefix(), &sh.prompt));
                     }
                     shared.text.request(&sh.prompt);
+                    for pic in sh.memory.iter().flat_map(ShotMemory::pictures) {
+                        shared.text.request(&pic.text);
+                    }
                 }
                 let blocks = nj.shots.iter().map(|s| s.blocks).sum();
                 jobs.push(Job {
@@ -1455,7 +1877,12 @@ pub fn serve(
                             );
                             continue;
                         }
-                        let v = match read_json(&mut req) {
+                        let cap = if act == "shots" {
+                            body_cap(&m)
+                        } else {
+                            MAX_BODY
+                        };
+                        let v = match read_json(&mut req, cap) {
                             Ok(v) => v,
                             Err(e) => {
                                 respond_json(req, 400, &json!({"error": e}), &cors);
@@ -1609,7 +2036,7 @@ fn add_shots(shared: &Shared, m: &Model, id: u64, v: &Value) -> Result<Value, (u
                     ),
                 ));
             }
-            let shots = parse_shots(&raw, keep, 5.0, m).map_err(|e| (400, e))?;
+            let shots = parse_shots(&raw, keep, 5.0, m, &j.shots[..keep]).map_err(|e| (400, e))?;
             if keep + shots.len() > MAX_PRODUCTION_SHOTS {
                 return Err((400, format!("A production holds at most {MAX_PRODUCTION_SHOTS} shots.")));
             }
@@ -1633,6 +2060,9 @@ fn add_shots(shared: &Shared, m: &Model, id: u64, v: &Value) -> Result<Value, (u
                     shared.text.request(&cut_text(prefix, &sh.prompt));
                 }
                 shared.text.request(&sh.prompt);
+                for pic in sh.memory.iter().flat_map(ShotMemory::pictures) {
+                    shared.text.request(&pic.text);
+                }
             }
             j.shots.truncate(keep);
             j.shots.extend(shots);
@@ -1691,6 +2121,7 @@ mod tests {
                 blocks: 12,
                 cut: false,
                 recall: None,
+                memory: None,
             }]
         );
         assert_eq!(j.seed, 3);
@@ -1779,12 +2210,13 @@ mod tests {
             1,
             5.0,
             &m,
+            &[],
         )
         .unwrap();
         assert!(sh[0].cut && sh[1].cut);
         assert_eq!(sh[1].recall, Some(0));
         // Shot 3 may recall shots 1 and 2, not itself.
-        assert!(parse_shots(&[json!({"prompt": "c", "recall": 2})], 2, 5.0, &m).is_err());
+        assert!(parse_shots(&[json!({"prompt": "c", "recall": 2})], 2, 5.0, &m, &[]).is_err());
         let blocks = [sh[0].blocks, sh[1].blocks];
         assert_eq!(shot_at(&sh, 0), Some(0));
         assert_eq!(shot_at(&sh, blocks[0]), Some(1));
