@@ -178,8 +178,10 @@ enum Cmd {
         #[arg(long, default_value_t = 1800.0)]
         max_production_seconds: f64,
         /// DiT block weights: native | int8 | int4[-hqq][-gN][-ffn] | mxfp8
-        /// (W8A8) | nvfp4 (W4A4) | nvfp4-a16, quantized at load after the
-        /// variant's LoRA merges.
+        /// (W8A8) | nvfp4 (W4A4) | nvfp4-a16 | nvfp4-te / nvfp4-4o6[-a16]
+        /// (the NVFP4 release's recipes), quantized at load after the
+        /// variant's LoRA merges. On the NVFP4 variants `native` is the
+        /// release's own (stored model_4o6 codes, or nvfp4-te for model_te).
         #[arg(long, default_value = "native")]
         weights: longlive_core::quant::WeightQuant,
         #[arg(long)]

@@ -5,6 +5,8 @@
     python3 -I scripts/convert_longlive.py model_bf16.pt longlive2-5b.safetensors
     python3 -I scripts/convert_longlive.py adapter_model.safetensors plug-few-step.safetensors
     python3 -I scripts/convert_longlive.py dit-0001.safetensors dit-0002.safetensors dit.safetensors
+    python3 -I scripts/convert_longlive.py model_te.pt longlive2-5b-nvfp4-s4-te.safetensors
+    python3 -I scripts/convert_longlive.py model_4o6.pt longlive2-5b-nvfp4-s4-4o6.safetensors
 
 LongLive 1.0 (huggingface.co/Efficient-Large-Model/LongLive-1.3B, cc-by-nc-sa-4.0)
 ships `longlive_base.pt` (the Wan2.1-T2V-1.3B causal generator under
@@ -18,6 +20,18 @@ same way; their released `adapter_model.safetensors` files (and native-named
 downstream DiT shards for `longlive plug`) convert from safetensors, bytes
 copied as they are. `longlive_core::lora` also reads native / PEFT adapter
 keys directly, so converting an adapter is optional.
+
+The LongLive 2.0 NVFP4 releases (Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S4
+and -S2, NVIDIA Open Model License) ship `model_te.pt` (the merged bf16
+generator under `generator`, which TransformerEngine quantizes at load:
+`longlive long --weights nvfp4-te`) and `model_4o6.pt` (FourOverSix's
+materialized NVFP4 buffers under `generator`: per block linear
+`quantized_weight_values` U8, `quantized_weight_scale_factors` E4M3 in the
+`to_blocked` order, `quantized_weight_amax`, `quantized_weight_metadata`, and
+a bf16 `bias`; no `weight`). The buffers are written as
+`<module>.weight.nvfp4` / `.nvfp4_scale` / `.nvfp4_amax` / `.nvfp4_shape`,
+bytes unchanged, never re-quantized (`longlive_core::weights` loads them as
+`Stored::Nvfp4`).
 
 Keys are renamed exactly as `convert_self_forcing.py` does (original Wan ->
 Diffusers `WanTransformer3DModel`); LoRA pairs become

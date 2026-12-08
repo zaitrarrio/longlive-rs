@@ -37,13 +37,35 @@ pub enum Variant {
     /// NVlabs LongLive 2.0 (Wan2.2-TI2V-5B + its rank-128 LoRA): 8-frame
     /// blocks, 32-frame window, multi-shot sinks, UniPC 4 steps, I2V.
     Longlive2,
+    /// The LongLive 2.0 NVFP4 release, 4 steps
+    /// (Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S4: LoRA merged, W4A4
+    /// block linears, 4-bit K/V cache).
+    #[value(name = "longlive2-nvfp4-s4")]
+    Longlive2Nvfp4S4,
+    /// The LongLive 2.0 NVFP4 release, 2 steps (…-NVFP4-S2).
+    #[value(name = "longlive2-nvfp4-s2")]
+    Longlive2Nvfp4S2,
 }
 
 impl Variant {
+    /// LongLive 2.0 and its NVFP4 releases (Wan2.2-TI2V-5B, scene cuts).
+    pub fn is_longlive2(self) -> bool {
+        matches!(
+            self,
+            Variant::Longlive2 | Variant::Longlive2Nvfp4S4 | Variant::Longlive2Nvfp4S2
+        )
+    }
+
+    /// The NVFP4 releases.
+    pub fn is_nvfp4(self) -> bool {
+        matches!(self, Variant::Longlive2Nvfp4S4 | Variant::Longlive2Nvfp4S2)
+    }
+
     pub fn model(self) -> WanConfig {
-        match self {
-            Variant::Longlive2 => WanConfig::wan22_ti2v_5b(),
-            _ => WanConfig::wan21_1_3b(),
+        if self.is_longlive2() {
+            WanConfig::wan22_ti2v_5b()
+        } else {
+            WanConfig::wan21_1_3b()
         }
     }
 
@@ -54,6 +76,23 @@ impl Variant {
             Variant::Longlive => CausalConfig::longlive(),
             Variant::LongliveInfinity => CausalConfig::longlive_infinity(),
             Variant::Longlive2 => CausalConfig::longlive2(),
+            Variant::Longlive2Nvfp4S4 => CausalConfig::longlive2_nvfp4(4),
+            Variant::Longlive2Nvfp4S2 => CausalConfig::longlive2_nvfp4(2),
+        }
+    }
+
+    /// `--weights native` on an NVFP4 release: its stored FourOverSix codes
+    /// as they are (`model_4o6.pt`, W4A4), or TransformerEngine's recipe made
+    /// at load from the merged bf16 weights (`model_te.pt`). Any other
+    /// variant, or an explicit `--weights`, keeps `given`.
+    pub fn weights_for(self, given: WeightQuant, src: &dyn WeightSource) -> WeightQuant {
+        if !self.is_nvfp4() || given != WeightQuant::Native {
+            return given;
+        }
+        if src.contains("blocks.0.attn1.to_q.weight.nvfp4") {
+            given
+        } else {
+            WeightQuant::nvfp4(true, longlive_core::quant::Fp4Recipe::Te)
         }
     }
 
@@ -74,14 +113,17 @@ impl Variant {
             Variant::Longlive => "LongLive 1.0",
             Variant::LongliveInfinity => "LongLive 1.0 · Infinity-RoPE",
             Variant::Longlive2 => "LongLive 2.0",
+            Variant::Longlive2Nvfp4S4 => "LongLive 2.0 · NVFP4 S4",
+            Variant::Longlive2Nvfp4S2 => "LongLive 2.0 · NVFP4 S2",
         }
     }
 
     /// The base model it runs on.
     pub fn base(self) -> &'static str {
-        match self {
-            Variant::Longlive2 => "Wan2.2-TI2V-5B",
-            _ => "Wan2.1-T2V-1.3B",
+        if self.is_longlive2() {
+            "Wan2.2-TI2V-5B"
+        } else {
+            "Wan2.1-T2V-1.3B"
         }
     }
 
@@ -91,21 +133,36 @@ impl Variant {
             // 1280×704, 128 latent frames (`image_or_video_shape`): 16
             // blocks of 8.
             Variant::Longlive2 => (1280, 704, 509),
+            // `configs/nvfp4/inference_nvfp4.yaml`: 384 latent frames, 48
+            // blocks of 8 (64 s at 24 fps).
+            Variant::Longlive2Nvfp4S4 | Variant::Longlive2Nvfp4S2 => (1280, 704, 1533),
             // 832×480, 120 latent frames (`num_output_frames: 120`).
             _ => (832, 480, 477),
         }
     }
 
     pub fn cut_prefix(self) -> Option<&'static str> {
-        (self == Variant::Longlive2).then_some(SCENE_CUT_PREFIX)
+        self.is_longlive2().then_some(SCENE_CUT_PREFIX)
     }
 
     pub fn default_tae(self) -> TaeConfig {
-        match self {
-            Variant::Longlive2 => TaeConfig::taew2_2(),
-            _ => TaeConfig::taew2_1(),
+        if self.is_longlive2() {
+            TaeConfig::taew2_2()
+        } else {
+            TaeConfig::taew2_1()
         }
     }
+}
+
+/// The 4-bit K/V cache (`--kv-quant`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KvQuant {
+    /// The variant's: on for the NVFP4 releases (`kv_quant: true`), else off.
+    Auto,
+    /// FourOverSix NVFP4 K/V, one maximum per 8-frame block (any LongLive 2.0
+    /// / Self-Forcing window cache with head_dim % 64 == 0).
+    On,
+    Off,
 }
 
 /// Cross-shot memory.
@@ -217,9 +274,16 @@ pub struct LongArgs {
     #[arg(long)]
     pub ffn_chunk: Option<usize>,
     /// DiT block weights: native | int8 | int4[-hqq][-gN][-ffn] | mxfp8 (W8A8)
-    /// | nvfp4 (W4A4) | nvfp4-a16, the block-scaled ones made at load.
+    /// | nvfp4 (W4A4) | nvfp4-a16, the block-scaled ones made at load;
+    /// nvfp4-te[-a16] / nvfp4-4o6[-a16] the NVFP4 release's recipes
+    /// (TransformerEngine, FourOverSix). On the NVFP4 variants `native`
+    /// means the release's own: a stored model_4o6 as it is, a model_te
+    /// quantized with nvfp4-te.
     #[arg(long, default_value = "native")]
     pub weights: WeightQuant,
+    /// The NVFP4 release's 4-bit K/V cache: auto (the variant's) | on | off.
+    #[arg(long, value_enum, default_value_t = KvQuant::Auto)]
+    pub kv_quant: KvQuant,
     /// Real-ESRGAN compact model: upscale each block as it decodes.
     #[arg(long)]
     pub upscale: Option<PathBuf>,
@@ -368,19 +432,29 @@ fn script(a: &LongArgs, fps: usize, block_frames: usize) -> Result<Script> {
 }
 
 pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
-    let cfg = if a.synthetic {
-        match a.variant {
-            Variant::Longlive2 => WanConfig::tiny_wan22(),
-            _ => WanConfig::tiny(),
+    let mut cfg = if a.synthetic {
+        if a.variant.is_longlive2() {
+            WanConfig::tiny_wan22()
+        } else {
+            WanConfig::tiny()
         }
     } else {
         a.variant.model()
     };
     let mut ccfg = a.variant.rollout();
-    if a.image_latent.is_some() && a.variant == Variant::Longlive2 {
-        // `configs/inference_i2v.yaml`: frame 0 of the first block is held
-        // at the image latent.
-        ccfg = CausalConfig::longlive2_i2v();
+    if a.image_latent.is_some() && a.variant.is_longlive2() {
+        // `configs/inference_i2v.yaml` (`configs/nvfp4/inference_i2v_nvfp4.yaml`):
+        // frame 0 of the first block is held at the image latent.
+        ccfg.independent_first_frame = true;
+    }
+    match a.kv_quant {
+        KvQuant::Auto => {}
+        KvQuant::On => ccfg.kv_quant = true,
+        KvQuant::Off => ccfg.kv_quant = false,
+    }
+    if a.synthetic && ccfg.kv_quant {
+        // The 4-bit cache packs 64-channel rows: the tiny model's heads grow.
+        cfg.head_dim = 64;
     }
     if let Some(c) = a.cache_frames {
         ccfg.cap_frames = c;
@@ -492,10 +566,19 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
 
     let t0 = std::time::Instant::now();
     let dit = match &a.transformer {
-        _ if a.synthetic => WanDit::load_with(be, cfg.clone(), &Synthetic { seed: 1 }, a.weights)?,
+        _ if a.synthetic => WanDit::load_with(
+            be,
+            cfg.clone(),
+            &Synthetic { seed: 1 },
+            a.variant.weights_for(a.weights, &Synthetic { seed: 1 }),
+        )?,
         Some(tr) => {
             let src = open_dit_source(&cfg, tr, &a.loras, a.variant.lora_alpha_rank())?;
-            WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?
+            let weights = a.variant.weights_for(a.weights, src.as_ref());
+            if weights != a.weights {
+                println!("{}: block linears as {weights}", a.variant.label());
+            }
+            WanDit::load_with(be, cfg.clone(), src.as_ref(), weights)?
         }
         None => bail!("--transformer is required without --synthetic"),
     };
@@ -750,7 +833,11 @@ mod tests {
 
     #[test]
     fn release_shapes_validate() {
-        for v in [Variant::Longlive, Variant::Longlive2] {
+        for v in [
+            Variant::Longlive,
+            Variant::Longlive2,
+            Variant::Longlive2Nvfp4S4,
+        ] {
             let (w, h, f) = v.default_shape();
             Geometry {
                 width: w,

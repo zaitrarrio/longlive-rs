@@ -409,9 +409,168 @@ n ≥ 16384, whole against two row slices (`mx_choice`, a 10 % margin;
 the activations into bf16 (exact for MXFP8: E4M3 × 2^e is a bf16 value;
 NVFP4's tensor scale rounds once more).
 
-No stored form yet (`longlive quantize` refuses these formats); the
-weights are quantized from the bf16 checkpoint at every load. Not yet run on
-a GPU.
+`longlive quantize` writes none of these formats; the weights are
+quantized from the bf16 checkpoint at every load, except the NVFP4
+release's stored FourOverSix codes (below), which load as they are. Not yet
+run on a GPU.
+
+### The LongLive 2.0 NVFP4 release
+
+NVIDIA's `Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S4` (rev 427ffb75) and
+`-S2` (rev 9ab6c9c7), NVIDIA Open Model License, are LongLive 2.0 (Wan2.2-
+TI2V-5B, its rank-128 LoRA merged) trained for NVFP4 W4A4 at 4 and 2 UniPC
+steps, with a 4-bit K/V cache. Each repo has `model_te.pt` and `model_4o6.pt`.
+What follows is read from NVlabs/LongLive 9fc80b2 (`LongLive2.0/`:
+`utils/quant.py`, `utils/nvfp4_checkpoint.py`,
+`scripts/save_merged_nvfp4_generator.py`, `fouroversix/`, `wan_5b/modules/
+causal_model.py`, `pipeline/causal_diffusion_inference.py`,
+`utils/kernel/kv_dequant_cuda.cu`, `configs/nvfp4/*.yaml`) and
+TransformerEngine 61ba2b3 (`common/cast/nvfp4/core_nvfp4.cuh`,
+`quantize_transpose_nvfp4.cuh`). Nothing of it is run here; the fixtures
+transcribe it (`scripts/reference/make_nvfp4_release_fixture.py`,
+`make_kv4_rollout_fixture.py`).
+
+**What is quantized.** `quantize_model_with_filter` with the default filter:
+every block `nn.Linear` (self- and cross-attention q / k / v / o, `ffn.0`,
+`ffn.2`), each module with its own tensor scale; the patch, text and time
+embedders, `time_projection`, the head and the norms stay bf16. Our fused
+QKV / KV are three / two release modules: the loader quantizes each part on
+its own and stacks them, keeping one alpha per part (`Nvfp4::row_alpha`);
+the GEMM runs per part (cuBLASLt: one FP4 GEMM per part, its alpha pointer
+the activation scale times the part's; the emulation and WebGPU scale rows
+by their part's alpha). The activation is rounded once for the fused GEMM,
+as the release rounds the same input once per module, with the same
+maximum.
+
+**TransformerEngine (`model_te.pt`, `--weights nvfp4-te`).** The export
+saves the merged generator in bf16 (`checkpoint_format
+longlive_generator_merged_bf16`; a TE `state_dict` is not packed NVFP4) and
+TE quantizes it at load. `_build_te_recipe` makes `NVFP4BlockScaling` with
+2-D weight blocks off (1×16 everywhere), no RHT and round to nearest; TE
+does not implement FourOverSix's `mse` rule (the code warns and uses its
+static recipe). Per tensor (weight at load, activation per GEMM call): `S_enc
+= min(2688 / amax, FLT_MAX)` (1 when amax or S_enc is 0), `S_dec = (float)
+(1.0 / S_enc)` in double, which is the correctly rounded f32 reciprocal; per
+16 values `scale = e4m3(bmax · (S_enc · f32(1/6)))`, `inv = min(1 / (scale ·
+S_dec), FLT_MAX)`, `code = e2m1(x · inv)`, round to nearest even
+(`Fp4Recipe::Te`, `fp4_block`). The quantize kernels are not built with fast
+math. Older TE versions may order these multiplications differently.
+
+**FourOverSix (`model_4o6.pt`, stored; `--weights nvfp4-4o6` makes the same
+at load).** The export materializes `quantize_to_fp4` with
+`weight_scale_rule: mse` and drops the bf16 weight. Each module keeps
+`quantized_weight_values` (U8 `[rows_p, cols_p / 2]`, element 0 in the low
+nibble), `quantized_weight_scale_factors` (E4M3 in torchao's `to_blocked`
+order = `Nvfp4::swizzled_index`), `quantized_weight_amax` (f32 `[1]`),
+`quantized_weight_metadata` (I32 `[rows, cols, rows_p, cols_p]`, rows padded
+to 128, columns to 64; Wan2.2-5B's shapes need neither) and its bf16 bias;
+`quantized_weight_transposed_*` exists only for backward and is not saved.
+The rule, from the CUDA kernel (`Fp4ArrayQuant`, no fast math, so nvcc
+contracts `err += d * d` into an FMA): `enc = 1536 / amax` (E4M3 capped at
+256 for the 4 / 6 choice), `dec = (float)(1.0 / enc)`; per 16 values `high =
+bmax / 6 · enc`, candidates `e4m3(high · 1.5)` (scale for a maximum of 4)
+and `e4m3(high)` (6); each candidate's codes `e2m1(x · min(1 / (dec ·
+scale), FLT_MAX))` and error `Σ fma(d, d)` over `d = ((q · scale) · amax) /
+1536 − x` in order; the 4-candidate wins only if strictly smaller. A zero
+tensor writes nothing (zero codes and scales). Activations use the same
+rule (`model_quant_activation_scale_rule: mse`) with one maximum per module
+call (`Fp4Recipe::FourOverSix`, `round_rows_with`). The Python reference
+path of `fouroversix` differs from its CUDA kernel (no FMA; zero codes where
+a scale rounds to 0), and the release runs the kernel. The converter keeps
+the stored bytes as `<module>.weight.nvfp4` / `.nvfp4_scale` /
+`.nvfp4_amax` / `.nvfp4_shape` (`SafetensorsDir::stored` → `Stored::Nvfp4`,
+alpha = `dec`), never re-quantized. `QuantizedTensor.dequantize`'s `values ·
+scale · amax / 1536` order is not the GEMM's and is not used.
+
+**The 4-bit K/V cache (`kv_quant: true`, `--kv-quant`).** The pipeline
+allocates `max_blocks = cache / block_token_size` slots per layer, each a
+FourOverSix tensor `(block_token_size · heads, 128)` with `block_token_size
+= num_frame_per_block · frame_seq_length` (8 frames). After every forward
+(each denoising pass and the clean pass), each 8-frame chunk of the new
+RoPE'd keys (`key_to_cache`) and of the values is quantized with the `mse`
+rule into slot `local_start / block_token_size + i`, one maximum per chunk
+(rows token-major, `token · heads + head`). The roll copies whole slots.
+Every forward decodes the cache (`dequantize_kv_cache`; the fused CUDA
+kernel's `(e2m1 · scale) · (amax · f32(1 / 1536))` to bf16) and inserts its
+own new keys / values unquantized over its range, so a block attends to
+itself at full precision and to the past through 4 bits. Cross-attention is
+not quantized. The I2V config keeps whole 8-frame blocks (frame 0 clamped),
+so no forward writes a partial slot.
+
+Here (`CausalConfig::kv_quant`, `KvCache` with a `Kv4Cache`): per layer K
+and V are `Kv4Layout` word buffers over `[heads, cap · tpf, head_dim]`
+(codes 8 per word, E4M3 scales 4 per word, one f32 amax per cache row, the
+maximum of the row's chunk), so the ring's slots move nothing. A forward
+writes its raw K / V into one shared scratch pair (in the cache's layout),
+quantizes each `block_frames` chunk of the forward into its slots
+(`Backend::kv4_store`: the chunk's maximum over every head, then
+per 16-value block the release's rule on bf16-rounded values), decodes every
+other valid slot into the scratch (`kv4_load`) and attends there. Window
+cache only (MemRoPE and Infinity-RoPE rotate cached keys), `head_dim % 64 ==
+0`; the Agentic memory chain's `KvBlock`s refuse it. On Wan2.2-5B at 704p
+(880 tokens a frame, 32 frames, 30 layers, 24 × 128) a bf16 cache is 10.4
+GB; the 4-bit one is 2.9 GB plus a 0.35 GB scratch (arithmetic, not
+measured). Held to the release: `kv4_release.rs` (one block bit for bit,
+and a rollout with cuts, pins and the roll against the transcription at
+1e-6; the plain cache misses it by 3e-2) and `check` (`kv4_store` /
+`kv4_load` at head_dim 64 / 128, a tiny LongLive 2.0 rollout per backend).
+
+**Schedules.** `configs/nvfp4/inference_nvfp4.yaml`: Wan2.2-TI2V-5B, shift 5,
+8-frame blocks, local attention 32, sink 8, UniPC, guidance 1, multi-shot
+sinks with RoPE offset 8, `kv_quant` with `kv_quant_scale_rule: mse`,
+`merge_lora: false` (the LoRA is merged in the checkpoint), 384 latent
+frames at 1280×704. S4 samples 4 steps, S2 2. The repository's default is
+TE with `model_te.pt`; the S2 card runs `model_quant_use_transformer_engine:
+false` (FourOverSix, `model_4o6.pt`). NVIDIA quotes 29.7 (S4) and 45.7 (S2)
+FPS on GB200, not measured here. Variants `longlive2-nvfp4-s4` / `-s2`
+(`CausalConfig::longlive2_nvfp4`): no LoRA, `--kv-quant auto` = on, and
+`--weights native` = the release's own (stored codes for a converted
+`model_4o6.pt`, `nvfp4-te` for `model_te.pt`).
+
+**Backends.** The CPU is the oracle (`fp4_global` / `fp4_block`, exact f32
+operations). WGSL (`fp4.wgsl`, shared by `nv_act.wgsl` and the `kv4_*`
+shaders) and CUDA (`fw_nv_quant` with a recipe id, `fw_kv4_{amax,store,
+load}`) repeat the order with correctly rounded divisions; the reciprocals
+of 1.0 / enc in double become `div_rn(1, enc)`, which is the same f32.
+WGSL's `fma` is not required to fuse; every implementation we know fuses
+it, and lavapipe passes. cuBLASLt runs the FP4 GEMMs on sm_100+; others
+expand the weight and round the activations into bf16.
+
+**Not checked against the release on a GPU.** Whether TE computes its GEMM
+alpha (`S_dec,x · S_dec,w`) in the same rounding as ours; the per-part
+cuBLASLt GEMMs (compiled, never run); an explicit `--ffn-chunk` (or a
+backend's buffer cap) gives each FFN chunk its own activation maximum where
+the release has one per call; the S2 checkpoint's own activation rule is
+assumed to be the config's `mse`.
+
+GPU round (RTX PRO 6000 Server Edition; the HF repos as-is on the EU
+volume):
+
+```sh
+W=/workspace/weights
+for v in s4 s2; do for f in 4o6 te; do
+  python3 -I scripts/convert_longlive.py $W/longlive2-5b-nvfp4-$v/model_$f.pt \
+    /root/m/ll2-nvfp4-$v-$f.safetensors --license "NVIDIA Open Model License"
+done; done
+longlive check --backend cuda            # the NVFP4 release cases included
+LONGLIVE_CUDA_NO_FP8=1 longlive check --backend cuda
+common="--backend cuda --tae $W/longlive-rs/taew2_2.safetensors \
+  --text-encoder $W/wan22-ti2v-5b/text_encoder \
+  --tokenizer $W/wan22-ti2v-5b/tokenizer/tokenizer.json --frames 509"
+for v in s4 s2; do
+  longlive long $common --variant longlive2-nvfp4-$v \
+    --transformer /root/m/ll2-nvfp4-$v-4o6.safetensors --prompt "…" --out $v-4o6.y4m
+  longlive long $common --variant longlive2-nvfp4-$v \
+    --transformer /root/m/ll2-nvfp4-$v-te.safetensors --prompt "…" --out $v-te.y4m
+  longlive long $common --variant longlive2-nvfp4-$v --kv-quant off \
+    --transformer /root/m/ll2-nvfp4-$v-4o6.safetensors --prompt "…" --out $v-4o6-bf16kv.y4m
+done
+```
+
+Record per run: fps (denoise and decode per block), peak memory with and
+without `--kv-quant`, `LONGLIVE_CUDA_LT_NTH` pinned against unpinned, and a
+side-by-side with the release (`release_side_by_side.py` with its NVFP4
+config) where TE / FourOverSix are installed.
 
 ## LongLive Studio (`longlive serve`)
 

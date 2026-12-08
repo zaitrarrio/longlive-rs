@@ -16,7 +16,22 @@ lazily from the zip, so memory stays small.
 """
 import collections, io, json, pickle, struct, sys, zipfile
 
-DTYPES = {"BFloat16Storage": ("BF16", 2), "HalfStorage": ("F16", 2), "FloatStorage": ("F32", 4)}
+DTYPES = {"BFloat16Storage": ("BF16", 2), "HalfStorage": ("F16", 2), "FloatStorage": ("F32", 4),
+          # The LongLive 2.0 NVFP4 release's FourOverSix buffers (model_4o6.pt):
+          # codes U8, metadata I32; E4M3 scales come through _rebuild_tensor_v3.
+          "ByteStorage": ("U8", 1), "IntStorage": ("I32", 4),
+          "Float8_e4m3fnStorage": ("F8_E4M3", 1)}
+# _rebuild_tensor_v3's dtype argument (an UntypedStorage) -> the storage class above.
+V3_DTYPES = {"float8_e4m3fn": "Float8_e4m3fnStorage"}
+
+# FourOverSix's QuantizedTensor buffers (save_merged_nvfp4_generator.py) ->
+# the names longlive_core::weights reads (`SafetensorsDir::stored`).
+NVFP4_SUFFIXES = [
+    (".quantized_weight_values", ".weight.nvfp4"),
+    (".quantized_weight_scale_factors", ".weight.nvfp4_scale"),
+    (".quantized_weight_amax", ".weight.nvfp4_amax"),
+    (".quantized_weight_metadata", ".weight.nvfp4_shape"),
+]
 
 # Original Wan -> Diffusers, applied in order as substring replacements.
 RENAMES = [
@@ -71,6 +86,17 @@ def rebuild(storage, offset, size, stride, *_):
 TENSOR = object()  # stands in for the torch.Tensor class
 
 
+class Dtype(str):
+    """A torch dtype global (`torch.float8_e4m3fn`), accepted only by name."""
+
+
+def rebuild_v3(storage, offset, size, stride, requires_grad, hooks, dtype, *_):
+    # torch >= 2.1 saves dtypes without a typed storage class (float8) this way.
+    if not isinstance(dtype, Dtype) or dtype not in V3_DTYPES or storage[0] != "UntypedStorage":
+        raise pickle.UnpicklingError(f"unexpected v3 tensor {dtype}")
+    return rebuild((V3_DTYPES[dtype], storage[1]), offset, size, stride)
+
+
 def rebuild_from_type(func, new_type, args, state):
     # A tensor saved with Python attributes (History Forcing's checkpoints):
     # the plain tensor, attributes dropped. Only plain Tensor is accepted.
@@ -98,13 +124,19 @@ class Unpickler(pickle.Unpickler):
             return rebuild_parameter
         if (mod, name) == ("torch", "Tensor"):
             return TENSOR
+        if (mod, name) == ("torch._utils", "_rebuild_tensor_v3"):
+            return rebuild_v3
+        if (mod, name) == ("torch.storage", "UntypedStorage"):
+            return "UntypedStorage"
+        if mod == "torch" and name in V3_DTYPES:
+            return Dtype(name)
         if mod == "torch" and name in DTYPES:
             return name
         raise pickle.UnpicklingError(f"refusing global {mod}.{name}")
 
     def persistent_load(self, pid):
         kind, cls, key, _loc, _n = pid
-        if kind != "storage" or cls not in DTYPES:
+        if kind != "storage" or (cls not in DTYPES and cls != "UntypedStorage"):
             raise pickle.UnpicklingError(f"unexpected storage {pid}")
         return (cls, key)
 
@@ -116,6 +148,11 @@ def main(src, dst, prefer=("generator_ema", "generator", "model", "state_dict"),
     prefix = pkl[: -len("/data.pkl")]
     obj = Unpickler(io.BytesIO(z.read(pkl))).load()
     print("top-level keys:", list(obj)[:10])
+    fmt = obj.get("checkpoint_format") if isinstance(obj, dict) else None
+    if fmt:
+        # LongLive 2.0 NVFP4 exports: longlive_generator_merged_bf16 (model_te.pt)
+        # or longlive_generator_nvfp4 (model_4o6.pt), with their quant settings.
+        print("checkpoint_format:", fmt, json.dumps(obj.get("quantization"), default=str))
     for key in prefer:
         if isinstance(obj, dict) and isinstance(obj.get(key), dict):
             print("using", key)
@@ -132,10 +169,18 @@ def main(src, dst, prefer=("generator_ema", "generator", "model", "state_dict"),
                 break
     out = {}
     for k, v in state.items():
+        if ".quantized_weight_transposed_" in k:
+            # FourOverSix's backward-only copy (include_transposed); the forward
+            # GEMM reads quantized_weight_* alone.
+            print("skipping", k)
+            continue
         # PEFT LoRA keys (`<module>.lora_A.default.weight`) keep the plain
         # `<module>.lora_A.weight` form; the module part is renamed below.
         out[rename(k)] = v
-    header, off = {"__metadata__": {"source": src.rsplit("/", 1)[-1], "license": license}}, 0
+    meta = {"source": src.rsplit("/", 1)[-1], "license": license}
+    if fmt:
+        meta["checkpoint_format"] = str(fmt)
+    header, off = {"__metadata__": meta}, 0
     names = sorted(out)
     for k in names:
         t = out[k]
@@ -165,6 +210,9 @@ def main(src, dst, prefer=("generator_ema", "generator", "model", "state_dict"),
 def rename(k):
     """One native Wan (or PEFT LoRA) key in Diffusers form."""
     nk = k.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
+    for old, new in NVFP4_SUFFIXES:
+        if nk.endswith(old):
+            nk = nk[: -len(old)] + new
     for old, new in RENAMES:
         if old in nk:
             nk = nk.replace(old, new)

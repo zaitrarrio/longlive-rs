@@ -15,8 +15,8 @@ State and invariants only; the reasoning is in `docs/design.md`.
   op means: CPU reference, WGSL kernel, CUDA kernel, and a case in
   `longlive-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
-  `longlive check --backend <b>` passes on that hardware. 150 / 150 on the
-  CPU and on lavapipe (WebGPU) at 2e-3, including the LongLive cases (1.0
+  `longlive check --backend <b>` passes on that hardware. 169 / 169 on the
+  CPU and on lavapipe (WebGPU) at 2e-3 (the NVFP4 release's recipes and 4-bit K/V cache included), including the LongLive cases (1.0
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
   sinks, I2V with CFG 3, anchor-memory prefills), the Wan 2.2 VAE
   encoder's ops and tiny model (18 cases) and the Wan VAE decoder's
@@ -202,7 +202,8 @@ State and invariants only; the reasoning is in `docs/design.md`.
   down), no bf16 edge blocks; embedders, AdaLN and head native; a width
   that does not tile stays native (`WeightQuant::for_cols`). Quantized at
   load from the bf16 checkpoint, after LoRA merges (`lora::Merged` is what
-  the loader quantizes); no stored form (`quantize` refuses). CPU:
+  the loader quantizes); `quantize` writes none of them (the one stored
+  form is the NVFP4 release's, below). CPU:
   dequantized weight + rounded activations, f32 GEMM (the reference).
   WebGPU: codes decoded in `load_w`, `mx_act.wgsl` / `nv_amax.wgsl` (passes,
   no atomics) + `nv_act.wgsl` into a scratch. CUDA: cuBLASLt FP8 / FP4
@@ -214,6 +215,27 @@ State and invariants only; the reasoning is in `docs/design.md`.
   linears and a tiny DiT per format (FFN 96, so every linear tiles) to the
   CPU. Passes on the CPU and lavapipe; the cuBLASLt paths compile but have
   not run on a GPU.
+- LongLive 2.0 NVFP4 release (`Efficient-Large-Model/LongLive-2.0-5B-NVFP4-
+  S4` / `-S2`; docs/design.md "The LongLive 2.0 NVFP4 release"): variants
+  `longlive2-nvfp4-s4` / `-s2` (`CausalConfig::longlive2_nvfp4(4 | 2)`, no
+  LoRA, 4-bit K/V on). `model_4o6.pt` converts (`convert_longlive.py`: U8 /
+  I32 / float8 storages, `_rebuild_tensor_v3`) to `<module>.weight.nvfp4`
+  / `_scale` / `_amax` / `_shape`, loaded as `Stored::Nvfp4`, bytes never
+  re-quantized; `model_te.pt` is merged bf16, quantized at load with
+  `nvfp4-te`. On those variants `--weights native` means the release's own.
+  Recipes `Fp4Recipe::{Te, FourOverSix}` (`--weights nvfp4-te | nvfp4-4o6
+  [-a16]`): one tensor scale per release module (fused QKV / KV keep one
+  alpha per part, `Nvfp4::row_alpha`; cuBLASLt one GEMM per part), FourOverSix's
+  error sum is an FMA chain (`fma` in WGSL, exact rationals in the
+  fixture). `--kv-quant auto | on | off` (`CausalConfig::kv_quant`): K / V
+  as `Kv4Layout` words (one f32 amax per cache row), one maximum per
+  `block_frames` chunk of a forward, the forward's own block attended raw
+  from a shared scratch; window cache only, `head_dim % 64 == 0`. Held to
+  transcriptions: `longlive-core/tests/nvfp4_release.rs` (bit-exact codes,
+  scales, alphas, activations; a release-shaped `.pt` through the converter),
+  `longlive-model/tests/kv4_release.rs` (one block bit-exact; a rollout with
+  cuts / pins / roll at 1e-6, the plain cache 3e-2 off),
+  `nvfp4_stored.rs`. Not run on a GPU; TE's GEMM alpha rounding unchecked.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero

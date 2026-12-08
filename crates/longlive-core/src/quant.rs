@@ -43,11 +43,19 @@ pub enum WeightQuant {
     /// columns and an f32 tensor scale, made at load ([`Nvfp4::quantize`]).
     /// `act4`: W4A4, the activations rounded the same way per GEMM call
     /// ([`Nvfp4::round_rows`]; FP4 tensor cores on sm_100+); false keeps
-    /// them in the backend's precision (W4A16).
-    Nvfp4 { act4: bool },
+    /// them in the backend's precision (W4A16). `recipe`: how weights and
+    /// activations are rounded ([`Fp4Recipe`]); the release recipes give
+    /// each `nn.Linear` of a fused q / k / v its own tensor scale, as the
+    /// LongLive 2.0 NVFP4 checkpoints do.
+    Nvfp4 { act4: bool, recipe: Fp4Recipe },
 }
 
 impl WeightQuant {
+    /// [`WeightQuant::Nvfp4`].
+    pub fn nvfp4(act4: bool, recipe: Fp4Recipe) -> Self {
+        Self::Nvfp4 { act4, recipe }
+    }
+
     /// The format of the non-FFN block linears.
     pub fn attn(self) -> Self {
         match self {
@@ -93,7 +101,7 @@ impl WeightQuant {
     /// call's output depends on which rows it is given (NVFP4's tensor scale
     /// is the call's maximum).
     pub fn quantizes_activations(self) -> bool {
-        matches!(self, Self::Mxfp8 | Self::Nvfp4 { act4: true })
+        matches!(self, Self::Mxfp8 | Self::Nvfp4 { act4: true, .. })
     }
 }
 
@@ -103,8 +111,16 @@ impl std::fmt::Display for WeightQuant {
             Self::Native => f.write_str("native"),
             Self::Int8 => f.write_str("int8"),
             Self::Mxfp8 => f.write_str("mxfp8"),
-            Self::Nvfp4 { act4: true } => f.write_str("nvfp4"),
-            Self::Nvfp4 { act4: false } => f.write_str("nvfp4-a16"),
+            Self::Nvfp4 { act4, recipe } => write!(
+                f,
+                "nvfp4{}{}",
+                match recipe {
+                    Fp4Recipe::H3 => "",
+                    Fp4Recipe::Te => "-te",
+                    Fp4Recipe::FourOverSix => "-4o6",
+                },
+                if *act4 { "" } else { "-a16" }
+            ),
             Self::Int4 {
                 group,
                 hqq,
@@ -126,8 +142,12 @@ impl std::str::FromStr for WeightQuant {
             "native" | "bf16" | "f16" => Ok(Self::Native),
             "int8" | "q8" => Ok(Self::Int8),
             "mxfp8" | "fp8" => Ok(Self::Mxfp8),
-            "nvfp4" | "fp4" => Ok(Self::Nvfp4 { act4: true }),
-            "nvfp4-a16" | "fp4-a16" => Ok(Self::Nvfp4 { act4: false }),
+            "nvfp4" | "fp4" => Ok(Self::nvfp4(true, Fp4Recipe::H3)),
+            "nvfp4-a16" | "fp4-a16" => Ok(Self::nvfp4(false, Fp4Recipe::H3)),
+            "nvfp4-te" => Ok(Self::nvfp4(true, Fp4Recipe::Te)),
+            "nvfp4-te-a16" => Ok(Self::nvfp4(false, Fp4Recipe::Te)),
+            "nvfp4-4o6" => Ok(Self::nvfp4(true, Fp4Recipe::FourOverSix)),
+            "nvfp4-4o6-a16" => Ok(Self::nvfp4(false, Fp4Recipe::FourOverSix)),
             _ => {
                 // int4[-hqq][-g<N>][-ffn]
                 let (s, ffn_only) = match s.strip_suffix("-ffn") {
@@ -137,7 +157,7 @@ impl std::str::FromStr for WeightQuant {
                 let rest = s.strip_prefix("int4").ok_or_else(|| {
                     format!(
                         "unknown weight format `{s}` \
-                         (native | int8 | int4[-hqq][-gN][-ffn] | mxfp8 | nvfp4 | nvfp4-a16)"
+                         (native | int8 | int4[-hqq][-gN][-ffn] | mxfp8 | nvfp4[-te | -4o6][-a16])"
                     )
                 })?;
                 let (hqq, rest) = match rest.strip_prefix("-hqq") {
@@ -168,6 +188,9 @@ impl std::str::FromStr for WeightQuant {
 pub enum Stored {
     Q8(Q8),
     Q4(Q4),
+    /// NVFP4 as the LongLive 2.0 NVFP4 release stores it (`model_4o6.pt`,
+    /// FourOverSix; [`Nvfp4::from_fouroversix`]).
+    Nvfp4(Nvfp4),
 }
 
 impl Stored {
@@ -176,6 +199,7 @@ impl Stored {
         match self {
             Stored::Q8(q) => q.dequantize(),
             Stored::Q4(q) => q.dequantize(),
+            Stored::Nvfp4(q) => q.dequantize(),
         }
     }
 }

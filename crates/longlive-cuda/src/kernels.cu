@@ -1142,20 +1142,24 @@ __device__ __forceinline__ float e2m1(unsigned c) {
 }
 // Expand to bf16 as `(e2m1 · e4m3) · alpha`. first_high: the even column in
 // the high nibble (ComfyUI); swz: the scales in cuBLASLt's VEC16_UE4M3 tiles
-// (a W4A4 weight), else row-major.
-extern "C" __global__ void fw_dequant_nvfp4(u64 out_, u64 q_, u64 s_, long n, int cols, float alpha, int first_high, int swz) {
+// (a W4A4 weight), else row-major. Rows from row0 on (one launch per part of
+// a matrix whose parts keep their own tensor scale); out starts at row0.
+extern "C" __global__ void fw_dequant_nvfp4(u64 out_, u64 q_, u64 s_, long n, int cols, float alpha, int first_high, int swz,
+                                            long row0) {
     bf16_t* out = (bf16_t*)out_;
     const unsigned char* q = (const unsigned char*)q_;
     const unsigned char* s = (const unsigned char*)s_;
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const long r = i / cols; const int c = (int)(i - r * cols);
-    const int shift = ((int)(i & 1) ^ first_high) * 4;
-    const unsigned code = (q[i >> 1] >> shift) & 15u;
+    const long gi = row0 * cols + i;
+    const long r = gi / cols; const int c = (int)(gi - r * cols);
+    const int shift = ((int)(gi & 1) ^ first_high) * 4;
+    const unsigned code = (q[gi >> 1] >> shift) & 15u;
     const long si = swz ? mx_scale_offset(r, c / 16, ((cols / 16) + 3) / 4) : r * (cols / 16) + c / 16;
     out[i] = bf(__fmul_rn(__fmul_rn(e2m1(code), mx_e4m3_decode(s[si])), alpha));
 }
-// The W4A4 per-call state: s[0] the activation maximum (float bits), s[1] the GEMM's alpha, s[2] its beta (0).
+// The W4A4 per-call state: s[0] the activation maximum (float bits), s[1] the GEMM's alpha, s[2] its beta (0),
+// s[4..8] the alphas of a fused matrix's parts (fw_nv_quant writes them).
 extern "C" __global__ void fw_nv_prep(u64 s_) {
     unsigned* s = (unsigned*)s_;
     s[0] = 0u;
@@ -1203,23 +1207,77 @@ __device__ __forceinline__ unsigned nv_e2m1(float v) {
     else m = 7u;
     return (m != 0u && signbit(v)) ? (m | 8u) : m;
 }
+// ---- the LongLive 2.0 NVFP4 release's recipes (quant::{fp4_global, fp4_block}): 0 h3, 1 TransformerEngine,
+// 2 FourOverSix (MSE). Every f32 step correctly rounded and uncontracted (__f*_rn), the error sum an FMA.
+__device__ __forceinline__ void fp4_global(int recipe, float amax, float* enc, float* dec) {
+    const float fmax = 3.402823466e38f;
+    if (recipe == 1) {
+        const float e = fminf(__fdiv_rn(2688.0f, amax), fmax);
+        if (amax == 0.0f || e == 0.0f || e != e) { *enc = 1.0f; *dec = 1.0f; }
+        else { *enc = e; *dec = __fdiv_rn(1.0f, e); }
+        return;
+    }
+    *enc = 0.0f;
+    *dec = 0.0f;
+    if (!(amax > 0.0f && amax <= fmax)) return;
+    if (recipe == 2) { *enc = __fdiv_rn(1536.0f, amax); *dec = __fdiv_rn(1.0f, *enc); }
+    else { *enc = __fdiv_rn(2688.0f, amax); *dec = __fdiv_rn(amax, 2688.0f); }
+}
+// min(1 / (scale · decode), FLT_MAX).
+__device__ __forceinline__ float fp4_inv(float sf, float dec) {
+    return fminf(__fdiv_rn(1.0f, __fmul_rn(sf, dec)), 3.402823466e38f);
+}
+// FourOverSix's running error: `((e2m1 · scale) · amax) / 1536 − x` squared into e, one rounding.
+__device__ __forceinline__ float fos_err(float x, float sf, float inv, float amax, float e) {
+    const float val = __fdiv_rn(__fmul_rn(__fmul_rn(e2m1(nv_e2m1(__fmul_rn(x, inv))), sf), amax), 1536.0f);
+    const float d = __fsub_rn(val, x);
+    return __fmaf_rn(d, d, e);
+}
+// A 16-value block's E4M3 scale byte under recipe 1 / 2, *inv the codes' multiplier (codes e2m1(x · inv)).
+__device__ __forceinline__ unsigned fp4_scale(int recipe, const float* v, float bmax, float amax, float enc, float dec,
+                                              float* inv) {
+    if (recipe == 1) {
+        const unsigned sb = mx_e4m3(__fmul_rn(bmax, __fmul_rn(enc, __int_as_float(0x3E2AAAAB))));
+        *inv = fp4_inv(mx_e4m3_decode(sb), dec);
+        return sb;
+    }
+    if (!(amax > 0.0f)) { *inv = 0.0f; return 0u; }
+    const float high = __fmul_rn(__fdiv_rn(bmax, 6.0f), enc);
+    const unsigned s4 = mx_e4m3(__fmul_rn(high, 1.5f)), s6 = mx_e4m3(high);
+    const float sf4 = mx_e4m3_decode(s4), sf6 = mx_e4m3_decode(s6);
+    const float i4 = fp4_inv(sf4, dec), i6 = fp4_inv(sf6, dec);
+    float e4 = 0.0f, e6 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        e4 = fos_err(v[j], sf4, i4, amax, e4);
+        e6 = fos_err(v[j], sf6, i6, amax, e6);
+    }
+    if (e4 < e6) { *inv = i4; return s4; }
+    *inv = i6;
+    return s6;
+}
+// ---- end release recipes
 // One thread per 16-column block of x[rows, k] (bf16), with the call's maximum in s[0]:
 // scale byte e4m3(amax_b / 6 · encode), codes e2m1(v · (encode / scale)) (quant::nvfp4_block: the same
 // f32 operations in the same order, correctly rounded, no contraction). Twin of `nv_act.wgsl`.
 // mode 0: codes two per byte (even column low) + VEC16_UE4M3 scales for the FP4 GEMM, and alpha_w · decode
 //         into s[1]; mode 1: the decoded values e2m1 · scale · decode back to bf16 (the emulation path).
-extern "C" __global__ void fw_nv_quant(u64 x_, long blocks, int k, u64 s_, float alpha_w, u64 codes_, u64 scales_,
-                                       u64 out_, int mode) {
+extern "C" __global__ void fw_nv_quant(u64 x_, long blocks, int k, u64 s_, int recipe, float a0, float a1, float a2,
+                                       float a3, u64 codes_, u64 scales_, u64 out_, int mode) {
     const bf16_t* x = (const bf16_t*)x_;
     const long blk = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (blk >= blocks) return;
     const float amax = __uint_as_float(((const unsigned*)s_)[0]);
-    float enc = 0.0f, dec = 0.0f;
-    if (amax > 0.0f && amax <= 3.402823466e38f) {
-        enc = __fdiv_rn(2688.0f, amax);
-        dec = __fdiv_rn(amax, 2688.0f);
+    float enc, dec;
+    fp4_global(recipe, amax, &enc, &dec);
+    if (blk == 0 && mode == 0) {
+        float* st = (float*)s_;
+        st[1] = __fmul_rn(dec, a0);
+        st[4] = __fmul_rn(dec, a0);
+        st[5] = __fmul_rn(dec, a1);
+        st[6] = __fmul_rn(dec, a2);
+        st[7] = __fmul_rn(dec, a3);
     }
-    if (blk == 0 && mode == 0) ((float*)s_)[1] = __fmul_rn(dec, alpha_w);
     const int groups = k >> 4;
     const long row = blk / groups;
     const int g = (int)(blk - row * groups);
@@ -1232,15 +1290,25 @@ extern "C" __global__ void fw_nv_quant(u64 x_, long blocks, int k, u64 s_, float
         const float a = fabsf(v[j]);
         if (a > bmax || a != a) bmax = a;
     }
-    const unsigned sb = mx_e4m3(__fmul_rn(__fdiv_rn(bmax, 6.0f), enc));
+    // h3: codes e2m1(v · (encode / scale)), none for a zero scale; the release recipes: e2m1(v · inv).
+    unsigned sb;
+    float m;
+    bool zero = false;
+    if (recipe == 0) {
+        sb = mx_e4m3(__fmul_rn(__fdiv_rn(bmax, 6.0f), enc));
+        const float sf0 = mx_e4m3_decode(sb);
+        zero = !(sf0 > 0.0f);
+        m = zero ? 0.0f : __fdiv_rn(enc, sf0);
+    } else {
+        sb = fp4_scale(recipe, v, bmax, amax, enc, dec, &m);
+    }
     const float sf = mx_e4m3_decode(sb);
-    const float t = sf > 0.0f ? __fdiv_rn(enc, sf) : 0.0f;
     if (mode == 0) {
         unsigned char* c = (unsigned char*)codes_ + base / 2;
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-            const unsigned lo = sf > 0.0f ? nv_e2m1(__fmul_rn(v[2 * j], t)) : 0u;
-            const unsigned hi = sf > 0.0f ? nv_e2m1(__fmul_rn(v[2 * j + 1], t)) : 0u;
+            const unsigned lo = zero ? 0u : nv_e2m1(__fmul_rn(v[2 * j], m));
+            const unsigned hi = zero ? 0u : nv_e2m1(__fmul_rn(v[2 * j + 1], m));
             c[j] = (unsigned char)(lo | (hi << 4));
         }
         ((unsigned char*)scales_)[mx_scale_offset(row, g, (groups + 3) >> 2)] = (unsigned char)sb;
@@ -1248,11 +1316,110 @@ extern "C" __global__ void fw_nv_quant(u64 x_, long blocks, int k, u64 s_, float
         bf16_t* out = (bf16_t*)out_;
 #pragma unroll
         for (int j = 0; j < 16; j++) {
-            const unsigned code = sf > 0.0f ? nv_e2m1(__fmul_rn(v[j], t)) : 0u;
+            const unsigned code = zero ? 0u : nv_e2m1(__fmul_rn(v[j], m));
             out[base + j] = bf(__fmul_rn(__fmul_rn(e2m1(code), sf), dec));
         }
     }
 }
+
+// ---- 4-bit K/V cache (the release's kv_quant; quant::{kv4_quantize, kv4_value, Kv4Layout}). Twins of
+// kv4_amax.wgsl / kv4_store.wgsl / kv4_load.wgsl.
+// max |x| over rows [from, from + len) of every head of x ([heads, n, d], bf16) into s[0] (bits, atomicMax).
+extern "C" __global__ void fw_kv4_amax(u64 x_, long n, long from, long len, int heads, int d, u64 s_) {
+    const bf16_t* x = (const bf16_t*)x_;
+    const long per = len * d, total = (long)heads * per;
+    float m = 0.0f;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long)gridDim.x * blockDim.x) {
+        const long h = i / per;
+        const float v = fabsf(ld(x, (h * n + from) * d + (i - h * per)));
+        if (v > m || v != v) m = v;
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float t = __shfl_xor_sync(0xffffffffu, m, o);
+        if (t > m || t != t) m = t;
+    }
+    __shared__ float wm[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (lane == 0) wm[w] = m;
+    __syncthreads();
+    if (w == 0) {
+        m = lane < (int)(blockDim.x >> 5) ? wm[lane] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float t = __shfl_xor_sync(0xffffffffu, m, o);
+            if (t > m || t != t) m = t;
+        }
+        if (lane == 0) atomicMax((unsigned*)s_, __float_as_uint(m));
+    }
+}
+// Rows [from, from + len) of every head into the 4-bit cache at dst_row, FourOverSix with the maximum in s[0].
+// One thread per 64 channels of a row: four blocks, eight code words, one scale word; the row's maximum slot
+// from head 0's first thread.
+extern "C" __global__ void fw_kv4_store(u64 x_, long n, long from, long len, int heads, int d, u64 s_, u64 dst_,
+                                        long dst_row, long stride, long s_off, long a_off) {
+    const bf16_t* x = (const bf16_t*)x_;
+    unsigned* dst = (unsigned*)dst_;
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int per_row = d / 64;
+    if (t >= (long)heads * len * per_row) return;
+    const int q = (int)(t % per_row);
+    const long hr = t / per_row;
+    const long i = hr % len, h = hr / len;
+    const long src = (h * n + from + i) * d + q * 64;
+    const long ri = h * stride + dst_row + i;
+    const float amax = __uint_as_float(((const unsigned*)s_)[0]);
+    float enc, dec;
+    fp4_global(2, amax, &enc, &dec);
+    unsigned scales = 0u;
+    for (int b = 0; b < 4; b++) {
+        float v[16];
+        float bmax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            v[j] = ld(x, src + b * 16 + j);
+            const float a = fabsf(v[j]);
+            if (a > bmax || a != a) bmax = a;
+        }
+        float inv;
+        const unsigned sb = fp4_scale(2, v, bmax, amax, enc, dec, &inv);
+        unsigned w0 = 0u, w1 = 0u;
+        if (amax > 0.0f) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                w0 |= nv_e2m1(__fmul_rn(v[j], inv)) << (4 * j);
+                w1 |= nv_e2m1(__fmul_rn(v[8 + j], inv)) << (4 * j);
+            }
+        }
+        scales |= sb << (8 * b);
+        const long cw = ri * (d / 8) + q * 8 + b * 2;
+        dst[cw] = w0;
+        dst[cw + 1] = w1;
+    }
+    dst[s_off + ri * per_row + q] = scales;
+    if (h == 0 && q == 0) dst[a_off + dst_row + i] = __float_as_uint(amax);
+}
+// Rows [row, row + len) of every head of the 4-bit cache decoded into dst ([heads, dst_stride, d], bf16) at
+// dst_row: bf16((e2m1 · scale) · (amax · f32(1/1536))). One thread per code word.
+extern "C" __global__ void fw_kv4_load(u64 src_, int heads, int d, long stride, long row, long len, u64 dst_,
+                                       long dst_row, long dst_stride, long s_off, long a_off) {
+    const unsigned* src = (const unsigned*)src_;
+    bf16_t* dst = (bf16_t*)dst_;
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int words = d / 8;
+    if (t >= (long)heads * len * words) return;
+    const int c8 = (int)(t % words);
+    const long hr = t / words;
+    const long i = hr % len, h = hr / len;
+    const long ri = h * stride + row + i;
+    const unsigned codes = src[ri * words + c8];
+    const int g = c8 / 2;
+    const unsigned sb = (src[s_off + ri * (d / 64) + g / 4] >> (8 * (g % 4))) & 255u;
+    const float sf = mx_e4m3_decode(sb);
+    const float gs = __fmul_rn(__uint_as_float(src[a_off + row + i]), __int_as_float(0x3A2AAAAB));
+    const long o = (h * dst_stride + dst_row + i) * d + c8 * 8;
+#pragma unroll
+    for (int j = 0; j < 8; j++) dst[o + j] = bf(__fmul_rn(__fmul_rn(e2m1((codes >> (4 * j)) & 15u), sf), gs));
+}
+// ---- end 4-bit K/V cache
 // ================================================================ end MXFP8 / NVFP4
 
 // Tensor-core implicit-GEMM conv (sm_80+), same contract as fw_conv2d:
