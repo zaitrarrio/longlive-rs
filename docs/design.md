@@ -158,6 +158,54 @@ the CFG adapter is the distilled guidance. The merge is held to Plug's
 release's `FlowUniPCMultistepScheduler`, including LongLive 2.0's fresh
 scheduler per block.
 
+## The Wan VAE decoder (`wan_vae_decoder.rs`)
+
+TAEHV is the default decoder: a few ms a frame, but a distilled
+approximation of the VAE the models were trained with. `--decoder vae
+--vae DIR` (on `long`, `plug` and `serve`) decodes with the release's own
+VAE, a Diffusers `vae/` tree, in either of `AutoencoderKLWan`'s layouts:
+Wan 2.2's (residual up blocks with `DupUp3D` shortcuts, 12 channels
+unpatchified 2×2, ×16 in space) for LongLive 2.0 and Plug on the 5B, Wan
+2.1's (plain up blocks whose resample halves the width, RGB, ×8) for the
+Wan 2.1 variants. The config decides; the loader checks every tensor
+against `decoder_manifest`, which is diffusers' module tree for both
+released configs (built on the meta device by the fixture script).
+
+Streaming is exact, not approximate. diffusers' `_decode` already runs one
+latent frame at a time through `feat_cache`: each causal conv carries the
+last two frames of its input, a time upsample passes the video's first
+frame through and convolves from the second on (with an empty cache, i.e.
+zero padding), and `DupUp3D` drops its first `ft − 1` frames on the first
+chunk only. That cache is the whole state, so `VaeStream` carries it from
+block to block and any split of the latent frames decodes to the one-shot
+frames bit for bit (`streamed_decode_equals_one_shot`: 3 + 3, 1 + 2 + 3,
+2 + 4, six singles). The first latent frame of a video gives 1 frame, every
+later one 4, as TAEHV does.
+
+The decoder takes the rollout's latents as they are (normalised, DiT
+space). Two folds at load keep the device path to the existing ops:
+`z = zn / (1 / std) + mean` goes into `post_quant_conv` (`W·diag(std)`,
+`b + W·mean`, in f64), and `conv_out`'s rows are permuted from diffusers'
+unpatchify order to `pack_rgba8`'s pixel shuffle and scaled to
+`(x + 1) / 2`, so a block packs to 8-bit RGBA on the device and goes
+through the upscaler and the Y4M / JPEG paths unchanged. `pack_rgba8`'s
+clamp to `[0, 1]` is diffusers' `clamp(-1, 1)`.
+
+The ops are the encoder's (`conv3d`, `channel_norm`, `attn_wide` for the
+1024-wide (2.2) / 384-wide (2.1) single-head mid attention) plus the
+existing `conv2d` with its ×2 upsample in the address math (`Resample`'s
+nearest ×2 + 3×3) and one new op, `dup_up3d`: the inverse of `avg_down3d`'s
+space-to-depth, each value repeated `repeats` times, the first `drop`
+frames skipped, plus an optional residual, which is `DupUp3D` and the up
+block's sum in one pass. The time conv's `c → 2c` output on a frame-major
+`[t, 2c, h, w]` buffer already is the interleaved `[2t, c, h, w]`, so the
+interleave costs nothing.
+
+Held to diffusers 0.43.0 / torch 2.15 on tiny random-weight models of both
+layouts with randomised norms and biases
+(`make_wan_vae_decoder_fixture.py`, `tests/wan_vae_decoder.rs`): 1, 4 and
+6 latent frames at ≤ 2.2e-6 (2.2) / ≤ 5.5e-6 (2.1) on the CPU.
+
 ## Inherited from fastwan-rs
 
 fastvideo-rs runs ~30 model families on datacenter GPUs, with every
@@ -273,9 +321,13 @@ self-attention. That drives the next steps:
 - `linear`'s bias/GELU on CUDA is a second pass; cuBLASLt epilogues would
   fuse it.
 - TAEHV allocates per chunk; a buffer pool would remove that churn.
-- The full Wan VAE is not implemented (TAEHV only). fastvideo-rs measures the
-  full VAE at 2.91 s vs TAEHV 0.26 s on an RTX PRO 6000, with lower quality
-  for TAEHV.
+- The Wan VAE decoder (`--decoder vae`) has not run on a GPU or on real
+  weights: it is held to diffusers on tiny models and to the CPU on lavapipe
+  only. It runs one latent frame at a time like diffusers, which costs
+  launches; batching the frames of a block through the non-causal parts is
+  the obvious next step once it is measured. It decodes on the rollout's
+  stream, after each block: overlapping it on a second stream (as
+  `DeviceUmt5` does for the text encoder) is not done.
 
 ## Weight quantization
 

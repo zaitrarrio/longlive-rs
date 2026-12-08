@@ -10,12 +10,10 @@ use longlive_core::{
     geometry::Geometry,
     quant::WeightQuant,
     schedule::DmdSchedule,
-    weights::{SafetensorsDir, missing, tae_manifest},
 };
 use longlive_model::{
     dit::WanDit,
     pipeline::{Options, Pipeline, Timings},
-    taehv::TaeHv,
 };
 use std::path::PathBuf;
 
@@ -82,8 +80,8 @@ pub struct PlugArgs {
     /// More adapters, `FILE[:STRENGTH]`.
     #[arg(long = "lora")]
     pub loras: Vec<String>,
-    #[arg(long)]
-    pub tae: PathBuf,
+    #[command(flatten)]
+    pub decoder: crate::decoder::DecoderArgs,
     #[arg(long)]
     pub prompt: Option<String>,
     #[arg(long)]
@@ -113,6 +111,7 @@ pub struct PlugArgs {
     pub out: PathBuf,
     #[arg(long)]
     pub ffn_chunk: Option<usize>,
+    /// Latent frames per decode chunk.
     #[arg(long, default_value_t = 2)]
     pub tae_chunk: usize,
     #[arg(long, default_value = "native")]
@@ -135,17 +134,6 @@ pub fn run<B: Backend>(be: &B, a: &PlugArgs) -> Result<()> {
         frames: a.frames.unwrap_or(df),
     };
     g.validate(&cfg)?;
-    let tcfg = TaeConfig::from_file_name(&a.tae.to_string_lossy())
-        .unwrap_or_else(|| a.family.default_tae());
-    if tcfg.latent_channels != cfg.out_channels {
-        bail!(
-            "{} decodes {}-channel latents; {:?} makes {}",
-            a.tae.display(),
-            tcfg.latent_channels,
-            a.family,
-            cfg.out_channels
-        );
-    }
     let mut loras = a.loras.clone();
     if let Some(f) = &a.few_step {
         loras.push(format!("{}:{}", f.display(), a.few_step_weight));
@@ -193,18 +181,11 @@ pub fn run<B: Backend>(be: &B, a: &PlugArgs) -> Result<()> {
     let src = crate::long::open_dit_source(&cfg, &a.transformer, &loras, None)?;
     let dit = WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?;
     drop(src);
-    let tsrc = SafetensorsDir::open(&a.tae)?;
-    let miss = missing(&tsrc, &tae_manifest(&tcfg));
-    if !miss.is_empty() {
-        bail!(
-            "{} is missing {:?}",
-            a.tae.display(),
-            &miss[..miss.len().min(3)]
-        );
-    }
+    let decoder =
+        crate::decoder::Decoder::load(be, &a.decoder, &cfg, false, a.family.default_tae())?;
     let pipe = Pipeline {
         dit,
-        tae: TaeHv::load(be, tcfg, &tsrc)?,
+        tae: None,
         // Unused: the UniPC denoise has its own schedule.
         schedule: DmdSchedule::fastwan_1_3b(),
     };
@@ -260,15 +241,18 @@ pub fn run<B: Backend>(be: &B, a: &PlugArgs) -> Result<()> {
         )?;
         println!("wrote {}", p.display());
     }
-    let video = pipe.decode(be, &latent, &g, a.tae_chunk, &mut t);
+    let td = std::time::Instant::now();
+    let video = decoder.decode_clip(be, &latent, g.latent_for(&cfg), a.tae_chunk);
+    t.decode_s = td.elapsed().as_secs_f64();
     println!(
-        "total {:.2}s  denoise {:.2}s ({:?})  decode {:.2}s",
+        "total {:.2}s  denoise {:.2}s ({:?})  {} decode {:.2}s",
         t0.elapsed().as_secs_f64(),
         t.denoise_s(),
         t.steps_s
             .iter()
             .map(|s| format!("{s:.2}"))
             .collect::<Vec<_>>(),
+        decoder.name(),
         t.decode_s
     );
     crate::write_y4m(&a.out, &video, cfg.fps as u32)?;

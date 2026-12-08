@@ -10,14 +10,13 @@ use longlive_core::{
     geometry::Geometry,
     lora::{Adapter, Merged},
     quant::WeightQuant,
-    weights::{SafetensorsDir, Synthetic, WeightSource, missing, tae_manifest, wan_manifest},
+    weights::{SafetensorsDir, Synthetic, WeightSource, missing, wan_manifest},
 };
 use longlive_model::{
     causal::{BlockInput, CausalConfig, CausalRollout},
     dit::WanDit,
     memory::{Anchor, AnchorBank, Recall},
     script::{SCENE_CUT_PREFIX, Script},
-    taehv::TaeHv,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -133,13 +132,12 @@ pub struct LongArgs {
     /// `scripts/convert_longlive.py --state generator_lora`.
     #[arg(long = "lora")]
     pub loras: Vec<String>,
-    /// TAEHV decoder: `taew2_1.safetensors` (Wan 2.1 variants) or
-    /// `taew2_2.safetensors` (LongLive 2.0).
-    #[arg(long, required_unless_present = "synthetic")]
-    pub tae: Option<PathBuf>,
+    /// TAEHV (the default) or the Wan VAE decodes each block as it comes.
+    #[command(flatten)]
+    pub decoder: crate::decoder::DecoderArgs,
     /// The variant's rollout on the tiny model (`WanConfig::tiny`, or
     /// `tiny_wan22` for LongLive 2.0) with synthetic weights, a tiny TAEHV
-    /// and one deterministic embedding per block text: the whole CLI path
+    /// (or tiny Wan VAE) and one deterministic embedding per block text: the whole CLI path
     /// (scripts, stories, memory, the Y4M) without checkpoints.
     #[arg(long)]
     pub synthetic: bool,
@@ -425,24 +423,6 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
             a.variant
         );
     }
-    let tcfg = match &a.tae {
-        _ if a.synthetic => TaeConfig {
-            latent_channels: cfg.out_channels,
-            ..TaeConfig::tiny()
-        },
-        Some(t) => TaeConfig::from_file_name(&t.to_string_lossy())
-            .unwrap_or_else(|| a.variant.default_tae()),
-        None => bail!("--tae is required"),
-    };
-    if tcfg.latent_channels != cfg.out_channels {
-        bail!(
-            "{} decodes {}-channel latents; {:?} makes {} (taew2_1 for Wan 2.1, taew2_2 for 2.2)",
-            a.tae.as_deref().unwrap_or(Path::new("the TAE")).display(),
-            tcfg.latent_channels,
-            a.variant,
-            cfg.out_channels
-        );
-    }
     if ccfg.guidance_scale != 1.0 && script.negative.is_none() && a.embeds.is_empty() {
         bail!("--guidance needs --negative-prompt (or a story's \"negative\")");
     }
@@ -510,29 +490,16 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
     );
 
     let t0 = std::time::Instant::now();
-    let (dit, taehv) = match (&a.transformer, &a.tae) {
-        _ if a.synthetic => (
-            WanDit::load_with(be, cfg.clone(), &Synthetic { seed: 1 }, a.weights)?,
-            TaeHv::load(be, tcfg, &Synthetic { seed: 2 })?,
-        ),
-        (Some(tr), Some(tae)) => {
+    let dit = match &a.transformer {
+        _ if a.synthetic => WanDit::load_with(be, cfg.clone(), &Synthetic { seed: 1 }, a.weights)?,
+        Some(tr) => {
             let src = open_dit_source(&cfg, tr, &a.loras, a.variant.lora_alpha_rank())?;
-            let dit = WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?;
-            drop(src);
-            let tsrc = SafetensorsDir::open(tae)?;
-            let miss = missing(&tsrc, &tae_manifest(&tcfg));
-            if !miss.is_empty() {
-                bail!(
-                    "{} tensors missing from {}, e.g. {:?}",
-                    miss.len(),
-                    tae.display(),
-                    &miss[..miss.len().min(3)]
-                );
-            }
-            (dit, TaeHv::load(be, tcfg, &tsrc)?)
+            WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?
         }
-        _ => bail!("--transformer and --tae are required without --synthetic"),
+        None => bail!("--transformer is required without --synthetic"),
     };
+    let decoder =
+        crate::decoder::Decoder::load(be, &a.decoder, &cfg, a.synthetic, a.variant.default_tae())?;
     let up = a
         .upscale
         .as_deref()
@@ -589,7 +556,7 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
     }
     let fps = cfg.fps as u32;
     let mut bank = AnchorBank::default();
-    let mut st = taehv.state();
+    let mut st = decoder.stream();
     let mut y4m: Option<crate::Y4m> = None;
     let (mut frames, mut first_frame) = (0, None);
     let t0 = std::time::Instant::now();
@@ -674,10 +641,13 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
             latent.truncate(cfg.out_channels * nf * lh * lw);
             kept.push((nf, latent));
         }
-        let chunk = taehv.launch_chunk_dev(be, &mut st, x, nf, lh, lw);
         let den = tb.elapsed().as_secs_f64();
-        let packed = chunk.pack(be);
-        let (n, h, w) = chunk.dims();
+        let crate::decoder::Packed {
+            buf: packed,
+            frames: n,
+            h,
+            w,
+        } = decoder.block(be, &mut st, x, nf, lh, lw);
         let (rgb, h, w) = match &up {
             Some(up) => {
                 let s = up.output_scale();

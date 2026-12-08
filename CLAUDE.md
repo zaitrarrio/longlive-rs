@@ -15,12 +15,13 @@ State and invariants only; the reasoning is in `docs/design.md`.
   op means: CPU reference, WGSL kernel, CUDA kernel, and a case in
   `longlive-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
-  `longlive check --backend <b>` passes on that hardware. 101 / 101 on the
+  `longlive check --backend <b>` passes on that hardware. 115 / 115 on the
   CPU and on lavapipe (WebGPU) at 2e-3, including the LongLive cases (1.0
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
-  sinks, I2V with CFG 3, anchor-memory prefills) and the Wan 2.2 VAE
-  encoder's ops and tiny model (18 cases; the CUDA kernels compile but have
-  not run on a GPU yet); 83 / 83 (before the VAE cases) on an RTX PRO
+  sinks, I2V with CFG 3, anchor-memory prefills), the Wan 2.2 VAE
+  encoder's ops and tiny model (18 cases) and the Wan VAE decoder's
+  (`dup_up3d`, three tiny decoders streamed block by block: 13 cases; the
+  CUDA kernels of both compile but have not run on a GPU yet); 83 / 83 (before the VAE cases) on an RTX PRO
   6000 Server Edition (sm_120, 595.112.07) for CUDA at 3e-2 and WebGPU
   (Vulkan on the NVIDIA card, not llvmpipe) at 2e-3. Real weights run clean
   there (`docs/runs/2026-12-06-runpod-pro6000-real-weights`): LongLive 1.0
@@ -151,7 +152,7 @@ State and invariants only; the reasoning is in `docs/design.md`.
   single-head mid attention runs `attn_wide`). A JPEG decodes through the
   `image` crate, not libjpeg: a level of difference from PIL is possible;
   PNGs are exact. Not yet run on the real VAE. Decode with TAEHV
-  (`taew2_1` for Wan 2.1, `taew2_2` for 2.2). Large downloads need the
+  (`taew2_1` for Wan 2.1, `taew2_2` for 2.2) or the VAE (below). Large downloads need the
   owner's approval. Converted weights (add-only, sha256.txt):
   EU volume `/workspace/weights/longlive-rs/` and R2
   `fv-weights/weights/longlive-rs/564d3ef-20261206/` (`longlive-1.3b`,
@@ -162,6 +163,23 @@ State and invariants only; the reasoning is in `docs/design.md`.
   adapters apache-2.0; those trees' files carry a wrong `Apache-2.0`
   metadata string from the old converter, which now writes `--license`
   or a pointer to the model card.
+- Wan VAE decoder (`wan_vae_decoder.rs`; `--decoder vae --vae DIR` on
+  `long`, `plug`, `serve`, TAEHV stays the default; `decoder.rs` in the
+  CLI): diffusers 0.43.0's `AutoencoderKLWan` decoder in both layouts,
+  chosen by the `vae/` tree's `config.json` (Wan 2.2: residual, `DupUp3D`,
+  patch 2, ×16; Wan 2.1: plain, ×8); the loader checks every tensor
+  against `decoder_manifest` (= diffusers' module tree for both released
+  configs). It takes the rollout's normalised latents (the de-normalisation
+  `zn / (1 / std) + mean` is folded into `post_quant_conv`) and decodes one
+  latent frame at a time with diffusers' causal caches, which `VaeStream`
+  carries across blocks: streamed == one-shot exactly, in any split (first
+  latent frame → 1 frame, later ones → 4). `conv_out` is permuted / scaled
+  at load so the output packs with `pack_rgba8` like TAEHV's. New op
+  `dup_up3d` (depth-to-space with repeats, first-chunk drop and residual).
+  Held to `make_wan_vae_decoder_fixture.py` (torch 2.15, tiny models of
+  both layouts; `tests/wan_vae_decoder.rs`, ≤ 5.5e-6). `serve` decodes on
+  the engine thread after each block, in order; no second-stream overlap.
+  Not yet run on a GPU or on real weights; no speed measured.
 - `--synthetic` on `long` runs any variant on the tiny model
   (`WanConfig::tiny` / `tiny_wan22`, tiny TAEHV, hashed text embeddings):
   `crates/longlive-cli/tests/long.rs` drives stories, memory and switches

@@ -18,6 +18,7 @@ use longlive_model::{
 };
 use std::path::{Path, PathBuf};
 
+mod decoder;
 mod encode_image;
 mod gallery;
 mod long;
@@ -151,9 +152,9 @@ enum Cmd {
         /// LoRA files merged at load (LongLive's `lora.safetensors`).
         #[arg(long = "lora")]
         loras: Vec<String>,
-        /// TAEHV (taew2_1 for Wan 2.1 variants, taew2_2 for LongLive 2.0).
-        #[arg(long, required_unless_present = "synthetic")]
-        tae: Option<PathBuf>,
+        /// TAEHV (the default) or the Wan VAE decodes each block.
+        #[command(flatten)]
+        decoder: decoder::DecoderArgs,
         /// The UMT5 `text_encoder/` directory.
         #[arg(long, required_unless_present = "synthetic")]
         text_encoder: Option<PathBuf>,
@@ -477,7 +478,7 @@ fn main() -> Result<()> {
             variant,
             transformer,
             loras,
-            tae,
+            decoder,
             text_encoder,
             tokenizer,
             synthetic,
@@ -499,7 +500,6 @@ fn main() -> Result<()> {
                 serve::Weights::Real {
                     transformer: transformer.expect("clap requires --transformer"),
                     loras,
-                    tae: tae.expect("clap requires --tae"),
                     text_encoder: text_encoder.expect("clap requires --text-encoder"),
                     tokenizer: tokenizer.expect("clap requires --tokenizer"),
                 }
@@ -508,6 +508,7 @@ fn main() -> Result<()> {
                 addr,
                 variant,
                 weights: w,
+                decoder,
                 quant: weights,
                 width,
                 height,
@@ -723,7 +724,7 @@ fn bench<B: Backend>(
     let t0 = std::time::Instant::now();
     let pipe = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &src, quant)?,
-        tae: TaeHv::load(be, TaeConfig::taew2_1(), &src)?,
+        tae: Some(TaeHv::load(be, TaeConfig::taew2_1(), &src)?),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     println!("load (synthetic) {:.2}s", t0.elapsed().as_secs_f64());
@@ -818,7 +819,7 @@ fn generate<B: Backend>(
     }
     let pipe = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &wsrc, quant)?,
-        tae: TaeHv::load(be, tcfg, &tsrc)?,
+        tae: Some(TaeHv::load(be, tcfg, &tsrc)?),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     be.sync();
