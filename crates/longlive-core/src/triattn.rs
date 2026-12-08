@@ -130,12 +130,27 @@ pub struct TriStats {
 impl TriStats {
     /// A converted stats file (`scripts/convert_triattention_stats.py`).
     pub fn load(path: &Path) -> Result<Self> {
-        let f = SafetensorsDir::open(path)?;
+        Self::from_source(SafetensorsDir::open(path)?, &path.display().to_string())
+    }
+
+    /// The released calibration of LongLive 1.0's generator
+    /// (Wan2.1-T2V-1.3B; `assets/triattention/`, 277 KB, compiled in), so
+    /// `--variant longlive-tri` needs no file beside the weights.
+    pub fn longlive_1_3b() -> Result<Self> {
+        const BYTES: &[u8] = include_bytes!(
+            "../../../assets/triattention/longlive-1.3b-calibration-81f.safetensors"
+        );
+        Self::from_source(
+            SafetensorsDir::from_bytes(BYTES.to_vec())?,
+            "the built-in LongLive-1.3B calibration",
+        )
+    }
+
+    fn from_source(f: SafetensorsDir, what: &str) -> Result<Self> {
         let (_, shape, _) = f.raw("q_mean_real")?;
         if shape.len() != 3 {
             return Err(Error::Weights(format!(
-                "{}: q_mean_real is {shape:?}, expected [layers, heads, freq]",
-                path.display()
+                "{what}: q_mean_real is {shape:?}, expected [layers, heads, freq]"
             )));
         }
         let (layers, heads, freq) = (shape[0], shape[1], shape[2]);
@@ -454,6 +469,23 @@ pub fn gather_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_built_in_calibration_is_longlive_1_3b() {
+        let s = TriStats::longlive_1_3b().unwrap();
+        assert_eq!((s.layers, s.heads, s.freq), (30, 12, 64));
+        s.check(30, 12, 128).unwrap();
+        assert!(s.check(30, 12, 64).is_err());
+        assert_eq!(s.q_abs.len(), 30 * 12 * 64);
+        assert!(s.q_abs.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(
+            s.q_re
+                .iter()
+                .zip(&s.q_im)
+                .zip(&s.q_abs)
+                .all(|((r, i), a)| r.hypot(*i) <= a * (1.0 + 1e-5))
+        );
+    }
 
     #[test]
     fn offsets_are_powers_of_two_up_to_the_maximum() {

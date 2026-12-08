@@ -231,6 +231,37 @@ fn longlive_streams_switches_and_stops() {
     assert!(v["error"].as_str().unwrap().contains("memory"));
 }
 
+/// `longlive-tri` serves LongLive 1.0 with the compressed window, and says
+/// so in `/api/info`; the plain variant reports no compression.
+#[test]
+fn longlive_tri_serves_a_compressed_window() {
+    let e = start("longlive-tri");
+    let info = e.get("/api/info");
+    assert_eq!(info["variant"], "LongliveTri");
+    assert_eq!(info["label"], "LongLive 1.0 · TriAttention");
+    assert_eq!(info["switch"], "recache");
+    let kv = &info["kv_compress"];
+    let (budget, window) = (
+        kv["budget_tokens"].as_u64().unwrap(),
+        kv["window_tokens"].as_u64().unwrap(),
+    );
+    assert!(budget > 0 && budget * 2 == window, "{kv}");
+    assert_eq!(kv["every_frames"], 3);
+    let id = e
+        .post(
+            "/api/generate",
+            json!({"shots": [{"prompt": "a fox", "seconds": 1.5}, {"prompt": "a city", "seconds": 1.5}], "seed": 3}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let v = e.wait(id, "done");
+    assert_eq!(v["frames"], 9 + 3 * 12);
+    drop(e);
+    let plain = start("longlive");
+    assert_eq!(plain.get("/api/info")["kv_compress"], Value::Null);
+}
+
 #[test]
 fn longlive2_cuts_with_anchor_memory() {
     let e = start("longlive2");

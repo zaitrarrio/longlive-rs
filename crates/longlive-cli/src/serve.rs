@@ -200,7 +200,11 @@ impl Model {
             frames: 4 * ccfg.block_frames + 1,
         };
         geometry.validate(&cfg)?;
-        if let Some(stats) = &s.kv_compress {
+        let kv_compress_stats = s
+            .kv_compress
+            .clone()
+            .or_else(|| v.default_kv_compress(synthetic));
+        if let Some(stats) = &kv_compress_stats {
             if v.is_longlive2() || v == Variant::HistoryForcing {
                 return Err(anyhow!(
                     "--kv-compress is LongLive 1.0's window (longlive, self-forcing)"
@@ -258,6 +262,12 @@ impl Model {
 
     fn seconds_of(&self, blocks: usize) -> f64 {
         (blocks * 4 * self.ccfg.block_frames) as f64 / self.cfg.fps as f64
+    }
+
+    /// Cache tokens per latent frame.
+    fn tokens_per_frame(&self) -> usize {
+        let (_, lh, lw) = self.geometry.latent_for(&self.cfg);
+        (lh / self.cfg.patch) * (lw / self.cfg.patch)
     }
 }
 
@@ -1667,6 +1677,10 @@ pub fn serve(
             "cuts": m.cuts, "memory": m.memory, "pictures": m.pictures,
             "max_body_bytes": body_cap(&m),
             "switch": if ccfg.switch_recache { "recache" } else { "condition" },
+            "kv_compress": ccfg.tri.as_ref().map(|t| json!({
+                "budget_tokens": t.cfg.budget_tokens, "every_frames": t.cfg.every_frames,
+                "window_tokens": ccfg.cap_frames * m.tokens_per_frame(),
+            })),
             "running": null,
         })),
         next: Mutex::new(1),

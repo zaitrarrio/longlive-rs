@@ -59,7 +59,11 @@ State and invariants only; the reasoning is in `docs/design.md`.
   1.3B + rank-256 LoRA, 3-frame blocks, cache 12, sink 3, DMD 1000 / 750 /
   500 / 250 warped onto shift 5), `longlive-infinity` (1.0 with
   Infinity-RoPE: `Memory::Relative`, keys stored unrotated and rotated at
-  their rank in the cache every forward), `longlive2` (Wan2.2-TI2V-5B +
+  their rank in the cache every forward), `longlive-tri` (1.0 with
+  TriAttention's compression on by default: the compiled-in LongLive-1.3B
+  calibration, `TriStats::longlive_1_3b`, half the window;
+  `Variant::default_kv_compress`, the tiny model's synthetic stats under
+  `--synthetic`; `/api/info` `kv_compress`), `longlive2` (Wan2.2-TI2V-5B +
   rank-128 LoRA, 1280×704, 8-frame blocks, cache 32, sink 8, UniPC 4 steps
   at shift 5, whole blocks from frame 0, shot sinks, φ = 8 RoPE frames per
   shot; I2V is `longlive2_i2v`, the release's `independent_first_frame`,
@@ -312,8 +316,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   rollouts with switches to the CPU. The roll / recache / forced-compress
   bookkeeping is transcribed from the reference, GPU-vs-CPU checked only.
   Stats: `assets/triattention/longlive-1.3b-calibration-81f.safetensors`
-  (`scripts/convert_triattention_stats.py`, Wan2.1-T2V-1.3B only). Not yet
-  run on real weights or a GPU, no speed number.
+  (`scripts/convert_triattention_stats.py`, Wan2.1-T2V-1.3B only), also
+  compiled into the binary as `--kv-compress builtin` / `--variant
+  longlive-tri`. Not yet run on real weights or a GPU, no speed number.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero

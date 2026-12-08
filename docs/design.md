@@ -730,7 +730,61 @@ Wan2.1-T2V-1.3B only; `TriStats::check` refuses another model. Not yet run
 on real weights or measured: the paper's claim is 2.5–3× faster attention
 at 50 % of the window with equal video quality; here the window is 12
 frames, so the saving is in the K/V-cached attention of LongLive 1.0 and
-small at 480p. `--kv-compress` on `long` and `serve` is opt-in.
+small at 480p. `--kv-compress` on `long` and `serve` is opt-in; the variant
+`longlive-tri` turns it on with the released recipe and that calibration
+compiled into the binary (`TriStats::longlive_1_3b`, 277 KB, also
+`--kv-compress builtin`), so a studio catalog entry needs no file beside the
+LongLive 1.0 weights. The budget and the rest of the recipe stay overridable
+(`--kv-budget`, `--kv-compress FILE`), and the variant is otherwise
+`longlive`: the same LoRA, window, switch recache and shapes.
+
+## Scope against the LongLive releases (decided 2026-12-08)
+
+What the LongLive repositories offer that this repo does not port, and why:
+
+- **Sequence-parallel inference** (LongLive 2.0's `inference.yaml`
+  `sequence_parallel`): the DiT's token sequence split across several GPUs
+  with an all-to-all around attention (Ulysses). It is a multi-GPU
+  programme; the engine here runs on one card by design (one backend, one
+  stream, `serve` on one GPU of a box), and the real-weight numbers it
+  reports are one-card numbers. Multi-GPU is out of scope until a one-card
+  path is too slow for a wanted variant, which no measured run shows.
+- **Async decoding** (`inference.streaming_vae` + `vae_device`:
+  the release moves the VAE to a second device and decodes a block while
+  the next denoises): on one card the GPU is busy with the denoise, so the
+  decode cannot overlap with it; the kernels only serialise on the stream.
+  What overlaps already is the host work: `serve` hands each block's frames
+  to the JPEG thread, `long` writes Y4M while the next block's kernels run,
+  and TAEHV / the Wan VAE queue the decode without waiting for the device
+  (`Decoder::block`). The decode is 13–19 % of a LongLive 2.0 block on the
+  Server Edition (0.34 s of 2.59 s with TAEHV, `docs/runs/2026-12-06-
+  runpod-pro6000-real-weights`; the Wan VAE 107 s of a 509-frame clip,
+  `…-12-08-runpod-pro6000-vae-gemm`). A second CUDA stream would only
+  pay where the denoise leaves SMs idle, which the GPU-bound step does not;
+  it would be measured before it was kept.
+- **FP8 PTQ** (TorchAO's recipe in `configs/fp8/`): covered by `--weights
+  mxfp8` (W8A8 block-scaled, cuBLASLt on sm_100+), measured and clean
+  (`…-12-08-runpod-pro6000-suite`); the release's per-tensor FP8 is not
+  reproduced bit for bit, since a stored FP8 file of theirs is not published.
+- **LongLive-H3 and FastH3-Omni as agent generators** (Agentic LongLive's
+  `backends/h3.py`, `workers/longlive_h3/`): the H3 generators are another
+  model family (MiniMax-H3, audio-video, 1344×768 at 24 fps) and live in
+  h3-rs, which runs `Andyson/LongLive-H3` as `h3 generate --variant
+  longlive-h3` (h3-rs PR 16: the chunked sampler with exact K/V caching of
+  finished chunks, held to the release at 4.6e-7). What the agent adds on
+  top of that worker is the *sink layout*: memory pictures entered as short
+  shots at `ref_seconds` on H3's 40-tick rotary clock, the generated media
+  shifted to `video_start_seconds`, with token masks keeping a picture's
+  foreground; that is an h3-rs feature (its `serve` takes `refs` for Ref2VA
+  but has no `ref_seconds` / `video_start_seconds`), and the studio would
+  need a second engine kind for a per-shot (not streaming) generator.
+  Neither is in this repo; longlive-studio's `docs/agentic.md` keeps the
+  plan.
+- **Long-WAM** (the LongLive repo's robot world-action models, Apache-2.0
+  checkpoints for LIBERO / RoboTwin / RoboCasa / YAM): an action-conditioned
+  video model for robot policies, a different input contract (proprioception
+  and actions, not prompts) and a different consumer. Out of scope for a
+  video studio.
 
 ## LongLive Studio (`longlive serve`)
 

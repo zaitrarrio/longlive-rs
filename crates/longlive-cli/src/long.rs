@@ -34,6 +34,12 @@ pub enum Variant {
     /// LongLive 1.0 with Infinity-RoPE (keys rotated at their rank in the
     /// cache: no position grows with the video).
     LongliveInfinity,
+    /// LongLive 1.0 with TriAttention's KV compression on the released
+    /// calibration (compiled in): the 12-frame window pruned to half its
+    /// tokens after every block and switch (`--kv-compress` / `--kv-budget`
+    /// override the stats and the budget).
+    #[value(name = "longlive-tri")]
+    LongliveTri,
     /// NVlabs LongLive 2.0 (Wan2.2-TI2V-5B + its rank-128 LoRA): 8-frame
     /// blocks, 32-frame window, multi-shot sinks, UniPC 4 steps, I2V.
     Longlive2,
@@ -56,6 +62,19 @@ impl Variant {
         )
     }
 
+    /// The TriAttention stats `--kv-compress` falls back to: the compiled-in
+    /// LongLive-1.3B calibration on `longlive-tri` (the tiny model's own
+    /// synthetic ones under `--synthetic`), none elsewhere.
+    pub fn default_kv_compress(self, synthetic: bool) -> Option<PathBuf> {
+        (self == Variant::LongliveTri).then(|| {
+            PathBuf::from(if synthetic {
+                "synthetic"
+            } else {
+                KV_COMPRESS_BUILTIN
+            })
+        })
+    }
+
     /// The NVFP4 releases.
     pub fn is_nvfp4(self) -> bool {
         matches!(self, Variant::Longlive2Nvfp4S4 | Variant::Longlive2Nvfp4S2)
@@ -75,6 +94,7 @@ impl Variant {
             Variant::HistoryForcing => CausalConfig::history_forcing(),
             Variant::Longlive => CausalConfig::longlive(),
             Variant::LongliveInfinity => CausalConfig::longlive_infinity(),
+            Variant::LongliveTri => CausalConfig::longlive(),
             Variant::Longlive2 => CausalConfig::longlive2(),
             Variant::Longlive2Nvfp4S4 => CausalConfig::longlive2_nvfp4(4),
             Variant::Longlive2Nvfp4S2 => CausalConfig::longlive2_nvfp4(2),
@@ -99,7 +119,9 @@ impl Variant {
     /// The released adapter's `alpha` / `rank` (its config's `adapter:`).
     pub fn lora_alpha_rank(self) -> Option<(f32, usize)> {
         match self {
-            Variant::Longlive | Variant::LongliveInfinity => Some((256.0, 256)),
+            Variant::Longlive | Variant::LongliveInfinity | Variant::LongliveTri => {
+                Some((256.0, 256))
+            }
             Variant::Longlive2 => Some((128.0, 128)),
             _ => None,
         }
@@ -112,6 +134,7 @@ impl Variant {
             Variant::HistoryForcing => "History Forcing",
             Variant::Longlive => "LongLive 1.0",
             Variant::LongliveInfinity => "LongLive 1.0 · Infinity-RoPE",
+            Variant::LongliveTri => "LongLive 1.0 · TriAttention",
             Variant::Longlive2 => "LongLive 2.0",
             Variant::Longlive2Nvfp4S4 => "LongLive 2.0 · NVFP4 S4",
             Variant::Longlive2Nvfp4S2 => "LongLive 2.0 · NVFP4 S2",
@@ -191,6 +214,9 @@ pub enum KvLayerAgg {
     Max,
 }
 
+/// `--kv-compress builtin`: the compiled-in LongLive-1.3B calibration.
+pub const KV_COMPRESS_BUILTIN: &str = "builtin";
+
 /// `--kv-compress …` as a [`KvCompress`] for a model and window.
 #[allow(clippy::too_many_arguments)]
 pub fn kv_compress(
@@ -213,6 +239,8 @@ pub fn kv_compress(
             bail!("--kv-compress synthetic needs --synthetic; give the converted calibration file");
         }
         TriStats::synthetic(cfg.layers, cfg.heads, cfg.head_dim / 2, 11)
+    } else if stats == Path::new(KV_COMPRESS_BUILTIN) {
+        TriStats::longlive_1_3b()?
     } else {
         TriStats::load(stats).with_context(|| format!("reading {}", stats.display()))?
     };
@@ -616,7 +644,11 @@ pub fn run<B: Backend>(be: &B, a: &LongArgs) -> Result<()> {
         bail!("--guidance needs --negative-prompt (or a story's \"negative\")");
     }
     let (lt, lh, lw) = g.latent_for(&cfg);
-    if let Some(stats) = &a.kv_compress {
+    let kv_compress_stats = a
+        .kv_compress
+        .clone()
+        .or_else(|| a.variant.default_kv_compress(a.synthetic));
+    if let Some(stats) = &kv_compress_stats {
         if a.variant.is_longlive2() || a.variant == Variant::HistoryForcing {
             bail!("--kv-compress is LongLive 1.0's window (longlive, self-forcing)");
         }
