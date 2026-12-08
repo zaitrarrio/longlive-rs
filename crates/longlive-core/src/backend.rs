@@ -284,6 +284,32 @@ pub fn avg_down_pad(t: usize, ft: usize) -> usize {
     (ft - t % ft) % ft
 }
 
+/// [`Backend::dup_up3d`]'s output `(channels, frames, h, w)` for an input
+/// `[t, c, h, w]`; panics on a shape the op does not take (the repeated
+/// channels must split into `st·sh·sw` groups, and some frame must remain).
+pub fn dup_up_dims(
+    c: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    stride: (usize, usize, usize),
+    repeats: usize,
+    drop_front: usize,
+) -> (usize, usize, usize, usize) {
+    let (st, sh, sw) = stride;
+    let f = st * sh * sw;
+    assert!(
+        f > 0 && repeats > 0 && (c * repeats).is_multiple_of(f),
+        "dup_up3d: {c} channels × {repeats} do not split by {stride:?}"
+    );
+    assert!(
+        t > 0 && drop_front < t * st,
+        "dup_up3d: dropping {drop_front} of {} frames",
+        t * st
+    );
+    (c * repeats / f, t * st - drop_front, h * sh, w * sw)
+}
+
 pub trait Backend {
     /// A flat device buffer of activations.
     type Buf;
@@ -671,6 +697,31 @@ pub trait Backend {
         w: usize,
         stride: (usize, usize, usize),
         group: usize,
+        add: Option<&Self::Buf>,
+        out: &Self::Buf,
+    );
+
+    /// diffusers `DupUp3D` (+ a residual), frame-major, the inverse
+    /// rearrangement of [`Backend::avg_down3d`]: every channel of `x` `[t, c,
+    /// h, w]` repeated `repeats` times, then depth-to-space by `(st, sh, sw)`
+    /// (output channel `co` at frame `T·st + kt`, row `y·sh + kh`, column
+    /// `x·sw + kw` reads input channel `(((co·st + kt)·sh + kh)·sw + kw) /
+    /// repeats` at `(T, y, x)`); the first `drop_front` of the `t·st` frames
+    /// are dropped (the first chunk's `st − 1`), and `add` (shaped like the
+    /// output) is added when given. `out` is `[t·st − drop_front, c·repeats /
+    /// (st·sh·sw), h·sh, w·sw]`. With `repeats` 1 this is ltx-rs's
+    /// `depth_to_space3d` on a frame-major volume.
+    #[allow(clippy::too_many_arguments)]
+    fn dup_up3d(
+        &self,
+        x: &Self::Buf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        repeats: usize,
+        drop_front: usize,
         add: Option<&Self::Buf>,
         out: &Self::Buf,
     );

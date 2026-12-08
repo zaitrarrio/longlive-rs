@@ -19,7 +19,7 @@ use cudarc::driver::{
 use half::bf16;
 use longlive_core::backend::{
     Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
-    avg_down_pad,
+    avg_down_pad, dup_up_dims,
 };
 use std::sync::Arc;
 
@@ -124,6 +124,7 @@ struct Kernels {
     conv3d_mma: CudaFunction,
     channel_norm: CudaFunction,
     avg_down3d: CudaFunction,
+    dup_up3d: CudaFunction,
     attn_wide: CudaFunction,
 }
 
@@ -306,6 +307,7 @@ impl Cuda {
             conv3d_mma: get("fw_conv3d_mma")?,
             channel_norm: get("fw_channel_norm")?,
             avg_down3d: get("fw_avg_down3d")?,
+            dup_up3d: get("fw_dup_up3d")?,
             attn_wide: get("fw_attn_wide")?,
         };
         let stream = ctx.default_stream();
@@ -396,7 +398,7 @@ impl Cuda {
 
     fn kernel_name(&self, f: &CudaFunction) -> &'static str {
         let k = &self.f;
-        let all: [(&CudaFunction, &'static str); 29] = [
+        let all: [(&CudaFunction, &'static str); 30] = [
             (&k.attention_mma_v[0], "attention (mma v1)"),
             (&k.attention_mma_v[1], "attention (mma v2)"),
             (&k.vsa_fine_mma_v[0], "vsa fine (mma v1)"),
@@ -425,6 +427,7 @@ impl Cuda {
             (&k.conv3d_mma, "conv3d (mma)"),
             (&k.channel_norm, "channel_norm"),
             (&k.avg_down3d, "avg_down3d"),
+            (&k.dup_up3d, "dup_up3d"),
             (&k.attn_wide, "attention (wide heads)"),
         ];
         all.iter()
@@ -1381,6 +1384,46 @@ impl Backend for Cuda {
                 Arg::I(sw as i32),
                 Arg::I(group as i32),
                 Arg::I(front as i32),
+                Arg::I(co as i32),
+                Arg::I(add.is_some() as i32),
+            ],
+        );
+    }
+
+    fn dup_up3d(
+        &self,
+        x: &CuBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        repeats: usize,
+        drop_front: usize,
+        add: Option<&CuBuf>,
+        out: &CuBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let (co, ot, oh, ow) = dup_up_dims(c, t, h, w, stride, repeats, drop_front);
+        let n = ot * co * oh * ow;
+        assert!(x.len >= c * t * h * w && out.len >= n, "dup_up3d sizes");
+        self.launch(
+            &self.f.dup_up3d,
+            Self::elems(n),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(x)),
+                Arg::P(self.opt(add)),
+                Arg::P(self.ptr(out)),
+                Arg::L(n as i64),
+                Arg::I(c as i32),
+                Arg::I(h as i32),
+                Arg::I(w as i32),
+                Arg::I(st as i32),
+                Arg::I(sh as i32),
+                Arg::I(sw as i32),
+                Arg::I(repeats as i32),
+                Arg::I(drop_front as i32),
                 Arg::I(co as i32),
                 Arg::I(add.is_some() as i32),
             ],

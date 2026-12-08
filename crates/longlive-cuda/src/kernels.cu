@@ -1408,6 +1408,29 @@ extern "C" __global__ void fw_avg_down3d(u64 x_, u64 add_, u64 out_, long n, int
     out[id] = bf(v);
 }
 
+// diffusers DupUp3D (+ a residual) over a frame-major `[t, c, h, w]` volume,
+// the inverse rearrangement of fw_avg_down3d (see dup_up3d.wgsl). One thread
+// per output element of `[ot, co, oh, ow]`.
+extern "C" __global__ void fw_dup_up3d(u64 x_, u64 add_, u64 out_, long n, int c, int h, int w,
+                                       int st, int sh, int sw, int repeats, int drop, int co,
+                                       int has_add) {
+    const bf16_t *x = (const bf16_t*)x_, *add = (const bf16_t*)add_;
+    bf16_t* out = (bf16_t*)out_;
+    const long id = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= n) return;
+    const int oh = h * sh, ow = w * sw;
+    const int xo = id % ow;
+    const long r = id / ow;
+    const int yo = r % oh, cc = (r / oh) % co;
+    const long tf = r / ((long)oh * co) + drop;
+    const long ti = tf / st;
+    const int kt = tf % st;
+    const int ci = (((cc * st + kt) * sh + yo % sh) * sw + xo % sw) / repeats;
+    float v = ld(x, ((ti * c + ci) * h + yo / sh) * (long)w + xo / sw);
+    if (has_add) v += ld(add, id);
+    out[id] = bf(v);
+}
+
 // Attention for wide heads, 128 < d ≤ 1024, d % 4 == 0 (see attn_wide.wgsl):
 // one 128-thread block per (query row, head), the scaled query row in shared
 // memory, one key per thread per 128-key chunk, the chunk's max and sum

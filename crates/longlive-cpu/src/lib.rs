@@ -5,7 +5,7 @@
 
 use longlive_core::backend::{
     Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
-    avg_down_pad, pack_pixel,
+    avg_down_pad, dup_up_dims, pack_pixel,
 };
 use longlive_core::vsa::{TILE_ELEMS, VsaSpec};
 use rayon::prelude::*;
@@ -929,6 +929,44 @@ impl Backend for Cpu {
                         }
                     }
                     let mut val = acc / group as f32;
+                    if let Some(a) = &add {
+                        val += a[r * ow + xo];
+                    }
+                    *v = val;
+                }
+            });
+    }
+
+    fn dup_up3d(
+        &self,
+        x: &CpuBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        repeats: usize,
+        drop_front: usize,
+        add: Option<&CpuBuf>,
+        out: &CpuBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let (co, ot, oh, ow) = dup_up_dims(c, t, h, w, stride, repeats, drop_front);
+        let x = x.r();
+        let add = add.map(|a| a.r());
+        let mut o = out.w();
+        o[..ot * co * oh * ow]
+            .par_chunks_mut(ow)
+            .enumerate()
+            .for_each(|(r, row)| {
+                let yo = r % oh;
+                let cc = (r / oh) % co;
+                let tf = r / (oh * co) + drop_front;
+                let (ti, kt, yi, kh) = (tf / st, tf % st, yo / sh, yo % sh);
+                for (xo, v) in row.iter_mut().enumerate() {
+                    let (xi, kw) = (xo / sw, xo % sw);
+                    let ci = (((cc * st + kt) * sh + kh) * sw + kw) / repeats;
+                    let mut val = x[((ti * c + ci) * h + yi) * w + xi];
                     if let Some(a) = &add {
                         val += a[r * ow + xo];
                     }

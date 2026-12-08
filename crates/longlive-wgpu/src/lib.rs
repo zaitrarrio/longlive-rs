@@ -18,7 +18,7 @@ pub use canvas::CanvasView;
 
 use longlive_core::backend::{
     Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
-    avg_down_pad,
+    avg_down_pad, dup_up_dims,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -56,6 +56,7 @@ const VSA_COARSE: &str = include_str!("shaders/vsa_coarse.wgsl");
 const CONV3D: &str = include_str!("shaders/conv3d.wgsl");
 const CHANNEL_NORM: &str = include_str!("shaders/channel_norm.wgsl");
 const AVG_DOWN3D: &str = include_str!("shaders/avg_down3d.wgsl");
+const DUP_UP3D: &str = include_str!("shaders/dup_up3d.wgsl");
 const ATTN_WIDE: &str = include_str!("shaders/attn_wide.wgsl");
 /// Shared memory the flash kernel declares (Q|K panel, S tile, row state).
 const FLASH_SHARED: u32 = 2048 * 4 + 4160 * 4 + 5 * 64 * 4;
@@ -1975,6 +1976,46 @@ impl Backend for Wgpu {
             co as u32,
             ot as u32,
             add.is_some() as u32,
+        ];
+        self.dispatch(
+            &pipe,
+            &p,
+            &[x, add.unwrap_or(&self.dummy), out],
+            Self::grid(n.div_ceil(256)),
+        );
+    }
+
+    fn dup_up3d(
+        &self,
+        x: &GBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        repeats: usize,
+        drop_front: usize,
+        add: Option<&GBuf>,
+        out: &GBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let (co, ot, oh, ow) = dup_up_dims(c, t, h, w, stride, repeats, drop_front);
+        let n = ot * co * oh * ow;
+        assert!(x.len >= c * t * h * w && out.len >= n, "dup_up3d sizes");
+        let pipe = self.pipeline("dup_up3d", || DUP_UP3D.to_string());
+        let p = [
+            c as u32,
+            h as u32,
+            w as u32,
+            st as u32,
+            sh as u32,
+            sw as u32,
+            repeats as u32,
+            drop_front as u32,
+            co as u32,
+            ot as u32,
+            add.is_some() as u32,
+            0,
         ];
         self.dispatch(
             &pipe,

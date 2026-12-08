@@ -1164,6 +1164,53 @@ fn vae_ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
         );
     }
 
+    // dup_up3d (the decoder's residual up blocks): the three Wan 2.2 shapes
+    // (repeats 8 / 4 / 2), the first chunk's dropped frame, without a residual.
+    for &(c, t, h, w, stride, repeats, drop, add) in &[
+        (6, 1, 3, 5, (2, 2, 2), 8, 1, true),
+        (6, 2, 3, 4, (2, 2, 2), 4, 0, true),
+        (4, 4, 5, 3, (1, 2, 2), 2, 0, true),
+        (3, 3, 2, 7, (2, 2, 2), 8, 1, false),
+    ] {
+        let (co, ot, oh, ow) =
+            longlive_core::backend::dup_up_dims(c, t, h, w, stride, repeats, drop);
+        let n = ot * co * oh * ow;
+        let x = rng.normal(c * t * h * w);
+        let r = rng.normal(n);
+        let (gx, gr, go) = (be.upload(&x), be.upload(&r), be.alloc(n));
+        let (cx, cr, co_) = (cpu.upload(&x), cpu.upload(&r), cpu.alloc(n));
+        be.dup_up3d(
+            &gx,
+            c,
+            t,
+            h,
+            w,
+            stride,
+            repeats,
+            drop,
+            add.then_some(&gr),
+            &go,
+        );
+        cpu.dup_up3d(
+            &cx,
+            c,
+            t,
+            h,
+            w,
+            stride,
+            repeats,
+            drop,
+            add.then_some(&cr),
+            &co_,
+        );
+        let (g, cc) = (p.dl(go), cpu.download(&co_));
+        p.record(
+            format!("dup_up3d c{c} t{t} {h}x{w} s{stride:?} r{repeats} drop{drop} add={add}"),
+            g,
+            cc,
+        );
+    }
+
     // Wide heads (the VAE's mid attention is one head of 4 × base width):
     // one and two 128-wide channel halves, key chunk tails.
     for &(heads, sq, sk, d) in &[(1, 33, 33, 160), (2, 20, 140, 132), (1, 70, 70, 640)] {
@@ -1210,6 +1257,45 @@ fn wan_vae<B: Backend>(p: &mut Pair<'_, B>) {
             cz,
         );
     }
+    wan_vae_decoder(p);
+}
+
+/// The tiny Wan VAE decoders (synthetic weights) on both backends, streamed
+/// as a rollout hands them blocks: Wan 2.2's layout (residual, DupUp3D,
+/// patch 2; at decoder width 40 the mid attention has a 160-wide head) and
+/// Wan 2.1's, a one-frame first block then two-frame blocks, so every time
+/// cache, the first-chunk drops and the cached time-upsample convs run.
+fn wan_vae_decoder<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::wan_vae::WanVaeConfig;
+    use crate::wan_vae_decoder::WanVaeDecoder;
+    let (be, cpu) = (p.be, &Cpu);
+    let cases = [
+        ("2.2", WanVaeConfig::tiny(8, 8), 2, 3, 31u64),
+        ("2.2", WanVaeConfig::tiny(40, 8), 2, 2, 32),
+        ("2.1", WanVaeConfig::tiny_wan21(8, 6), 3, 4, 33),
+    ];
+    for (layout, cfg, h, w, seed) in cases {
+        let src = Synthetic { seed };
+        let base = cfg.decoder_base_dim;
+        let g = WanVaeDecoder::from_source(be, &src, cfg.clone()).expect("synthetic VAE");
+        let c = WanVaeDecoder::from_source(cpu, &src, cfg.clone()).expect("synthetic VAE");
+        let (mut gs, mut cs) = (g.stream(), c.stream());
+        let mut rng = Rng::new(seed);
+        for n in [1, 2, 2] {
+            let z = rng.uniform(cfg.z_dim * n * h * w, 1.0);
+            let gf = g.push_host(be, &mut gs, &z, n, h, w).expect("decode");
+            let cf = c.push_host(cpu, &mut cs, &z, n, h, w).expect("decode");
+            let at = cs.frames_out() - cf.frames;
+            let got = p.dl(gf.buf);
+            p.record(
+                format!(
+                    "tiny Wan {layout} VAE decoder width {base}, {n} latent frames at pixel frame {at}"
+                ),
+                got,
+                cpu.download(&cf.buf),
+            );
+        }
+    }
 }
 
 /// The tiny DiT for 3 DMD steps and the tiny TAEHV, synthetic weights, both backends.
@@ -1233,12 +1319,12 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
     };
     let gp = Pipeline {
         dit: WanDit::load(be, cfg.clone(), &src).unwrap(),
-        tae: TaeHv::load(be, tae.clone(), &src).unwrap(),
+        tae: Some(TaeHv::load(be, tae.clone(), &src).unwrap()),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     let cp = Pipeline {
         dit: WanDit::load(cpu, cfg.clone(), &src).unwrap(),
-        tae: TaeHv::load(cpu, tae, &src).unwrap(),
+        tae: Some(TaeHv::load(cpu, tae, &src).unwrap()),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     let (mut t1, mut t2) = (Timings::default(), Timings::default());
@@ -1278,7 +1364,8 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
     // Decode the *same* latent on both (float frames, not 8-bit: a one-level
     // rounding flip is not an error), so decoder error is not compounded.
     let (lt, lh, lw) = g.latent_for(&cfg);
-    let ch = gp.tae.cfg.latent_channels;
+    let (gt, ct) = (gp.tae.as_ref().unwrap(), cp.tae.as_ref().unwrap());
+    let ch = gt.cfg.latent_channels;
     let plane = lh * lw;
     let mut z = Vec::with_capacity(cl.len());
     for f in 0..lt {
@@ -1286,14 +1373,8 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
             z.extend_from_slice(&cl[(c * lt + f) * plane..][..plane]);
         }
     }
-    let gf = gp
-        .tae
-        .decode_chunk(be, &mut gp.tae.state(), &z, lt, lh, lw)
-        .data;
-    let cf = cp
-        .tae
-        .decode_chunk(cpu, &mut cp.tae.state(), &z, lt, lh, lw)
-        .data;
+    let gf = gt.decode_chunk(be, &mut gt.state(), &z, lt, lh, lw).data;
+    let cf = ct.decode_chunk(cpu, &mut ct.state(), &z, lt, lh, lw).data;
     p.record("tiny TAEHV decode (frames)", gf, cf);
 }
 
@@ -1872,12 +1953,12 @@ fn model_vsa<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
     let mk = |_: &WanConfig| DmdSchedule::fastwan_1_3b();
     let gp = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &src, quant).unwrap(),
-        tae: TaeHv::load(be, TaeConfig::tiny(), &src).unwrap(),
+        tae: Some(TaeHv::load(be, TaeConfig::tiny(), &src).unwrap()),
         schedule: mk(&cfg),
     };
     let cp = Pipeline {
         dit: WanDit::load_with(cpu, cfg.clone(), &src, quant).unwrap(),
-        tae: TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap(),
+        tae: Some(TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap()),
         schedule: mk(&cfg),
     };
     let (mut t1, mut t2) = (Timings::default(), Timings::default());
@@ -1914,7 +1995,7 @@ mod tests {
         let cfg = WanConfig::tiny();
         let pipe = Pipeline {
             dit: WanDit::load(&cpu, cfg.clone(), &src).unwrap(),
-            tae: TaeHv::load(&cpu, TaeConfig::tiny(), &src).unwrap(),
+            tae: Some(TaeHv::load(&cpu, TaeConfig::tiny(), &src).unwrap()),
             schedule: DmdSchedule::fastwan_1_3b(),
         };
         let g = Geometry {
@@ -1923,12 +2004,13 @@ mod tests {
             frames: 17,
         };
         let (lt, lh, lw) = g.latent_for(&cfg);
-        let c = pipe.tae.cfg.latent_channels;
+        let tae = pipe.tae.as_ref().unwrap();
+        let c = tae.cfg.latent_channels;
         let latent = Rng::new(4).normal(c * lt * lh * lw);
         let mut t = Timings::default();
         let video = pipe.decode(&cpu, &latent, &g, 2, &mut t);
         // Reference: decode_chunk per chunk, then the old f32 → u8 loop.
-        let mut st = pipe.tae.state();
+        let mut st = tae.state();
         let mut want = Vec::new();
         let plane = lh * lw;
         for f0 in (0..lt).step_by(2) {
@@ -1939,7 +2021,7 @@ mod tests {
                     z.extend_from_slice(&latent[(ch * lt + f) * plane..][..plane]);
                 }
             }
-            let fr = pipe.tae.decode_chunk(&cpu, &mut st, &z, nfr, lh, lw);
+            let fr = tae.decode_chunk(&cpu, &mut st, &z, nfr, lh, lw);
             let px = fr.width * fr.height;
             for f in 0..fr.frames {
                 for i in 0..px {
