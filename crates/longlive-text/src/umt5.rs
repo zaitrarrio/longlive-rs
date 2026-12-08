@@ -209,8 +209,16 @@ impl Umt5 {
     }
 
     /// Hidden states `[ids.len(), d_model]` (the encoder's
-    /// `last_hidden_state` for an unpadded prompt).
+    /// `last_hidden_state` for an unpadded prompt), on the CPU.
     pub fn encode(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.encode_with(ids, &HostLinears(self))
+    }
+
+    /// The layer stack with its projections run by `lin`; embedding, RMS
+    /// norms, the relative-bias attention and the residual stream stay here
+    /// in f32 (they are a few MB for a prompt; the projections are the
+    /// 11 GB that has to be read).
+    pub(crate) fn encode_with(&self, ids: &[u32], lin: &dyn Linears) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let (n, d, hd, nh) = (ids.len(), c.d_model, c.d_kv, c.heads);
         let inner = nh * hd;
@@ -234,21 +242,8 @@ impl Umt5 {
         for l in 0..c.layers {
             let p = |s: &str| format!("encoder.block.{l}.{s}");
             let x = rms_norm(&h, &self.vec(&p("layer.0.layer_norm.weight"), d)?, c.eps);
-            let q = linear(
-                &x,
-                n,
-                &self.w(&p("layer.0.SelfAttention.q.weight"), inner, d)?,
-            );
-            let k = linear(
-                &x,
-                n,
-                &self.w(&p("layer.0.SelfAttention.k.weight"), inner, d)?,
-            );
-            let v = linear(
-                &x,
-                n,
-                &self.w(&p("layer.0.SelfAttention.v.weight"), inner, d)?,
-            );
+            // [n, 3·inner]: q | k | v per token.
+            let qkv = lin.qkv(l, &x, n)?;
             let rel = self.w(
                 &p("layer.0.SelfAttention.relative_attention_bias.weight"),
                 c.buckets,
@@ -258,14 +253,15 @@ impl Umt5 {
             for b in 0..c.buckets {
                 rel.row(b, &mut table[b * nh..(b + 1) * nh]);
             }
+            let row = 3 * inner;
             let mut ctx = vec![0.0f32; n * inner];
             ctx.par_chunks_mut(inner).enumerate().for_each(|(i, out)| {
                 let mut s = vec![0.0f32; n];
                 for hh in 0..nh {
-                    let qi = &q[i * inner + hh * hd..][..hd];
+                    let qi = &qkv[i * row + hh * hd..][..hd];
                     let mut mx = f32::NEG_INFINITY;
                     for j in 0..n {
-                        let kj = &k[j * inner + hh * hd..][..hd];
+                        let kj = &qkv[j * row + inner + hh * hd..][..hd];
                         s[j] = qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>()
                             + table[buckets[i * n + j] * nh + hh];
                         mx = mx.max(s[j]);
@@ -277,36 +273,17 @@ impl Umt5 {
                     }
                     let o = &mut out[hh * hd..][..hd];
                     for (j, &sj) in s.iter().enumerate() {
-                        let vj = &v[j * inner + hh * hd..][..hd];
+                        let vj = &qkv[j * row + 2 * inner + hh * hd..][..hd];
                         for (oc, vc) in o.iter_mut().zip(vj) {
                             *oc += sj / den * vc;
                         }
                     }
                 }
             });
-            let a = linear(
-                &ctx,
-                n,
-                &self.w(&p("layer.0.SelfAttention.o.weight"), d, inner)?,
-            );
+            let a = lin.o(l, &ctx, n)?;
             h.iter_mut().zip(&a).for_each(|(hv, av)| *hv += av);
             let x = rms_norm(&h, &self.vec(&p("layer.1.layer_norm.weight"), d)?, c.eps);
-            let g = linear(
-                &x,
-                n,
-                &self.w(&p("layer.1.DenseReluDense.wi_0.weight"), c.d_ff, d)?,
-            );
-            let u = linear(
-                &x,
-                n,
-                &self.w(&p("layer.1.DenseReluDense.wi_1.weight"), c.d_ff, d)?,
-            );
-            let gu: Vec<f32> = g.iter().zip(&u).map(|(a, b)| gelu_tanh(*a) * b).collect();
-            let f = linear(
-                &gu,
-                n,
-                &self.w(&p("layer.1.DenseReluDense.wo.weight"), d, c.d_ff)?,
-            );
+            let f = lin.ffn(l, &x, n)?;
             h.iter_mut().zip(&f).for_each(|(hv, fv)| *hv += fv);
         }
         Ok(rms_norm(
@@ -314,6 +291,69 @@ impl Umt5 {
             &self.vec("encoder.final_layer_norm.weight", d)?,
             c.eps,
         ))
+    }
+
+    /// Layer `l`'s projection `name` as stored (`q`, `k`, `v`, `o`, `wi_0`,
+    /// `wi_1`, `wo`), converted to f32.
+    pub(crate) fn proj_f32(&self, l: usize, name: &str) -> Result<(Vec<f32>, usize, usize)> {
+        let w = self.proj(l, name)?;
+        let mut out = vec![0.0f32; w.rows * w.cols];
+        out.par_chunks_mut(w.cols)
+            .enumerate()
+            .for_each(|(r, o)| w.row(r, o));
+        Ok((out, w.rows, w.cols))
+    }
+
+    fn proj(&self, l: usize, name: &str) -> Result<W<'_>> {
+        let c = &self.cfg;
+        let inner = c.heads * c.d_kv;
+        let (key, rows, cols) = match name {
+            "q" | "k" | "v" => (format!("layer.0.SelfAttention.{name}"), inner, c.d_model),
+            "o" => ("layer.0.SelfAttention.o".into(), c.d_model, inner),
+            "wi_0" | "wi_1" => (format!("layer.1.DenseReluDense.{name}"), c.d_ff, c.d_model),
+            "wo" => ("layer.1.DenseReluDense.wo".into(), c.d_model, c.d_ff),
+            _ => return Err(Error::Msg(format!("no UMT5 projection `{name}`"))),
+        };
+        self.w(&format!("encoder.block.{l}.{key}.weight"), rows, cols)
+    }
+}
+
+/// Who runs a layer's projections: the host ([`HostLinears`]) or a device
+/// backend (`crate::device`).
+pub(crate) trait Linears {
+    /// `[n, 3·inner]`, each token's `q | k | v`.
+    fn qkv(&self, l: usize, x: &[f32], n: usize) -> Result<Vec<f32>>;
+    /// `[n, d_model]`.
+    fn o(&self, l: usize, ctx: &[f32], n: usize) -> Result<Vec<f32>>;
+    /// `wo(gelu_tanh(wi_0·x) ⊙ wi_1·x)`, `[n, d_model]`.
+    fn ffn(&self, l: usize, x: &[f32], n: usize) -> Result<Vec<f32>>;
+}
+
+struct HostLinears<'a>(&'a Umt5);
+
+impl Linears for HostLinears<'_> {
+    fn qkv(&self, l: usize, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let m = self.0;
+        let inner = m.cfg.heads * m.cfg.d_kv;
+        let q = linear(x, n, &m.proj(l, "q")?);
+        let k = linear(x, n, &m.proj(l, "k")?);
+        let v = linear(x, n, &m.proj(l, "v")?);
+        let mut out = Vec::with_capacity(3 * n * inner);
+        for t in 0..n {
+            for z in [&q, &k, &v] {
+                out.extend_from_slice(&z[t * inner..(t + 1) * inner]);
+            }
+        }
+        Ok(out)
+    }
+    fn o(&self, l: usize, ctx: &[f32], n: usize) -> Result<Vec<f32>> {
+        Ok(linear(ctx, n, &self.0.proj(l, "o")?))
+    }
+    fn ffn(&self, l: usize, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let g = linear(x, n, &self.0.proj(l, "wi_0")?);
+        let u = linear(x, n, &self.0.proj(l, "wi_1")?);
+        let gu: Vec<f32> = g.iter().zip(&u).map(|(a, b)| gelu_tanh(*a) * b).collect();
+        Ok(linear(&gu, n, &self.0.proj(l, "wo")?))
     }
 }
 

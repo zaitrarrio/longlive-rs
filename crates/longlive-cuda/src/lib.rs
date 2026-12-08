@@ -18,7 +18,8 @@ use cudarc::driver::{
 };
 use half::bf16;
 use longlive_core::backend::{
-    Act, Backend, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
+    Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
+    avg_down_pad,
 };
 use std::sync::Arc;
 
@@ -119,6 +120,11 @@ struct Kernels {
     conv2d_mma: CudaFunction,
     dequant_q8: CudaFunction,
     dequant_q4: CudaFunction,
+    conv3d: CudaFunction,
+    conv3d_mma: CudaFunction,
+    channel_norm: CudaFunction,
+    avg_down3d: CudaFunction,
+    attn_wide: CudaFunction,
 }
 
 #[derive(Debug)]
@@ -296,6 +302,11 @@ impl Cuda {
             conv2d_mma: get("fw_conv2d_mma")?,
             dequant_q8: get("fw_dequant_q8")?,
             dequant_q4: get("fw_dequant_q4")?,
+            conv3d: get("fw_conv3d")?,
+            conv3d_mma: get("fw_conv3d_mma")?,
+            channel_norm: get("fw_channel_norm")?,
+            avg_down3d: get("fw_avg_down3d")?,
+            attn_wide: get("fw_attn_wide")?,
         };
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone()).map_err(err)?;
@@ -385,7 +396,7 @@ impl Cuda {
 
     fn kernel_name(&self, f: &CudaFunction) -> &'static str {
         let k = &self.f;
-        let all: [(&CudaFunction, &'static str); 24] = [
+        let all: [(&CudaFunction, &'static str); 29] = [
             (&k.attention_mma_v[0], "attention (mma v1)"),
             (&k.attention_mma_v[1], "attention (mma v2)"),
             (&k.vsa_fine_mma_v[0], "vsa fine (mma v1)"),
@@ -410,6 +421,11 @@ impl Cuda {
             (&k.dequant_q8, "dequant int8"),
             (&k.dequant_q4, "dequant int4"),
             (&k.bias_act, "bias_act"),
+            (&k.conv3d, "conv3d (scalar)"),
+            (&k.conv3d_mma, "conv3d (mma)"),
+            (&k.channel_norm, "channel_norm"),
+            (&k.avg_down3d, "avg_down3d"),
+            (&k.attn_wide, "attention (wide heads)"),
         ];
         all.iter()
             .find(|(g, _)| std::ptr::eq(*g, f))
@@ -422,6 +438,11 @@ impl Cuda {
 }
 
 impl Cuda {
+    /// `(free, total)` device memory in bytes.
+    pub fn mem_info(&self) -> Option<(usize, usize)> {
+        self.ctx.mem_get_info().ok()
+    }
+
     /// 32-bit words (u32 tables or f32 scratch), via the f32 table path.
     fn words(&self, bits: &[u32]) -> CuBuf {
         let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
@@ -958,8 +979,38 @@ impl Backend for Cuda {
         d: usize,
         out: &CuBuf,
     ) {
-        assert!(d <= 128);
         let scale = 1.0 / (d as f32).sqrt();
+        if d > 128 {
+            // The Wan VAE's single-head mid-block attention.
+            assert!(
+                d <= 1024 && d.is_multiple_of(4),
+                "attention: head dim {d} (wide heads need d ≤ 1024, d % 4 == 0)"
+            );
+            let rows = sq.max(1) as u32;
+            let (gx, gz) = if rows <= 65535 {
+                (rows, 1)
+            } else {
+                let z = rows.div_ceil(65535);
+                (rows.div_ceil(z), z)
+            };
+            self.launch(
+                &self.f.attn_wide,
+                (gx, heads as u32, gz),
+                (128, 1, 1),
+                &[
+                    Arg::P(self.ptr(q)),
+                    Arg::P(self.ptr(k)),
+                    Arg::P(self.ptr(v)),
+                    Arg::P(self.ptr(out)),
+                    Arg::I(heads as i32),
+                    Arg::I(sq as i32),
+                    Arg::I(sk as i32),
+                    Arg::I(d as i32),
+                    Arg::F(scale),
+                ],
+            );
+            return;
+        }
         if d == 128 && self.ampere && std::env::var("LONGLIVE_CUDA_SCALAR_ATTN").is_err() {
             self.launch(
                 match self.attn_variant {
@@ -1142,6 +1193,7 @@ impl Backend for Cuda {
             ConvEpilogue::Relu => (1, None),
             ConvEpilogue::AddRelu(r) => (2, Some(r)),
             ConvEpilogue::Prelu(r) => (3, Some(r)),
+            ConvEpilogue::Add(_) => panic!("conv2d: Add is a conv3d epilogue"),
         };
         let (oh, ow) = s.out_hw();
         // Tensor-core implicit GEMM on sm_80+ (LONGLIVE_CUDA_SCALAR_CONV=1 for
@@ -1180,6 +1232,157 @@ impl Backend for Cuda {
                 Arg::I(s.k as i32),
                 Arg::I(bias.is_some() as i32),
                 Arg::I(epc),
+            ],
+        );
+    }
+
+    fn conv3d(
+        &self,
+        x: &CuBuf,
+        s: &Conv3dShape,
+        w: &CuWeight,
+        bias: Option<&CuBuf>,
+        ep: ConvEpilogue<'_, CuBuf>,
+        out: &CuBuf,
+    ) {
+        assert_eq!((w.rows, w.cols), (s.cout, s.k_len()), "conv3d weight shape");
+        assert!(w.quant.is_none(), "conv weights are not quantized");
+        assert!(x.len >= s.in_len(), "conv3d input");
+        assert!(out.len >= s.out_len(), "conv3d output");
+        let (epc, res) = match ep {
+            ConvEpilogue::None => (0, None),
+            ConvEpilogue::Relu => (1, None),
+            ConvEpilogue::AddRelu(r) => (2, Some(r)),
+            ConvEpilogue::Add(r) => (4, Some(r)),
+            ConvEpilogue::Prelu(_) => panic!("conv3d: no PReLU epilogue"),
+        };
+        let (ot, oh, ow) = s.out_dims();
+        // Tensor cores on sm_80+, as conv2d (LONGLIVE_CUDA_SCALAR_CONV=1 to A/B).
+        let mma = self.ampere && !self.scalar_conv;
+        let tile = if mma { 128 } else { 64 };
+        let mt = (ot * oh * ow).div_ceil(tile) as u32;
+        let (gy, gz) = if mt <= 65535 {
+            (mt, 1)
+        } else {
+            let z = mt.div_ceil(65535);
+            (mt.div_ceil(z), z)
+        };
+        self.launch(
+            if mma {
+                &self.f.conv3d_mma
+            } else {
+                &self.f.conv3d
+            },
+            (s.cout.div_ceil(64) as u32, gy, gz),
+            if mma { (128, 1, 1) } else { (16, 16, 1) },
+            &[
+                Arg::P(self.ptr(x)),
+                Arg::P(self.ptr(&w.buf)),
+                Arg::P(self.opt(bias)),
+                Arg::P(self.opt(res)),
+                Arg::P(self.ptr(out)),
+                Arg::I(s.cin as i32),
+                Arg::I(s.cout as i32),
+                Arg::I(s.t as i32),
+                Arg::I(s.h as i32),
+                Arg::I(s.w as i32),
+                Arg::I(s.k.0 as i32),
+                Arg::I(s.k.1 as i32),
+                Arg::I(s.k.2 as i32),
+                Arg::I(s.stride.0 as i32),
+                Arg::I(s.stride.1 as i32),
+                Arg::I(s.stride.2 as i32),
+                Arg::I(s.pad_t.0 as i32),
+                Arg::I(s.pad_h.0 as i32),
+                Arg::I(s.pad_w.0 as i32),
+                Arg::I(ot as i32),
+                Arg::I(oh as i32),
+                Arg::I(ow as i32),
+                Arg::I(bias.is_some() as i32),
+                Arg::I(epc),
+            ],
+        );
+    }
+
+    fn channel_norm(
+        &self,
+        x: &CuBuf,
+        t: usize,
+        c: usize,
+        hw: usize,
+        gamma: Option<&CuBuf>,
+        eps: f32,
+        silu: bool,
+        out: &CuBuf,
+    ) {
+        assert!(
+            x.len >= t * c * hw && out.len >= t * c * hw,
+            "channel_norm sizes"
+        );
+        let n = t * hw;
+        self.launch(
+            &self.f.channel_norm,
+            Self::elems(n),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(x)),
+                Arg::P(self.opt(gamma)),
+                Arg::P(self.ptr(out)),
+                Arg::L(n as i64),
+                Arg::I(c as i32),
+                Arg::L(hw as i64),
+                Arg::I(gamma.is_some() as i32),
+                Arg::F(eps),
+                Arg::I(silu as i32),
+            ],
+        );
+    }
+
+    fn avg_down3d(
+        &self,
+        x: &CuBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        group: usize,
+        add: Option<&CuBuf>,
+        out: &CuBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let front = avg_down_pad(t, st);
+        assert!(
+            h.is_multiple_of(sh) && w.is_multiple_of(sw),
+            "avg_down3d: {h}x{w} by {sh}x{sw}"
+        );
+        let full = c * st * sh * sw;
+        assert!(
+            group > 0 && full.is_multiple_of(group),
+            "avg_down3d group {group}"
+        );
+        let (co, ot) = (full / group, (front + t) / st);
+        let n = ot * co * (h / sh) * (w / sw);
+        assert!(x.len >= c * t * h * w && out.len >= n, "avg_down3d sizes");
+        self.launch(
+            &self.f.avg_down3d,
+            Self::elems(n),
+            (256, 1, 1),
+            &[
+                Arg::P(self.ptr(x)),
+                Arg::P(self.opt(add)),
+                Arg::P(self.ptr(out)),
+                Arg::L(n as i64),
+                Arg::I(c as i32),
+                Arg::I(h as i32),
+                Arg::I(w as i32),
+                Arg::I(st as i32),
+                Arg::I(sh as i32),
+                Arg::I(sw as i32),
+                Arg::I(group as i32),
+                Arg::I(front as i32),
+                Arg::I(co as i32),
+                Arg::I(add.is_some() as i32),
             ],
         );
     }

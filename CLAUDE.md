@@ -15,10 +15,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
   op means: CPU reference, WGSL kernel, CUDA kernel, and a case in
   `longlive-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
-  `longlive check --backend <b>` passes on that hardware. 83 / 83 on the
+  `longlive check --backend <b>` passes on that hardware. 101 / 101 on the
   CPU and on lavapipe (WebGPU) at 2e-3, including the LongLive cases (1.0
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
-  sinks, I2V with CFG 3, anchor-memory prefills); 83 / 83 on an RTX PRO
+  sinks, I2V with CFG 3, anchor-memory prefills) and the Wan 2.2 VAE
+  encoder's ops and tiny model (18 cases; the CUDA kernels compile but have
+  not run on a GPU yet); 83 / 83 (before the VAE cases) on an RTX PRO
   6000 Server Edition (sm_120, 595.112.07) for CUDA at 3e-2 and WebGPU
   (Vulkan on the NVIDIA card, not llvmpipe) at 2e-3. Real weights run clean
   there (`docs/runs/2026-12-06-runpod-pro6000-real-weights`): LongLive 1.0
@@ -106,7 +108,21 @@ State and invariants only; the reasoning is in `docs/design.md`.
   and `M` (the first block of the best-matching earlier shot by location 2
   / shared character 1, ties to the latest; the first shot's last block
   when shot 0 wins; else the latest block). Anchors are latents (~5 MB a
-  block at 704p), never K/V (~2.6 GB a block).
+  block at 704p), never K/V (~2.6 GB a block). This prefill's positions
+  (consecutive) and contexts (every earlier block) are not the release's.
+- Agentic LongLive's memory chain (`memory_chain.rs`, Window cache, no
+  CFG) is the release's at the K/V level: `CausalRollout::write_block`
+  (one clean forward at RoPE `position`, attending to context `KvBlock`s
+  that keep their write positions; leaves scratch, so `load_blocks` must
+  follow) and `load_blocks(blocks, video_start)` (cache emptied, blocks
+  numbered from frame 0 in order, the next block at `video_start` with
+  gap φ and pinned whatever its `scene_cut`); `MemoryChain::build` (G at
+  0, a new M one block after the newest lower-watermark M, attending to G
+  + its two newest, keep 4, restart on a new G or a clock past 1024 within
+  the next shot) and `start_shot(route)` (`Continue` [G, M…], `NewPlace`
+  [G], `Recall(i)` [G, bank[i] rewritten at F after G], `NewG`). It keeps
+  K/V, as the release does. Held to `make_agentic_memory_fixture.py`
+  (`tests/agentic_memory.rs`, ~3e-7); change it only with that test green.
 - LongLive-Plug (`longlive plug`): a dense Wan DiT (Wan2.1-14B, Wan2.2-TI2V-
   5B; Wan2.1-1.3B has no published adapters) with `W += 1.0·ΔW_few +
   0.5·ΔW_cfg`, ΔW = (alpha / r)·B·A, UniPC 4 steps at shift 5 after a shift-1 scheduler, guidance 1. The merge
@@ -118,8 +134,23 @@ State and invariants only; the reasoning is in `docs/design.md`.
 - Weights: `scripts/convert_longlive.py` (torch-free; `.pt` through a
   restricted unpickler, or safetensors) writes Diffusers names;
   `generator` before `generator_ema` (`use_ema: false` in every release
-  config). I2V images become latents with `scripts/encode_image_wan22.py`
-  (diffusers' Wan 2.2 VAE, `(μ − mean) / std`). Decode with TAEHV
+  config). I2V images become latents with `longlive encode-image IMAGE
+  --vae DIR --out F` on the device (`wan_vae.rs`: diffusers' Wan 2.2 VAE
+  encoder, `(μ − mean) / std`; `--memory-block` writes Agentic LongLive's
+  memory block, the picture `ImageOps.fit` LANCZOS-fitted, held 29 frames,
+  `(μ − mean) · (1 / std)`, `[48, 8, h / 16, w / 16]`);
+  `scripts/encode_image_wan22.py` is no longer needed. Held to diffusers
+  0.43.0 / torch 2.15 / Pillow 13 on a tiny model
+  (`make_wan22_vae_fixture.py`, `tests/wan22_vae.rs`: posterior means
+  6.6e-7, I2V latent 1.0e-7, memory block, torch antialiased bilinear
+  ≤ 2e-7, Pillow LANCZOS byte-exact; `resize.rs` repeats Pillow 13's pass
+  order, vertical first when the height shrinks more than twice the
+  width). The encode runs chunk by chunk like diffusers (first frame, then
+  4 at a time, causal-conv / time-conv caches) on frame-major `[t, c, h,
+  w]` volumes (`conv3d`, `channel_norm`, `avg_down3d`; the 640-wide
+  single-head mid attention runs `attn_wide`). A JPEG decodes through the
+  `image` crate, not libjpeg: a level of difference from PIL is possible;
+  PNGs are exact. Not yet run on the real VAE. Decode with TAEHV
   (`taew2_1` for Wan 2.1, `taew2_2` for 2.2). Large downloads need the
   owner's approval. Converted weights (add-only, sha256.txt):
   EU volume `/workspace/weights/longlive-rs/` and R2
@@ -159,9 +190,28 @@ State and invariants only; the reasoning is in `docs/design.md`.
   entity / location cards to match on, `long`'s rule falls back to the
   latest block, already in the cache). Some cuts do not take with or
   without memory (kitchen → tram ghosts, fox → cabin takes;
-  `docs/runs/2026-12-07-runpod-pro6000-studio`). UMT5 runs on its
-  own CPU thread, so a switch lands at the first block after its encoding
-  is ready (`TextCache`); `--gallery` seeds that cache. A job the page has
+  `docs/runs/2026-12-07-runpod-pro6000-studio`). A production (`"production": true` on
+  `generate`; LongLive Studio's writers' room drives it) is fed shot by shot:
+  `POST /api/jobs/<id>/shots {shots, from?}` appends, or replaces the shots
+  from `from` on when none of them has started (409 otherwise: a shot is
+  fixed once the engine takes its first block, `shots_started`); at the end of
+  its queue the job waits (`waiting`, a `waiting` event) instead of finishing,
+  until `POST …/end`; `recall` may name any earlier shot (a production keeps
+  every shot's first block); `prompt` / `extend` are refused; capped by
+  `--max-production-seconds` (default 1800). UMT5 runs on its
+  own thread, so a switch lands at the first block after its encoding
+  is ready (`TextCache`); `--gallery` seeds that cache. `--text-device
+  auto` (default) puts UMT5's projections on the GPU (`longlive_text::
+  DeviceUmt5`: a second CUDA backend, its own stream; bf16, 9.3 GB; the
+  embedding table, norms, relative-bias attention and residual stay on the
+  host) when CUDA has the encoder + `LONGLIVE_TEXT_RESERVE_GB` (16) free
+  after the DiT, else the CPU; an upload error or panic falls back; `gpu`
+  insists (CUDA only: WebGPU encodes on the CPU, no WebGPU parity is
+  kept for it), `cpu` never. `/api/info` has `text_device`. Held to the
+  host encoder on the CPU backend (exact) in
+  `longlive-text/tests/hf_parity.rs`. A production cut
+  encodes two prompts (cut-prefixed and plain): on the CPU ~20 s each for
+  studio prompts, which held the 2026-12-07 production to 0.14× real time. A job the page has
   not polled for 60 s stops; finished jobs' JPEGs are evicted over 3 GB.
   It binds 127.0.0.1, sends CORS for one `--allow-origin` only and rejects
   non-JSON / foreign-origin POSTs. `cargo test -p longlive-cli --test

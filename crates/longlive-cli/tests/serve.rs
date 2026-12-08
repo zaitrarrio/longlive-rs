@@ -264,3 +264,112 @@ fn longlive2_cuts_with_anchor_memory() {
     assert_eq!(v["blocks_done"], 5);
     assert_eq!(e.frames(id), v["frames"].as_u64().unwrap() as usize);
 }
+
+/// A production: shots arrive while it streams, it waits at the end of its
+/// queue, unstarted shots can be replaced, a later shot recalls an earlier
+/// one, and it finishes only after `/end`.
+#[test]
+fn production_takes_shots_waits_and_ends() {
+    let e = start("longlive2");
+    let id = e
+        .post(
+            "/api/generate",
+            json!({"production": true, "shots": [{"prompt": "a fox in a forest", "seconds": 1.5}], "seed": 5}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    // It runs out of shots and waits instead of finishing.
+    let t = Instant::now();
+    let v = loop {
+        let v = e.get(&format!("/api/jobs/{id}"));
+        if v["waiting"] == json!(true) {
+            break v;
+        }
+        assert_ne!(v["stage"], "done", "a production finished on its own");
+        assert!(t.elapsed() < Duration::from_secs(120), "never waited: {v}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(v["stage"], "streaming");
+    assert_eq!(v["shots_started"], 1);
+    // Shot 1 has started: it cannot be replaced.
+    let (code, _) = e
+        .post(
+            &format!("/api/jobs/{id}/shots"),
+            json!({"from": 0, "shots": [{"prompt": "x"}]}),
+        )
+        .unwrap_err();
+    assert_eq!(code, 409);
+    // Live controls of a plain job are refused.
+    assert_eq!(
+        e.post(&format!("/api/jobs/{id}/prompt"), json!({"prompt": "y"}))
+            .unwrap_err()
+            .0,
+        409
+    );
+    // Append two shots, then replace the second before it starts with one
+    // that cuts back to the forest.
+    let r = e
+        .post(
+            &format!("/api/jobs/{id}/shots"),
+            json!({"shots": [
+                {"prompt": "a cabin at night", "seconds": 1.5},
+                {"prompt": "a placeholder", "seconds": 1.5}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(r["first"], 1);
+    assert_eq!(r["shots"], 3);
+    let r = e.post(
+        &format!("/api/jobs/{id}/shots"),
+        json!({"from": 2, "shots": [{"prompt": "the fox returns to the forest", "seconds": 1.5, "recall": 0}]}),
+    );
+    // The engine may already be on shot 3 on a fast machine; then it is a 409.
+    let replaced = match r {
+        Ok(r) => {
+            assert_eq!(r["shots"], 3);
+            true
+        }
+        Err((409, _)) => false,
+        Err(other) => panic!("{other:?}"),
+    };
+    // A recall must point back.
+    assert_eq!(
+        e.post(
+            &format!("/api/jobs/{id}/shots"),
+            json!({"shots": [{"prompt": "z", "recall": 9}]}),
+        )
+        .unwrap_err()
+        .0,
+        400
+    );
+    e.post(&format!("/api/jobs/{id}/end"), json!({})).unwrap();
+    let v = e.wait(id, "done");
+    let ev = v["events"].as_array().unwrap();
+    let kinds: Vec<&str> = ev.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds[0], "start");
+    assert!(kinds.contains(&"waiting"));
+    let cuts: Vec<u64> = ev
+        .iter()
+        .filter(|e| e["kind"] == "cut")
+        .map(|e| e["shot"].as_u64().unwrap())
+        .collect();
+    assert_eq!(cuts, [1, 2]);
+    if replaced {
+        assert!(kinds.contains(&"memory"), "{kinds:?}");
+        assert_eq!(v["shots"][2]["prompt"], "the fox returns to the forest");
+    }
+    assert_eq!(v["shots_started"], 3);
+    assert_eq!(v["blocks_done"], v["blocks"]);
+    assert_eq!(e.frames(id) as u64, v["frames"].as_u64().unwrap());
+    // An ended production takes no more shots.
+    assert_eq!(
+        e.post(
+            &format!("/api/jobs/{id}/shots"),
+            json!({"shots": [{"prompt": "late"}]}),
+        )
+        .unwrap_err()
+        .0,
+        409
+    );
+}

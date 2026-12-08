@@ -18,6 +18,7 @@ use longlive_model::{
 };
 use std::path::{Path, PathBuf};
 
+mod encode_image;
 mod gallery;
 mod long;
 mod plug;
@@ -170,6 +171,10 @@ enum Cmd {
         /// Longest video a job may run to, in seconds.
         #[arg(long, default_value_t = 60.0)]
         max_seconds: f64,
+        /// Longest production (`"production": true` jobs, fed shot by shot
+        /// until they end), in seconds of video.
+        #[arg(long, default_value_t = 1800.0)]
+        max_production_seconds: f64,
         #[arg(long, default_value = "native")]
         weights: longlive_core::quant::WeightQuant,
         #[arg(long)]
@@ -182,6 +187,11 @@ enum Cmd {
         /// https://longlive-rs.pages.dev for the hosted studio.
         #[arg(long)]
         allow_origin: Option<String>,
+        /// Where UMT5 runs its projections: `auto` puts them on a CUDA GPU
+        /// that has room beside the DiT, `gpu` insists, `cpu` keeps them on
+        /// the host.
+        #[arg(long, value_enum, default_value = "auto")]
+        text_device: serve::TextDevice,
     },
     /// Write a quantized copy of the DiT: block linears as int8 / 4-bit codes,
     /// everything else f16 (the browser download format; see
@@ -267,6 +277,10 @@ enum Cmd {
     /// LongLive-Plug: few-step + CFG adapters merged into a dense Wan DiT
     /// (Wan2.1-14B or Wan2.2-TI2V-5B families), 4 UniPC steps.
     Plug(Box<plug::PlugArgs>),
+    /// A picture as a Wan 2.2 VAE latent on the device: LongLive 2.0's I2V
+    /// `--image-latent`, or (`--memory-block`) an Agentic LongLive memory
+    /// block.
+    EncodeImage(Box<encode_image::EncodeImageArgs>),
     /// RunPod serverless worker: take jobs (`{"args": [...], "uploads": {...}}`),
     /// run `longlive <args>` for each, PUT the named outputs, post the result.
     Worker {
@@ -322,6 +336,87 @@ fn allow_software() -> bool {
         || ALLOW_SW.load(std::sync::atomic::Ordering::Relaxed)
 }
 static ALLOW_SW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// UMT5-XXL's projections in bf16 (24 layers × 193 M) plus staging.
+#[cfg(feature = "cuda")]
+const UMT5_GPU_BYTES: usize = 9_800_000_000;
+
+/// How `serve` opens UMT5 on the GPU, if it does.
+fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextOnGpu> {
+    use serve::TextDevice;
+    // `auto` never stops the engine: an error or a panic in the upload
+    // (out of memory) leaves the prompts on the CPU.
+    #[cfg(feature = "cuda")]
+    fn guarded(
+        be_open: impl FnOnce() -> Result<longlive_text::PromptEncoder>,
+        forced: bool,
+    ) -> Result<Option<longlive_text::PromptEncoder>> {
+        if forced {
+            return be_open().map(Some);
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(be_open)) {
+            Ok(Ok(enc)) => Ok(Some(enc)),
+            Ok(Err(e)) => {
+                eprintln!("engine: the text encoder stays on the CPU: {e:#}");
+                Ok(None)
+            }
+            Err(_) => {
+                eprintln!("engine: the text encoder stays on the CPU (the GPU upload panicked)");
+                Ok(None)
+            }
+        }
+    }
+    match (kind, dev) {
+        (_, TextDevice::Cpu) | (BackendKind::Cpu, _) | (BackendKind::Auto, _) => {
+            if dev == TextDevice::Gpu {
+                eprintln!("engine: --text-device gpu on the CPU backend: the CPU encodes");
+            }
+            None
+        }
+        #[cfg(feature = "cuda")]
+        (BackendKind::Cuda, dev) => {
+            let auto = dev == TextDevice::Auto;
+            Some(Box::new(move |tok, te| {
+                guarded(
+                    || {
+                        let be = longlive_cuda::Cuda::new(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        if auto && let Some((free, _)) = be.mem_info() {
+                            let reserve = std::env::var("LONGLIVE_TEXT_RESERVE_GB")
+                                .ok()
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .unwrap_or(16.0);
+                            let need = UMT5_GPU_BYTES + (reserve * 1e9) as usize;
+                            if free < need {
+                                bail!(
+                                    "{:.1} GB free on the GPU after the DiT, {:.1} GB wanted \
+                                     (encoder + LONGLIVE_TEXT_RESERVE_GB {reserve})",
+                                    free as f64 / 1e9,
+                                    need as f64 / 1e9
+                                );
+                            }
+                        }
+                        Ok(longlive_text::PromptEncoder::open_on(
+                            tok,
+                            te,
+                            longlive_text::Umt5Config::xxl(),
+                            be,
+                        )?)
+                    },
+                    !auto,
+                )
+            }))
+        }
+        #[cfg(not(feature = "cuda"))]
+        (BackendKind::Cuda, _) => None,
+        // GPU prompt encoding is CUDA's: WebGPU keeps UMT5 on the CPU.
+        (BackendKind::Wgpu, dev) => {
+            if dev == TextDevice::Gpu {
+                eprintln!("engine: --text-device gpu runs on CUDA only: the CPU encodes");
+            }
+            None
+        }
+    }
+}
 
 fn resolve(kind: BackendKind) -> BackendKind {
     if kind != BackendKind::Auto {
@@ -389,11 +484,15 @@ fn main() -> Result<()> {
             width,
             height,
             max_seconds,
+            max_production_seconds,
             weights,
             ffn_chunk,
             gallery,
             allow_origin,
+            text_device,
         } => {
+            let backend = resolve(backend);
+            let text_gpu = text_on_gpu(backend, text_device);
             let w = if synthetic {
                 serve::Weights::Synthetic
             } else {
@@ -413,12 +512,13 @@ fn main() -> Result<()> {
                 width,
                 height,
                 max_seconds,
+                max_production_seconds,
                 ffn_chunk: ffn_chunk.unwrap_or(usize::MAX),
                 gallery,
                 allow_origin,
             };
             serve::serve(settings, move |s, shared, rx| {
-                with_backend!(backend, |be| serve::engine(be, s, shared, rx))
+                with_backend!(backend, |be| serve::engine(be, s, shared, rx, text_gpu))
             })?;
         }
         Cmd::Encode {
@@ -559,6 +659,7 @@ fn main() -> Result<()> {
         }
         Cmd::Plug(args) => with_backend!(args.backend, |be| plug::run(&be, &args))?,
         Cmd::Long(args) => with_backend!(args.backend, |be| long::run(&be, &args))?,
+        Cmd::EncodeImage(args) => with_backend!(args.backend, |be| encode_image::run(&be, &args))?,
         Cmd::Worker {
             test_input,
             work_dir,
