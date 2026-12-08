@@ -115,6 +115,8 @@ pub struct PlugArgs {
     pub ffn_chunk: Option<usize>,
     #[arg(long, default_value_t = 2)]
     pub tae_chunk: usize,
+    /// DiT block weights: native | int8 | int4[-hqq][-gN][-ffn] | mxfp8 (W8A8)
+    /// | nvfp4 (W4A4) | nvfp4-a16, quantized at load after the adapters merge.
     #[arg(long, default_value = "native")]
     pub weights: WeightQuant,
     /// Start from recorded noise instead of the seed: `noise.00000`

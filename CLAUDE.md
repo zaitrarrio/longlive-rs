@@ -170,6 +170,31 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `weights::wan_manifest` / `tae_manifest`. A missing key is an error,
   never a default. Check linear presence with `has_linear`, never
   `contains("….weight")` (quantized files store `.weight.q4`).
+- Block-scaled weights (`--weights mxfp8 | nvfp4 | nvfp4-a16` on `long`,
+  `plug`, `serve`; `quant/blockfp.rs`, h3-rs's formats and tests): MXFP8
+  W8A8 = E4M3 codes + one E8M0 scale per 32 columns in cuBLASLt's
+  `VEC32_UE8M0` swizzle, activations rounded per call by
+  `Mxfp8::round_rows`; NVFP4 = E2M1 + E4M3 per 16 + one f32 alpha, W4A4
+  (`nvfp4`) rounds the activations by `Nvfp4::round_rows` (one tensor scale
+  per GEMM call; the FFN's token chunks each get their own), `nvfp4-a16`
+  does not. `nvfp4_block` fixes the f32 operation order every kernel
+  repeats (correctly rounded divisions: `__fdiv_rn`, WGSL `div_rn`, never
+  `/`). Every block linear of every block (attn1 / attn2 q k v o, FFN up /
+  down), no bf16 edge blocks; embedders, AdaLN and head native; a width
+  that does not tile stays native (`WeightQuant::for_cols`). Quantized at
+  load from the bf16 checkpoint, after LoRA merges (`lora::Merged` is what
+  the loader quantizes); no stored form (`quantize` refuses). CPU:
+  dequantized weight + rounded activations, f32 GEMM (the reference).
+  WebGPU: codes decoded in `load_w`, `mx_act.wgsl` / `nv_amax.wgsl` (passes,
+  no atomics) + `nv_act.wgsl` into a scratch. CUDA: cuBLASLt FP8 / FP4
+  block-scaled GEMMs on sm_100+ (FP4 alpha / beta device pointers, bias /
+  GELU epilogues, candidates timed per shape, `LONGLIVE_CUDA_LT_NTH=i`
+  pins; MXFP8 `mx_choice` whole vs ×2 row slices for n ≥ 16384 at a 10 %
+  margin, `LONGLIVE_CUDA_MX_SPLIT{,_MIN}`), else bf16 emulation
+  (`LONGLIVE_CUDA_NO_FP8=1` forces it). `check` holds each format's
+  linears and a tiny DiT per format (FFN 96, so every linear tiles) to the
+  CPU. Passes on the CPU and lavapipe; the cuBLASLt paths compile but have
+  not run on a GPU.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero

@@ -322,6 +322,17 @@ pub trait Backend {
     /// A 4-bit weight-only matrix: the same contract as [`Backend::weight_q8`]
     /// with `weight(&q.dequantize())`.
     fn weight_q4(&self, q: &crate::quant::Q4) -> Self::Weight;
+    /// MXFP8 W8A8 ([`crate::quant::Mxfp8`]): [`Backend::linear`] with this
+    /// weight must equal the f32 GEMM of `q.dequantize()` against
+    /// [`crate::quant::Mxfp8::round_rows`] of the call's activations (the
+    /// CPU reference does exactly that; CUDA runs the FP8 tensor cores on
+    /// sm_100+ and the same rounding in bf16 below; WebGPU emulates).
+    fn weight_mxfp8(&self, q: &crate::quant::Mxfp8) -> Self::Weight;
+    /// NVFP4 ([`crate::quant::Nvfp4`]): `linear` must equal the f32 GEMM of
+    /// `q.dequantize()` against the activations, rounded first by
+    /// [`crate::quant::Nvfp4::round_rows`] over the whole call when
+    /// `q.act4` (W4A4), as they are otherwise (W4A16).
+    fn weight_nvfp4(&self, q: &crate::quant::Nvfp4) -> Self::Weight;
     /// Wait for queued work (timing only; downloads synchronise themselves).
     fn sync(&self);
 

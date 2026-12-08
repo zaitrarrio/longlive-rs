@@ -62,8 +62,9 @@ struct AttnArgs {
     /// Fraction of key tiles VSA skips (FastVideo's default 0.8).
     #[arg(long, default_value_t = longlive_core::vsa::DEFAULT_SPARSITY)]
     vsa_sparsity: f64,
-    /// DiT block weights on the device: `native` (bf16 / f16) or `int8`
-    /// (weight-only, per-128-column scales: half the memory).
+    /// DiT block weights on the device: `native` (bf16 / f16), `int8`
+    /// (weight-only, per-128-column scales: half the memory), `int4…`,
+    /// `mxfp8` (W8A8) or `nvfp4` (W4A4) / `nvfp4-a16`.
     #[arg(long, default_value = "native")]
     weights: longlive_core::quant::WeightQuant,
 }
@@ -175,6 +176,9 @@ enum Cmd {
         /// until they end), in seconds of video.
         #[arg(long, default_value_t = 1800.0)]
         max_production_seconds: f64,
+        /// DiT block weights: native | int8 | int4[-hqq][-gN][-ffn] | mxfp8
+        /// (W8A8) | nvfp4 (W4A4) | nvfp4-a16, quantized at load after the
+        /// variant's LoRA merges.
         #[arg(long, default_value = "native")]
         weights: longlive_core::quant::WeightQuant,
         #[arg(long)]

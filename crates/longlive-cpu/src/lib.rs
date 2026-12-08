@@ -7,6 +7,7 @@ use longlive_core::backend::{
     Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
     avg_down_pad, pack_pixel,
 };
+use longlive_core::quant::{Mxfp8, Nvfp4};
 use longlive_core::vsa::{TILE_ELEMS, VsaSpec};
 use rayon::prelude::*;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -29,6 +30,18 @@ pub struct CpuWeight {
     data: Vec<f32>,
     rows: usize,
     cols: usize,
+    /// How [`Backend::linear`] rounds its activations before the f32 GEMM
+    /// (MXFP8 W8A8 / NVFP4 W4A4; none for every other format).
+    act: ActRound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActRound {
+    None,
+    /// [`Mxfp8::round_rows`]: E4M3 with an E8M0 scale per 32 columns.
+    Mx,
+    /// [`Nvfp4::round_rows`] over the whole call.
+    Nv,
 }
 
 #[derive(Default)]
@@ -229,6 +242,7 @@ impl Backend for Cpu {
             data: data.to_vec(),
             rows,
             cols,
+            act: ActRound::None,
         }
     }
     fn sync(&self) {}
@@ -239,6 +253,20 @@ impl Backend for Cpu {
 
     fn weight_q4(&self, q: &longlive_core::quant::Q4) -> CpuWeight {
         self.weight(&q.dequantize(), q.rows, q.cols)
+    }
+
+    fn weight_mxfp8(&self, q: &Mxfp8) -> CpuWeight {
+        CpuWeight {
+            act: ActRound::Mx,
+            ..self.weight(&q.dequantize(), q.rows, q.cols)
+        }
+    }
+
+    fn weight_nvfp4(&self, q: &Nvfp4) -> CpuWeight {
+        CpuWeight {
+            act: if q.act4 { ActRound::Nv } else { ActRound::None },
+            ..self.weight(&q.dequantize(), q.rows, q.cols)
+        }
     }
 
     fn linear(
@@ -257,6 +285,18 @@ impl Backend for Cpu {
         let b = bias.map(|b| b.r());
         let mut y = y.w();
         let x = &x[x_row * k..(x_row + rows) * k];
+        let xq;
+        let x = match w.act {
+            ActRound::None => x,
+            ActRound::Mx => {
+                xq = Mxfp8::round_rows(x, k);
+                &xq[..]
+            }
+            ActRound::Nv => {
+                xq = Nvfp4::round_rows(x, k);
+                &xq[..]
+            }
+        };
         y[y_row * n..(y_row + rows) * n]
             .par_chunks_mut(n)
             .zip(x.par_chunks(k))

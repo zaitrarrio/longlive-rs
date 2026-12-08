@@ -59,10 +59,21 @@ pub struct CuWeight {
     quant: Option<(Quant, CuBuf, usize)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Quant {
     Q8,
     Q4,
+    /// [`longlive_core::quant::Mxfp8`]: E4M3 codes (one per byte) and the
+    /// E8M0 scales in cuBLASLt's `VEC32_UE8M0` swizzle.
+    Mxfp8,
+    /// [`longlive_core::quant::Nvfp4`]: E2M1 codes two per byte and E4M3
+    /// scales; a W4A4 weight (`act4`) goes up in cuBLASLt's FP4 layout (even
+    /// column low, `VEC16_UE4M3` scales), a W4A16 one as given.
+    Nvfp4 {
+        alpha: f32,
+        first_high: bool,
+        act4: bool,
+    },
 }
 
 pub struct Cuda {
@@ -82,6 +93,29 @@ pub struct Cuda {
     /// bf16 scratch for the int8 weight being multiplied (grown on demand;
     /// one stream, so consecutive GEMMs reuse it safely).
     q8_scratch: std::sync::Mutex<Option<CuBuf>>,
+    /// MXFP8 W8A8 per call: (activation codes, swizzled scales, the
+    /// emulation's rounded activations).
+    mx_scratch: std::sync::Mutex<Option<(CuBuf, CuBuf, CuBuf)>>,
+    /// NVFP4 W4A4 per call: (state: maximum / alpha / beta, codes, scales,
+    /// the emulation's rounded activations).
+    nv_scratch: std::sync::Mutex<Option<(CuBuf, CuBuf, CuBuf, CuBuf)>>,
+    /// Compute capability major; block-scaled FP8 / FP4 GEMMs need 10+.
+    sm_major: u32,
+    /// `LONGLIVE_CUDA_NO_FP8=1`: emulate MXFP8 / NVFP4 in bf16 even on sm_100+.
+    no_fp8: bool,
+    /// `LONGLIVE_CUDA_LT_NTH=i`: use cuBLASLt's i-th heuristic candidate for
+    /// the block-scaled GEMMs instead of timing them.
+    lt_nth: Option<usize>,
+    /// MXFP8 GEMMs may run as `mx_split` GEMMs over row slices of the weight
+    /// (`LONGLIVE_CUDA_MX_SPLIT=p`, default 2): h3-rs measured cuBLASLt's FP8
+    /// kernels running some large shapes at half speed whole. The slices
+    /// round like the whole GEMM, so the choice is speed only.
+    mx_split: usize,
+    /// `LONGLIVE_CUDA_MX_SPLIT_MIN=n`: split every shape with `n ≥` this
+    /// instead of timing whole against split on the first call.
+    mx_split_min: Option<usize>,
+    /// (n, k, rows) → parts, decided on a shape's first call.
+    mx_choice: std::sync::Mutex<std::collections::HashMap<(usize, usize, usize), usize>>,
     /// `LONGLIVE_CUDA_SCALAR_CONV=1`: the pre-tensor-core conv, for A/B.
     scalar_conv: bool,
     /// `LONGLIVE_CUDA_ATTN_VARIANT` = 0 | 1 | 2: which MMA attention kernels
@@ -125,6 +159,14 @@ struct Kernels {
     channel_norm: CudaFunction,
     avg_down3d: CudaFunction,
     attn_wide: CudaFunction,
+    // MXFP8 / NVFP4
+    mx_quant: CudaFunction,
+    mx_quant8: CudaFunction,
+    dequant_mxfp8: CudaFunction,
+    dequant_nvfp4: CudaFunction,
+    nv_prep: CudaFunction,
+    nv_amax: CudaFunction,
+    nv_quant: CudaFunction,
 }
 
 #[derive(Debug)]
@@ -161,12 +203,24 @@ struct LtPlan {
     b: lt_sys::cublasLtMatrixLayout_t,
     c: lt_sys::cublasLtMatrixLayout_t,
     algo: lt_sys::cublasLtMatmulAlgo_t,
+    /// The heuristic's candidates (block-scaled plans): the first use of the
+    /// shape times each once and keeps the fastest in `algo`.
+    candidates: Vec<lt_sys::cublasLtMatmulAlgo_t>,
+    tuned: bool,
 }
+
+/// (n, k, rows, epilogue) → plan, `None` when cuBLASLt declined the shape.
+type PlanCache = std::collections::HashMap<(usize, usize, usize, u8), Option<LtPlan>>;
+/// MXFP8 plans: (n, k, rows, ldc, epilogue 0 none / 1 bias / 2 bias + tanh-GELU).
+type MxPlanCache = std::collections::HashMap<(usize, usize, usize, usize, u8), Option<LtPlan>>;
 
 struct Lt {
     handle: lt_sys::cublasLtHandle_t,
     workspace: CudaSlice<u8>,
-    plans: std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, u8), Option<LtPlan>>>,
+    plans: std::sync::Mutex<PlanCache>,
+    mx_plans: std::sync::Mutex<MxPlanCache>,
+    /// NVFP4 W4A4 plans by `(n, k, rows, epi)`.
+    fp4_plans: std::sync::Mutex<PlanCache>,
 }
 
 // SAFETY: the handles are only used from the thread that owns the backend,
@@ -184,6 +238,8 @@ impl Lt {
             handle,
             workspace,
             plans: Default::default(),
+            mx_plans: Default::default(),
+            fp4_plans: Default::default(),
         })
     }
 
@@ -250,6 +306,148 @@ impl Lt {
                 b,
                 c,
                 algo: h.ok()?.algo,
+                candidates: Vec::new(),
+                tuned: true,
+            })
+        }
+    }
+
+    /// The block-scaled twin of [`Lt::plan`] for MXFP8 (`fp4` false: E4M3
+    /// operands, one E8M0 scale per 32 of K, `VEC32_UE8M0`) and NVFP4 W4A4
+    /// (`fp4` true: E2M1 operands two per byte, one E4M3 scale per 16 of K,
+    /// `VEC16_UE4M3`, alpha / beta as device pointers since the activations'
+    /// tensor scale is computed on the device). A = weight codes (`k × n`, op
+    /// T), B = activation codes (`k × rows`), C = D = y (bf16, `n × rows`,
+    /// leading dimension `ldc`). `epi` 0 = none, 1 = bias, 2 = bias +
+    /// tanh-GELU. `None` when cuBLASLt has no kernel (pre-Blackwell, or a
+    /// shape it declines).
+    fn plan_block(
+        &self,
+        fp4: bool,
+        n: usize,
+        k: usize,
+        rows: usize,
+        ldc: usize,
+        epi: u8,
+    ) -> Option<LtPlan> {
+        use lt_sys::cudaDataType_t::{CUDA_R_4F_E2M1, CUDA_R_8F_E4M3, CUDA_R_16BF, CUDA_R_32F};
+        let ty = if fp4 { CUDA_R_4F_E2M1 } else { CUDA_R_8F_E4M3 };
+        let a = lt_result::create_matrix_layout(ty, k as u64, n as u64, k as i64).ok()?;
+        let b = lt_result::create_matrix_layout(ty, k as u64, rows as u64, k as i64).ok()?;
+        let c =
+            lt_result::create_matrix_layout(CUDA_R_16BF, n as u64, rows as u64, ldc as i64).ok()?;
+        let desc = lt_result::create_matmul_desc(
+            lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            CUDA_R_32F,
+        )
+        .ok()?;
+        let t: i32 = 1;
+        let epilogue = match epi {
+            0 => lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_DEFAULT,
+            1 => lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS,
+            _ => lt_sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_GELU_BIAS,
+        };
+        let mode = if fp4 {
+            lt_sys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+        } else {
+            lt_sys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0
+        };
+        let bias_ty = CUDA_R_16BF;
+        let pref = lt_result::create_matmul_pref().ok()?;
+        let ws = LT_WORKSPACE as u64;
+        use lt_sys::cublasLtMatmulDescAttributes_t as A;
+        // SAFETY: freshly created descriptors; attribute buffers outlive the calls.
+        unsafe {
+            let set = |attr: A, p: *const std::ffi::c_void, sz: usize| {
+                lt_result::set_matmul_desc_attribute(desc, attr, p, sz).ok()
+            };
+            set(
+                A::CUBLASLT_MATMUL_DESC_TRANSA,
+                (&t) as *const i32 as *const _,
+                4,
+            )?;
+            if fp4 {
+                let pm = lt_sys::cublasLtPointerMode_t::CUBLASLT_POINTER_MODE_DEVICE;
+                set(
+                    A::CUBLASLT_MATMUL_DESC_POINTER_MODE,
+                    (&pm) as *const _ as *const _,
+                    std::mem::size_of_val(&pm),
+                )?;
+            }
+            set(
+                A::CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                (&mode) as *const _ as *const _,
+                std::mem::size_of_val(&mode),
+            )?;
+            set(
+                A::CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                (&mode) as *const _ as *const _,
+                std::mem::size_of_val(&mode),
+            )?;
+            let dummy: u64 = self.workspace_ptr();
+            set(
+                A::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                (&dummy) as *const u64 as *const _,
+                8,
+            )?;
+            set(
+                A::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                (&dummy) as *const u64 as *const _,
+                8,
+            )?;
+            if epi > 0 {
+                set(
+                    A::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                    (&epilogue) as *const _ as *const _,
+                    std::mem::size_of_val(&epilogue),
+                )?;
+                set(
+                    A::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                    (&bias_ty) as *const _ as *const _,
+                    std::mem::size_of_val(&bias_ty),
+                )?;
+                set(
+                    A::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    (&dummy) as *const u64 as *const _,
+                    8,
+                )?;
+            }
+            lt_result::set_matmul_pref_attribute(
+                pref,
+                lt_sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                (&ws) as *const u64 as *const _,
+                8,
+            )
+            .ok()?;
+            // Up to 8 candidates; the first call on the shape times them.
+            let mut hs: Vec<lt_sys::cublasLtMatmulHeuristicResult_t> = vec![std::mem::zeroed(); 8];
+            let mut found: i32 = 0;
+            let st = lt_sys::cublasLtMatmulAlgoGetHeuristic(
+                self.handle,
+                desc,
+                a,
+                b,
+                c,
+                c,
+                pref,
+                8,
+                hs.as_mut_ptr(),
+                &mut found,
+            );
+            let _ = lt_result::destroy_matmul_pref(pref);
+            if st != lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS || found <= 0 {
+                return None;
+            }
+            hs.truncate(found as usize);
+            let candidates: Vec<_> = hs.iter().map(|h| h.algo).collect();
+            Some(LtPlan {
+                desc,
+                a,
+                b,
+                c,
+                algo: candidates[0],
+                tuned: candidates.len() == 1,
+                candidates,
             })
         }
     }
@@ -307,6 +505,13 @@ impl Cuda {
             channel_norm: get("fw_channel_norm")?,
             avg_down3d: get("fw_avg_down3d")?,
             attn_wide: get("fw_attn_wide")?,
+            mx_quant: get("fw_mx_quant")?,
+            mx_quant8: get("fw_mx_quant8")?,
+            dequant_mxfp8: get("fw_dequant_mxfp8")?,
+            dequant_nvfp4: get("fw_dequant_nvfp4")?,
+            nv_prep: get("fw_nv_prep")?,
+            nv_amax: get("fw_nv_amax")?,
+            nv_quant: get("fw_nv_quant")?,
         };
         let stream = ctx.default_stream();
         let blas = CudaBlas::new(stream.clone()).map_err(err)?;
@@ -326,6 +531,22 @@ impl Cuda {
             name,
             ampere: maj >= 8,
             q8_scratch: std::sync::Mutex::new(None),
+            mx_scratch: std::sync::Mutex::new(None),
+            nv_scratch: std::sync::Mutex::new(None),
+            sm_major: maj as u32,
+            no_fp8: std::env::var("LONGLIVE_CUDA_NO_FP8").is_ok_and(|v| v == "1"),
+            lt_nth: std::env::var("LONGLIVE_CUDA_LT_NTH")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            mx_split: std::env::var("LONGLIVE_CUDA_MX_SPLIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2)
+                .max(1),
+            mx_split_min: std::env::var("LONGLIVE_CUDA_MX_SPLIT_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            mx_choice: std::sync::Mutex::new(std::collections::HashMap::new()),
             scalar_conv: std::env::var("LONGLIVE_CUDA_SCALAR_CONV").is_ok_and(|v| v == "1"),
             attn_variant: std::env::var("LONGLIVE_CUDA_ATTN_VARIANT")
                 .ok()
@@ -396,7 +617,14 @@ impl Cuda {
 
     fn kernel_name(&self, f: &CudaFunction) -> &'static str {
         let k = &self.f;
-        let all: [(&CudaFunction, &'static str); 29] = [
+        let all: [(&CudaFunction, &'static str); 36] = [
+            (&k.mx_quant, "mxfp8 quant (act)"),
+            (&k.mx_quant8, "mxfp8 quant (act, ×8)"),
+            (&k.dequant_mxfp8, "dequant mxfp8"),
+            (&k.dequant_nvfp4, "dequant nvfp4"),
+            (&k.nv_prep, "nvfp4 prep"),
+            (&k.nv_amax, "nvfp4 amax (act)"),
+            (&k.nv_quant, "nvfp4 quant (act)"),
             (&k.attention_mma_v[0], "attention (mma v1)"),
             (&k.attention_mma_v[1], "attention (mma v2)"),
             (&k.vsa_fine_mma_v[0], "vsa fine (mma v1)"),
@@ -447,6 +675,556 @@ impl Cuda {
     fn words(&self, bits: &[u32]) -> CuBuf {
         let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
         Backend::upload_table(self, if v.is_empty() { &[0.0][..] } else { &v })
+    }
+}
+
+// ---------------------------------------------------------------- MXFP8 / NVFP4 linears
+impl Cuda {
+    /// Bytes as u16 words (zero padded).
+    fn upload_bytes(&self, bytes: &[u8]) -> CuBuf {
+        let mut words: Vec<u16> = bytes
+            .chunks(2)
+            .map(|c| c[0] as u16 | (c.get(1).map_or(0, |&v| v as u16) << 8))
+            .collect();
+        if words.is_empty() {
+            words.push(0);
+        }
+        CuBuf {
+            s: Arc::new(self.stream.clone_htod(&words).expect("upload")),
+            len: words.len(),
+            f32: false,
+        }
+    }
+
+    fn count_flops(&self, rows: usize, n: usize, k: usize) {
+        if let Some(p) = &self.prof {
+            let mut m = p.lock().unwrap();
+            let e = m.entry("gemm FLOP (total)".into()).or_default();
+            e.0 += 2.0 * rows as f64 * n as f64 * k as f64;
+            e.1 += 1;
+        }
+    }
+
+    /// What a block-scaled GEMM's epilogue left undone: the bias when the
+    /// plan had none, the tanh-GELU when it fell back to bias only.
+    fn finish_epilogue(
+        &self,
+        yp: u64,
+        rows: usize,
+        n: usize,
+        bias: Option<&CuBuf>,
+        act: Act,
+        epi: u8,
+    ) {
+        let gelu = act == Act::GeluTanh && epi != 2;
+        let add_bias = bias.is_some() && epi == 0;
+        if gelu || add_bias {
+            let total = rows * n;
+            self.launch(
+                &self.f.bias_act,
+                Self::elems(total),
+                (256, 1, 1),
+                &[
+                    Arg::P(yp),
+                    Arg::P(if add_bias { self.opt(bias) } else { 0 }),
+                    Arg::L(total as i64),
+                    Arg::I(n as i32),
+                    Arg::I(add_bias as i32),
+                    Arg::I(gelu as i32),
+                ],
+            );
+        }
+    }
+
+    /// MXFP8 activation quantization of `total` bf16 values at `xp` (`k`
+    /// columns per row): `codes` = (E4M3 codes, swizzled E8M0 scales) for the
+    /// FP8 GEMM, else the decoded bf16 copy into `out` (emulation). The
+    /// eight-per-thread kernel needs a 16-byte-aligned `xp`.
+    fn mx_quantize(&self, xp: u64, total: usize, k: usize, codes: Option<(u64, u64)>, out: u64) {
+        let (cp, sp, mode) = match codes {
+            Some((c, s)) => (c, s, 0),
+            None => (0, 0, 1),
+        };
+        let vec = xp.is_multiple_of(16) && total.is_multiple_of(8);
+        let f = if vec {
+            &self.f.mx_quant8
+        } else {
+            &self.f.mx_quant
+        };
+        let threads = if vec { total / 8 } else { total };
+        self.launch(
+            f,
+            Self::elems(threads),
+            (256, 1, 1),
+            &[
+                Arg::P(xp),
+                Arg::L(if vec { total } else { total / 32 } as i64),
+                Arg::I(k as i32),
+                Arg::P(cp),
+                Arg::P(sp),
+                Arg::P(out),
+                Arg::I(mode),
+            ],
+        );
+    }
+
+    /// Time every heuristic candidate of a block-scaled plan once on the real
+    /// operands and keep the fastest; `LONGLIVE_CUDA_LT_NTH=i` picks
+    /// candidate i instead. `dev_ab` = device pointers to alpha / beta for a
+    /// plan in `POINTER_MODE_DEVICE` (FP4). The timing runs overwrite y: the
+    /// caller recomputes it with the chosen candidate.
+    fn tune_lt(
+        &self,
+        lt: &Lt,
+        p: &mut LtPlan,
+        ap: u64,
+        bp: u64,
+        yp: u64,
+        dev_ab: Option<(u64, u64)>,
+    ) {
+        p.tuned = true;
+        if let Some(i) = self.lt_nth {
+            if let Some(a) = p.candidates.get(i) {
+                p.algo = *a;
+            }
+            return;
+        }
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        let (pa, pb): (*const std::ffi::c_void, *const std::ffi::c_void) = match dev_ab {
+            Some((a, b)) => (a as *const _, b as *const _),
+            None => (
+                (&alpha) as *const f32 as *const _,
+                (&beta) as *const f32 as *const _,
+            ),
+        };
+        let ws = lt.workspace_ptr();
+        let mut best: Option<(f64, usize)> = None;
+        for (i, algo) in p.candidates.iter().enumerate() {
+            self.stream.synchronize().expect("sync");
+            let t = std::time::Instant::now();
+            // SAFETY: the same pointers and layouts the caller just ran.
+            let ok = unsafe {
+                lt_result::matmul(
+                    lt.handle,
+                    p.desc,
+                    pa as *const _,
+                    pb as *const _,
+                    ap as *const _,
+                    p.a,
+                    bp as *const _,
+                    p.b,
+                    yp as *const _,
+                    p.c,
+                    yp as *mut _,
+                    p.c,
+                    algo,
+                    ws as *mut _,
+                    LT_WORKSPACE,
+                    self.stream.cu_stream() as *mut _,
+                )
+                .is_ok()
+            };
+            self.stream.synchronize().expect("sync");
+            let dt = t.elapsed().as_secs_f64();
+            if ok && best.is_none_or(|(b, _)| dt < b) {
+                best = Some((dt, i));
+            }
+        }
+        if let Some((_, i)) = best {
+            p.algo = p.candidates[i];
+        }
+    }
+
+    /// Set a block-scaled plan's operand scale pointers (and its bias).
+    ///
+    /// # Safety
+    /// `p` is a live plan; the pointers are device allocations the GEMM may read.
+    unsafe fn set_block_ptrs(p: &LtPlan, asp: u64, bsp: u64, bias: Option<u64>) {
+        use lt_sys::cublasLtMatmulDescAttributes_t as A;
+        let mut attrs = vec![
+            (A::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, asp),
+            (A::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, bsp),
+        ];
+        if let Some(b) = bias {
+            attrs.push((A::CUBLASLT_MATMUL_DESC_BIAS_POINTER, b));
+        }
+        for (attr, v) in attrs {
+            // SAFETY: per the function's contract; `v` outlives the call.
+            unsafe {
+                lt_result::set_matmul_desc_attribute(
+                    p.desc,
+                    attr,
+                    (&v) as *const u64 as *const _,
+                    8,
+                )
+                .expect("lt block-scaled pointer");
+            }
+        }
+    }
+
+    /// NVFP4 W4A4's activation side, and on sm_100+ the FP4 tensor-core GEMM:
+    /// the call's maximum (`fw_nv_amax`), then `fw_nv_quant` to E2M1 codes +
+    /// `VEC16_UE4M3` scales with the tensor scale as a device-side alpha.
+    /// Returns `None` when y is done, else the activations rounded into bf16
+    /// (`Nvfp4::round_rows`) for the emulation GEMM on the expanded weight.
+    fn linear_nvfp4(
+        &self,
+        xp: u64,
+        rows: usize,
+        w: &CuWeight,
+        walpha: f32,
+        wscales: &CuBuf,
+        bias: Option<&CuBuf>,
+        act: Act,
+        yp: u64,
+        y_row: usize,
+    ) -> Option<u64> {
+        let (n, k) = (w.rows, w.cols);
+        let mut nv_scratch = self.nv_scratch.lock().unwrap();
+        let codes_len = (rows * k).div_ceil(2);
+        let sc_len = longlive_core::quant::nvfp4_scale_len(rows, k);
+        if nv_scratch.as_ref().is_none_or(|(_, c, s, a)| {
+            c.len < codes_len.div_ceil(2) || s.len < sc_len.div_ceil(2) || a.len < rows * k
+        }) {
+            *nv_scratch = Some((
+                self.alloc(8),
+                self.alloc(codes_len.div_ceil(2)),
+                self.alloc(sc_len.div_ceil(2)),
+                self.alloc(rows * k),
+            ));
+        }
+        let (state, codes, ascales, xround) = nv_scratch.as_ref().unwrap();
+        let stp = self.ptr(state);
+        self.launch(&self.f.nv_prep, (1, 1, 1), (1, 1, 1), &[Arg::P(stp)]);
+        let total = rows * k;
+        self.launch(
+            &self.f.nv_amax,
+            ((total.div_ceil(256)).clamp(1, 1024) as u32, 1, 1),
+            (256, 1, 1),
+            &[Arg::P(xp), Arg::L(total as i64), Arg::P(stp)],
+        );
+        let blocks = total / 16;
+        let quant = |mode: i32, out: u64| {
+            self.launch(
+                &self.f.nv_quant,
+                Self::elems(blocks),
+                (256, 1, 1),
+                &[
+                    Arg::P(xp),
+                    Arg::L(blocks as i64),
+                    Arg::I(k as i32),
+                    Arg::P(stp),
+                    Arg::F(walpha),
+                    Arg::P(self.ptr(codes)),
+                    Arg::P(self.ptr(ascales)),
+                    Arg::P(out),
+                    Arg::I(mode),
+                ],
+            )
+        };
+        let aligned = (y_row * n).is_multiple_of(8) && n.is_multiple_of(32) && k.is_multiple_of(32);
+        if let (Some(lt), true) = (&self.lt, self.sm_major >= 10 && !self.no_fp8 && aligned) {
+            let epi: u8 = match (bias.is_some(), act) {
+                (false, _) => 0,
+                (true, Act::GeluTanh) => 2,
+                (true, _) => 1,
+            };
+            let mut plans = lt.fp4_plans.lock().unwrap();
+            // A GELU epilogue cuBLASLt declines falls back to bias only + a pass.
+            let epi = if epi == 2
+                && plans
+                    .entry((n, k, rows, 2))
+                    .or_insert_with(|| lt.plan_block(true, n, k, rows, n, 2))
+                    .is_none()
+            {
+                1
+            } else {
+                epi
+            };
+            if let Some(p) = plans
+                .entry((n, k, rows, epi))
+                .or_insert_with(|| lt.plan_block(true, n, k, rows, n, epi))
+                .as_mut()
+            {
+                quant(0, 0);
+                let (ap, bp) = (self.ptr(&w.buf), self.ptr(codes));
+                let (asp, bsp) = (self.ptr(wscales), self.ptr(ascales));
+                let (alpha_p, beta_p) = (stp + 4, stp + 8);
+                let biasp = bias.map(|b| self.ptr(b));
+                let ws = lt.workspace_ptr();
+                // SAFETY: the plan's layouts match these extents; the scale
+                // tensors are VEC16_UE4M3 of the two operands; alpha / beta are
+                // f32 in the state buffer (POINTER_MODE_DEVICE); bias holds n
+                // bf16 values; workspace is LT_WORKSPACE.
+                let run = |p: &LtPlan| unsafe {
+                    Self::set_block_ptrs(p, asp, bsp, biasp);
+                    lt_result::matmul(
+                        lt.handle,
+                        p.desc,
+                        alpha_p as *const _,
+                        beta_p as *const _,
+                        ap as *const _,
+                        p.a,
+                        bp as *const _,
+                        p.b,
+                        yp as *const _,
+                        p.c,
+                        yp as *mut _,
+                        p.c,
+                        &p.algo,
+                        ws as *mut _,
+                        LT_WORKSPACE,
+                        self.stream.cu_stream() as *mut _,
+                    )
+                    .expect("cublasLt fp4 matmul");
+                };
+                self.timed(
+                    || {
+                        format!(
+                            "gemm nvfp4 w4a4{} n={n} k={k}{}",
+                            if epi == 2 { "+gelu" } else { "" },
+                            if rows < 1024 { " (text)" } else { "" }
+                        )
+                    },
+                    || run(p),
+                );
+                self.count_flops(rows, n, k);
+                if !p.tuned {
+                    // The first call on a shape times every candidate, then y
+                    // is recomputed with the winner: the timing runs left their own.
+                    self.tune_lt(lt, p, ap, bp, yp, Some((alpha_p, beta_p)));
+                    run(p);
+                }
+                self.finish_epilogue(yp, rows, n, bias, act, epi);
+                return None;
+            }
+        }
+        quant(1, self.ptr(xround));
+        Some(self.ptr(xround))
+    }
+
+    /// MXFP8 W8A8 on the FP8 tensor cores (sm_100+): the activation rows to
+    /// E4M3 codes + swizzled E8M0 scales, then cuBLASLt with `VEC32_UE8M0`
+    /// block scaling, a large shape possibly as row slices of the weight
+    /// (`mx_choice`). Returns `None` when y is done, else the activations
+    /// rounded through E4M3 / E8M0 into bf16 (exact) for the emulation GEMM.
+    fn linear_mxfp8(
+        &self,
+        xp: u64,
+        x_row: usize,
+        rows: usize,
+        w: &CuWeight,
+        wscales: &CuBuf,
+        bias: Option<&CuBuf>,
+        act: Act,
+        yp: u64,
+        y_row: usize,
+    ) -> Option<u64> {
+        use longlive_core::quant::mx_scale_len;
+        let (n, k) = (w.rows, w.cols);
+        let mut mx_scratch = self.mx_scratch.lock().unwrap();
+        if mx_scratch.as_ref().is_none_or(|(c, s, a)| {
+            c.len < (rows * k).div_ceil(2)
+                || s.len < mx_scale_len(rows, k).div_ceil(2)
+                || a.len < rows * k
+        }) {
+            *mx_scratch = Some((
+                self.alloc((rows * k).div_ceil(2)),
+                self.alloc(mx_scale_len(rows, k).div_ceil(2)),
+                self.alloc(rows * k),
+            ));
+        }
+        let (codes, ascales, xround) = mx_scratch.as_ref().unwrap();
+        let aligned = (y_row * n).is_multiple_of(8)
+            && (x_row * k).is_multiple_of(8)
+            && n.is_multiple_of(8)
+            && k.is_multiple_of(32);
+        let lt = match &self.lt {
+            Some(lt) if self.sm_major >= 10 && !self.no_fp8 && aligned => lt,
+            _ => {
+                self.mx_quantize(xp, rows * k, k, None, self.ptr(xround));
+                return Some(self.ptr(xround));
+            }
+        };
+        let epi: u8 = match (bias.is_some(), act) {
+            (false, _) => 0,
+            (true, Act::GeluTanh) => 2,
+            (true, _) => 1,
+        };
+        let mut plans = lt.mx_plans.lock().unwrap();
+        // Row slices of the weight when the shape is one cuBLASLt runs badly
+        // whole. `LONGLIVE_CUDA_MX_SPLIT_MIN=n` forces the rule; by default
+        // each large shape times whole against split once, on its first
+        // call, and keeps the faster (`mx_choice`).
+        let splittable = n.is_multiple_of(128 * self.mx_split) && n >= 16384 && rows >= 1024;
+        let key = (n, k, rows);
+        let parts = match self.mx_split_min {
+            Some(min) if n >= min && n.is_multiple_of(128 * self.mx_split) => self.mx_split,
+            Some(_) => 1,
+            None => self
+                .mx_choice
+                .lock()
+                .unwrap()
+                .get(&key)
+                .copied()
+                .unwrap_or(1),
+        };
+        let np = n / parts;
+        let epi = if epi == 2
+            && plans
+                .entry((np, k, rows, n, 2))
+                .or_insert_with(|| lt.plan_block(false, np, k, rows, n, 2))
+                .is_none()
+        {
+            1
+        } else {
+            epi
+        };
+        if plans
+            .entry((np, k, rows, n, epi))
+            .or_insert_with(|| lt.plan_block(false, np, k, rows, n, epi))
+            .is_none()
+        {
+            drop(plans);
+            self.mx_quantize(xp, rows * k, k, None, self.ptr(xround));
+            return Some(self.ptr(xround));
+        }
+        self.mx_quantize(
+            xp,
+            rows * k,
+            k,
+            Some((self.ptr(codes), self.ptr(ascales))),
+            0,
+        );
+        let (ap0, bp) = (self.ptr(&w.buf), self.ptr(codes));
+        let (asp0, bsp) = (self.ptr(wscales), self.ptr(ascales));
+        let biasp0 = bias.map(|b| self.ptr(b));
+        let ws = lt.workspace_ptr();
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        // Part i of `parts`: weight rows [i·np, (i+1)·np) (codes contiguous,
+        // scales whole 128-row tiles), output columns i·np.. of the n-wide y.
+        let slice = |i: usize, np: usize| {
+            (
+                ap0 + (i * np * k) as u64,
+                asp0 + (i * mx_scale_len(np, k)) as u64,
+                yp + (i * np * 2) as u64,
+                biasp0.map(|b| b + (i * np * 2) as u64),
+            )
+        };
+        // SAFETY (the closure): the plan's layouts match these extents; the
+        // scale tensors are VEC32_UE8M0 of the two operands; bias holds n bf16
+        // values; workspace is LT_WORKSPACE.
+        let run = |p: &LtPlan, parts: usize| unsafe {
+            let np = n / parts;
+            for i in 0..parts {
+                let (ap, asp, dp, bias_p) = slice(i, np);
+                Self::set_block_ptrs(p, asp, bsp, bias_p);
+                lt_result::matmul(
+                    lt.handle,
+                    p.desc,
+                    (&alpha) as *const f32 as *const _,
+                    (&beta) as *const f32 as *const _,
+                    ap as *const _,
+                    p.a,
+                    bp as *const _,
+                    p.b,
+                    dp as *const _,
+                    p.c,
+                    dp as *mut _,
+                    p.c,
+                    &p.algo,
+                    ws as *mut _,
+                    LT_WORKSPACE,
+                    self.stream.cu_stream() as *mut _,
+                )
+                .expect("cublasLt fp8 matmul");
+            }
+        };
+        // Tune a plan's candidates on part 0 of its own slicing.
+        let tune = |p: &mut LtPlan, parts: usize| {
+            let (ap, asp, dp, bias_p) = slice(0, n / parts);
+            // SAFETY: the pointers of part 0, as `run` uses them.
+            unsafe { Self::set_block_ptrs(p, asp, bsp, bias_p) };
+            self.tune_lt(lt, p, ap, bp, dp, None);
+        };
+        {
+            let p = plans
+                .get_mut(&(np, k, rows, n, epi))
+                .and_then(|p| p.as_mut())
+                .expect("plan checked above");
+            self.timed(
+                || {
+                    format!(
+                        "gemm mxfp8{} n={n} k={k}{}{}",
+                        if epi == 2 { "+gelu" } else { "" },
+                        if parts > 1 {
+                            format!(" (×{parts})")
+                        } else {
+                            String::new()
+                        },
+                        if rows < 1024 { " (text)" } else { "" }
+                    )
+                },
+                || run(p, parts),
+            );
+            self.count_flops(rows, n, k);
+            if !p.tuned {
+                tune(p, parts);
+            }
+        }
+        if self.mx_split_min.is_none()
+            && splittable
+            && !self.mx_choice.lock().unwrap().contains_key(&key)
+        {
+            // First call on this shape: the split plan, tuned, against the whole one.
+            let sp = self.mx_split;
+            let sk = (n / sp, k, rows, n, epi);
+            if let Some(p) = plans
+                .entry(sk)
+                .or_insert_with(|| lt.plan_block(false, n / sp, k, rows, n, epi))
+                .as_mut()
+                && !p.tuned
+            {
+                tune(p, sp);
+            }
+            let mut choice = 1;
+            if let (Some(Some(whole)), Some(Some(split))) =
+                (plans.get(&(n, k, rows, n, epi)), plans.get(&sk))
+            {
+                let time = |p: &LtPlan, parts: usize| {
+                    self.stream.synchronize().expect("sync");
+                    let t = std::time::Instant::now();
+                    run(p, parts);
+                    self.stream.synchronize().expect("sync");
+                    t.elapsed().as_secs_f64()
+                };
+                let (tw, ts) = (time(whole, 1), time(split, sp));
+                // Only a clear win: h3-rs saw a shape that measured the same
+                // either way split in one run and not in another.
+                if ts < tw * 0.9 {
+                    choice = sp;
+                }
+                if self.prof.is_some() {
+                    eprintln!(
+                        "mxfp8 n={n} k={k} rows={rows}: whole {:.2} ms, ×{sp} {:.2} ms → {}",
+                        tw * 1e3,
+                        ts * 1e3,
+                        if choice > 1 {
+                            format!("×{sp}")
+                        } else {
+                            "whole".into()
+                        },
+                    );
+                }
+            }
+            self.mx_choice.lock().unwrap().insert(key, choice);
+            // y must come from the chosen plan: the timing runs left the split's output.
+            if let Some(Some(p)) = plans.get(&(n / choice, k, rows, n, epi)) {
+                run(p, choice);
+            }
+        }
+        self.finish_epilogue(yp, rows, n, bias, act, epi);
+        None
     }
 }
 
@@ -667,6 +1445,51 @@ impl Backend for Cuda {
         }
     }
 
+    /// MXFP8 stays 8-bit on the device: E4M3 codes and swizzled E8M0 scales,
+    /// the FP8 GEMM's operand on sm_100+, expanded per GEMM elsewhere.
+    fn weight_mxfp8(&self, q: &longlive_core::quant::Mxfp8) -> CuWeight {
+        CuWeight {
+            buf: self.upload_bytes(&q.codes),
+            rows: q.rows,
+            cols: q.cols,
+            quant: Some((Quant::Mxfp8, self.upload_bytes(&q.scales), 32)),
+        }
+    }
+
+    /// NVFP4 stays 4-bit on the device (codes + E4M3 scales). W4A4 weights go
+    /// up in cuBLASLt's FP4 layout (the expansion reads it too); W4A16 ones
+    /// as given.
+    fn weight_nvfp4(&self, q: &longlive_core::quant::Nvfp4) -> CuWeight {
+        let (codes, scales, first_high) = if q.act4 {
+            let (packed, scales) = q.cublas_layout();
+            (
+                self.upload_bytes(&packed),
+                self.upload_bytes(&scales),
+                false,
+            )
+        } else {
+            (
+                self.upload_bytes(&q.packed),
+                self.upload_bytes(&q.scales),
+                q.first_high,
+            )
+        };
+        CuWeight {
+            buf: codes,
+            rows: q.rows,
+            cols: q.cols,
+            quant: Some((
+                Quant::Nvfp4 {
+                    alpha: q.alpha,
+                    first_high,
+                    act4: q.act4,
+                },
+                scales,
+                16,
+            )),
+        }
+    }
+
     fn sync(&self) {
         self.stream.synchronize().expect("sync");
     }
@@ -695,6 +1518,32 @@ impl Backend for Cuda {
     ) {
         let (n, k) = (w.rows, w.cols);
         assert!((x_row + rows) * k <= x.len && (y_row + rows) * n <= y.len);
+        if rows == 0 {
+            return;
+        }
+        let yp = self.ptr(y) + (y_row * n * 2) as u64;
+        let mut xp = self.ptr(x) + (x_row * k * 2) as u64;
+        // MXFP8 W8A8 / NVFP4 W4A4: the block-scaled GEMM on sm_100+ (done
+        // here), else the activations rounded into bf16 for the GEMM below.
+        match &w.quant {
+            Some((Quant::Mxfp8, wscales, _)) => {
+                match self.linear_mxfp8(xp, x_row, rows, w, wscales, bias, act, yp, y_row) {
+                    None => return,
+                    Some(p) => xp = p,
+                }
+            }
+            Some((
+                Quant::Nvfp4 {
+                    alpha, act4: true, ..
+                },
+                wscales,
+                _,
+            )) => match self.linear_nvfp4(xp, rows, w, *alpha, wscales, bias, act, yp, y_row) {
+                None => return,
+                Some(p) => xp = p,
+            },
+            _ => {}
+        }
         let mut scratch = self.q8_scratch.lock().unwrap();
         let wp = match &w.quant {
             None => self.ptr(&w.buf),
@@ -703,27 +1552,60 @@ impl Backend for Cuda {
                     *scratch = Some(self.alloc(n * k));
                 }
                 let dst = scratch.as_ref().unwrap();
-                self.launch(
-                    match kind {
-                        Quant::Q8 => &self.f.dequant_q8,
-                        Quant::Q4 => &self.f.dequant_q4,
-                    },
-                    Self::elems(n * k),
-                    (256, 1, 1),
-                    &[
-                        Arg::P(self.ptr(dst)),
-                        Arg::P(self.ptr(&w.buf)),
-                        Arg::P(self.ptr(scales)),
-                        Arg::L((n * k) as i64),
-                        Arg::I(*group as i32),
-                    ],
-                );
-                self.ptr(dst)
+                let (dp, cp, sp) = (self.ptr(dst), self.ptr(&w.buf), self.ptr(scales));
+                match kind {
+                    Quant::Q8 | Quant::Q4 => self.launch(
+                        if *kind == Quant::Q8 {
+                            &self.f.dequant_q8
+                        } else {
+                            &self.f.dequant_q4
+                        },
+                        Self::elems(n * k),
+                        (256, 1, 1),
+                        &[
+                            Arg::P(dp),
+                            Arg::P(cp),
+                            Arg::P(sp),
+                            Arg::L((n * k) as i64),
+                            Arg::I(*group as i32),
+                        ],
+                    ),
+                    Quant::Mxfp8 => self.launch(
+                        &self.f.dequant_mxfp8,
+                        Self::elems(n * k),
+                        (256, 1, 1),
+                        &[
+                            Arg::P(dp),
+                            Arg::P(cp),
+                            Arg::P(sp),
+                            Arg::L((n * k) as i64),
+                            Arg::I(k as i32),
+                        ],
+                    ),
+                    Quant::Nvfp4 {
+                        alpha,
+                        first_high,
+                        act4,
+                    } => self.launch(
+                        &self.f.dequant_nvfp4,
+                        Self::elems(n * k),
+                        (256, 1, 1),
+                        &[
+                            Arg::P(dp),
+                            Arg::P(cp),
+                            Arg::P(sp),
+                            Arg::L((n * k) as i64),
+                            Arg::I(k as i32),
+                            Arg::F(*alpha),
+                            Arg::I(*first_high as i32),
+                            Arg::I(*act4 as i32),
+                        ],
+                    ),
+                }
+                dp
             }
         };
         let (alpha, beta) = (1.0f32, 0.0f32);
-        let yp = self.ptr(y) + (y_row * n * 2) as u64;
-        let xp = self.ptr(x) + (x_row * k * 2) as u64;
         // cuBLASLt with the bias (+ GELU) in the epilogue: no second pass.
         if let (Some(lt), Some(b)) = (&self.lt, bias) {
             let epi = (act == Act::GeluTanh) as u8;
@@ -1621,7 +2503,7 @@ mod tests {
     /// point `LD_LIBRARY_PATH` at it. Skipped when NVRTC cannot be loaded.
     #[test]
     fn kernels_compile_for_ampere_ada_and_blackwell() {
-        for arch in ["compute_80", "compute_89", "compute_120"] {
+        for arch in ["compute_80", "compute_89", "compute_100", "compute_120"] {
             match std::panic::catch_unwind(|| super::compile_kernels(arch)) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => panic!("{arch}: {e}"),

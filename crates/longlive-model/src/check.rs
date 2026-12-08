@@ -201,6 +201,10 @@ pub fn run_all<B: Backend>(be: &B, tol: f32) -> Vec<CheckResult> {
             ffn_only: false,
         },
     );
+    blockfp_linears(&mut p);
+    blockfp_model(&mut p, WeightQuant::Mxfp8);
+    blockfp_model(&mut p, WeightQuant::Nvfp4 { act4: false });
+    blockfp_model(&mut p, WeightQuant::Nvfp4 { act4: true });
     p.out
 }
 
@@ -222,6 +226,7 @@ pub fn ops_deferred<B: Backend>(be: &B, tol: f32) -> Deferred<B> {
     vsa_real(&mut p, &mut rng);
     pack(&mut p, &mut rng);
     unpack(&mut p, &mut rng);
+    blockfp_linears(&mut p);
     Deferred {
         done: p.out,
         pending: p.pending,
@@ -1811,6 +1816,229 @@ fn memory_chain<B: Backend>(
         cl,
     );
 }
+
+// ---------------------------------------------------------------- MXFP8 / NVFP4
+
+/// The block-scaled linears against the CPU reference, which dequantizes the
+/// weight and rounds the activations with the oracles (`Mxfp8::round_rows`,
+/// `Nvfp4::round_rows`): MXFP8 W8A8, NVFP4 W4A16 in both nibble orders and
+/// W4A4, odd M and row offsets, bias and tanh-GELU. A backend runs the
+/// block-scaled tensor cores or emulates; both must match. Its own RNG, so
+/// the cases above keep their inputs.
+fn blockfp_linears<B: Backend>(p: &mut Pair<'_, B>) {
+    use longlive_core::quant::{Mxfp8, Nvfp4};
+    let (be, cpu) = (p.be, &Cpu);
+    let mut rng = Rng::new(77);
+    let case = |p: &mut Pair<'_, B>,
+                name: String,
+                x: &[f32],
+                (x_row, m, n): (usize, usize, usize),
+                gw: &B::Weight,
+                cw: &<Cpu as Backend>::Weight,
+                b: Option<&[f32]>,
+                act: Act| {
+        let gx = be.upload(x);
+        let gb = b.map(|b| be.upload(b));
+        let gy = be.alloc((m + 2) * n);
+        be.linear(&gx, x_row, m, gw, gb.as_ref(), act, &gy, 2);
+        let cx = cpu.upload(x);
+        let cb = b.map(|b| cpu.upload(b));
+        let cy = cpu.alloc((m + 2) * n);
+        cpu.linear(&cx, x_row, m, cw, cb.as_ref(), act, &cy, 2);
+        p.record(name, p.dl(gy), cpu.download(&cy));
+    };
+    for &(m, k, n, act) in &[
+        (1, 32, 16, Act::None),
+        (37, 96, 33, Act::GeluTanh),
+        (130, 64, 200, Act::None),
+        (300, 256, 96, Act::GeluTanh),
+        (1100, 1536, 200, Act::None),
+    ] {
+        let x = rng.normal((m + 3) * k);
+        let w = rng.uniform(n * k, 0.2);
+        let b = rng.normal(n);
+        let mx = Mxfp8::quantize(&w, n, k);
+        case(
+            p,
+            format!("linear mxfp8 {m}x{k}x{n} {act:?}"),
+            &x,
+            (3, m, n),
+            &be.weight_mxfp8(&mx),
+            &cpu.weight_mxfp8(&mx),
+            Some(&b),
+            act,
+        );
+        case(
+            p,
+            format!("linear mxfp8 no-bias {m}x{k}x{n}"),
+            &x,
+            (0, m, n),
+            &be.weight_mxfp8(&mx),
+            &cpu.weight_mxfp8(&mx),
+            None,
+            Act::None,
+        );
+        let nv = Nvfp4::quantize(&w, n, k, false);
+        case(
+            p,
+            format!("linear nvfp4 w4a16 {m}x{k}x{n} {act:?}"),
+            &x,
+            (3, m, n),
+            &be.weight_nvfp4(&nv),
+            &cpu.weight_nvfp4(&nv),
+            Some(&b),
+            act,
+        );
+        // The same matrix in ComfyUI's nibble order (first code high).
+        let nvh = Nvfp4 {
+            packed: nv.packed.iter().map(|b| b.rotate_left(4)).collect(),
+            first_high: true,
+            ..nv.clone()
+        };
+        case(
+            p,
+            format!("linear nvfp4 w4a16 first-high {m}x{k}x{n}"),
+            &x,
+            (3, m, n),
+            &be.weight_nvfp4(&nvh),
+            &cpu.weight_nvfp4(&nvh),
+            None,
+            Act::None,
+        );
+        // W4A4: the activations through NVFP4 too (FP4 tensor cores on
+        // sm_100+, emulated elsewhere).
+        let nva = Nvfp4 { act4: true, ..nv };
+        case(
+            p,
+            format!("linear nvfp4 w4a4 {m}x{k}x{n} {act:?}"),
+            &x,
+            (3, m, n),
+            &be.weight_nvfp4(&nva),
+            &cpu.weight_nvfp4(&nva),
+            Some(&b),
+            act,
+        );
+        let nvha = Nvfp4 { act4: true, ..nvh };
+        case(
+            p,
+            format!("linear nvfp4 w4a4 first-high no-bias {m}x{k}x{n}"),
+            &x,
+            (1, m, n),
+            &be.weight_nvfp4(&nvha),
+            &cpu.weight_nvfp4(&nvha),
+            None,
+            Act::None,
+        );
+    }
+    // A shape the CUDA backend's per-shape split decision applies to (n ≥
+    // 16384, n % 256 == 0, rows ≥ 1024): its first call times the whole and
+    // split plans and must return the chosen plan's output, and a second
+    // call must agree with it exactly (h3-rs once returned a timing run's y).
+    {
+        let (m, k, n) = (1024, 32, 16384);
+        let x = rng.normal(m * k);
+        let w = rng.uniform(n * k, 0.2);
+        let b = rng.normal(n);
+        let mx = Mxfp8::quantize(&w, n, k);
+        let gw = be.weight_mxfp8(&mx);
+        let (gx, gb) = (be.upload(&x), be.upload(&b));
+        let run = || {
+            let gy = be.alloc(m * n);
+            be.linear(&gx, 0, m, &gw, Some(&gb), Act::None, &gy, 0);
+            gy
+        };
+        let (first, second) = (run(), run());
+        let cy = cpu.alloc(m * n);
+        let (cx, cb) = (cpu.upload(&x), cpu.upload(&b));
+        cpu.linear(
+            &cx,
+            0,
+            m,
+            &cpu.weight_mxfp8(&mx),
+            Some(&cb),
+            Act::None,
+            &cy,
+            0,
+        );
+        let want = cpu.download(&cy);
+        if p.defer {
+            p.record(
+                format!("linear mxfp8 {m}x{k}x{n} first call (split-decided)"),
+                p.dl(first),
+                want,
+            );
+        } else {
+            let (f, s) = (be.download(&first), be.download(&second));
+            let same = f.iter().zip(&s).all(|(a, b)| a.to_bits() == b.to_bits());
+            p.record_now(
+                format!("linear mxfp8 {m}x{k}x{n} first call (split-decided)"),
+                f,
+                want,
+            );
+            p.out.push(CheckResult {
+                name: format!("linear mxfp8 {m}x{k}x{n} second call == first"),
+                rel_err: if same { 0.0 } else { f32::INFINITY },
+                ok: same,
+            });
+        }
+    }
+}
+
+/// The tiny DiT with every block linear in a block-scaled format (FFN 96 so
+/// every linear tiles 32): three DMD steps against the CPU on the same
+/// quantized weights.
+fn blockfp_model<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = WanConfig {
+        ffn_dim: 96,
+        ..WanConfig::tiny_vsa()
+    };
+    let src = Synthetic { seed: 21 };
+    let g = Geometry {
+        width: 64,
+        height: 32,
+        frames: 9,
+    };
+    let embeds = Rng::new(22).normal(cfg.text_len * cfg.text_dim);
+    let opt = Options {
+        geometry: g,
+        seed: 23,
+        ffn_chunk: usize::MAX,
+        tae_chunk: 2,
+        attention: Some(crate::dit::Attention::Dense),
+    };
+    let gp = Pipeline {
+        dit: WanDit::load_with(be, cfg.clone(), &src, quant).unwrap(),
+        tae: TaeHv::load(be, TaeConfig::tiny(), &src).unwrap(),
+        schedule: DmdSchedule::fastwan_1_3b(),
+    };
+    let cp = Pipeline {
+        dit: WanDit::load_with(cpu, cfg.clone(), &src, quant).unwrap(),
+        tae: TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap(),
+        schedule: DmdSchedule::fastwan_1_3b(),
+    };
+    let (mut t1, mut t2) = (Timings::default(), Timings::default());
+    let gl = gp.denoise(be, &embeds, &opt, &mut t1).unwrap();
+    let cl = cp.denoise(cpu, &embeds, &opt, &mut t2).unwrap();
+    // The linears above match the CPU bit for bit on equal inputs; here the
+    // activations reach each call with the backend's own rounding, and a
+    // value that lands on the other side of an E4M3 / E2M1 boundary moves by
+    // a whole code (E2M1 steps are up to a third of the value) and compounds
+    // over three steps: lavapipe sits at 1.2e-3 (MXFP8) and 1.1e-2 (W4A4).
+    // The tolerance allows those flips, not a wrong kernel.
+    let flips = match quant {
+        WeightQuant::Mxfp8 => 5e-3,
+        WeightQuant::Nvfp4 { act4: true } => 3e-2,
+        _ => 0.0,
+    };
+    p.out.push(result(
+        format!("tiny DiT, 3 DMD steps, {quant} (latent)"),
+        &gl,
+        &cl,
+        p.tol.max(flips),
+    ));
+}
+// ---------------------------------------------------------------- end MXFP8 / NVFP4
 
 /// The tiny ×2 upscaler on two noise frames (raw network output, before the
 /// host-side shuffle), both backends.

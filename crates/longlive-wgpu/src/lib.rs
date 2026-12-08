@@ -57,6 +57,28 @@ const CONV3D: &str = include_str!("shaders/conv3d.wgsl");
 const CHANNEL_NORM: &str = include_str!("shaders/channel_norm.wgsl");
 const AVG_DOWN3D: &str = include_str!("shaders/avg_down3d.wgsl");
 const ATTN_WIDE: &str = include_str!("shaders/attn_wide.wgsl");
+// ---- MXFP8 / NVFP4 (block-scaled linears) ----
+const MX_ACT: &str = include_str!("shaders/mx_act.wgsl");
+const NV_AMAX: &str = include_str!("shaders/nv_amax.wgsl");
+const NV_ACT: &str = include_str!("shaders/nv_act.wgsl");
+/// Decoders the MXFP8 / NVFP4 GEMMs' `load_w` calls, powers of two by bitcast.
+const BLOCKFP_DECODE: &str = "
+fn e4m3_val(b: u32) -> f32 {
+    let e = (b >> 3u) & 15u;
+    let m = b & 7u;
+    var v = f32(m) * (1.0 / 512.0);
+    if (e != 0u) { v = bitcast<f32>(((e + 120u) << 23u) | (m << 20u)); }
+    if ((b & 0x80u) != 0u) { v = -v; }
+    return v;
+}
+fn e2m1_val(c: u32) -> f32 {
+    let m = c & 7u;
+    var v = f32(m) * 0.5;
+    if (m >= 2u) { v = bitcast<f32>((((m >> 1u) + 126u) << 23u) | ((m & 1u) << 22u)); }
+    if ((c & 8u) != 0u) { v = -v; }
+    return v;
+}
+";
 /// Shared memory the flash kernel declares (Q|K panel, S tile, row state).
 const FLASH_SHARED: u32 = 2048 * 4 + 4160 * 4 + 5 * 64 * 4;
 
@@ -277,8 +299,20 @@ pub struct GWeight {
     f16: bool,
     /// Weight-only quantized: `buf` holds the codes, this buffer the
     /// per-group scales (Q8) or interleaved scale / zero pairs (Q4), then the
-    /// group size.
+    /// group size (for NVFP4 the tensor scale's f32 bits).
     quant: Option<(Quant, GBuf, usize)>,
+    /// What the GEMM does to the activations first (MXFP8 W8A8, NVFP4 W4A4).
+    act: ActRound,
+}
+
+/// The activation side of a block-scaled format: rounded through
+/// `mx_act.wgsl` / `nv_amax.wgsl` + `nv_act.wgsl` into a scratch copy before
+/// the GEMM (the oracles are `Mxfp8::round_rows` / `Nvfp4::round_rows`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActRound {
+    None,
+    Mx,
+    Nv,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -287,6 +321,12 @@ enum Quant {
     Q8,
     /// [`longlive_core::quant::Q4`]: 8 codes per word.
     Q4,
+    /// [`longlive_core::quant::Mxfp8`]: E4M3 codes 4 per word, the E8M0
+    /// scales row-major 4 per word.
+    Mx,
+    /// [`longlive_core::quant::Nvfp4`]: E2M1 codes 8 per word (even column
+    /// low), the E4M3 scales row-major 4 per word, the tensor scale in `p._p`.
+    Nv,
 }
 
 struct Pending {
@@ -617,6 +657,91 @@ impl Wgpu {
                 "let c = f32((w[i >> 3u] >> ((i & 7u) * 4u)) & 15u); \
                  let g = wsz[i / p._p]; return (c - g.y) * g.x;",
             )
+    }
+
+    /// The MXFP8 GEMM: E4M3 codes 4 per word, one E8M0 byte per 32 columns
+    /// (row-major, 4 per word at binding 5), `code · 2^(byte − 127)`.
+    fn mx_src(src: &str) -> String {
+        src.replace("{W_TYPE}", "u32")
+            .replace(
+                "fn load_w(",
+                &format!(
+                    "@group(0) @binding(5) var<storage, read> wsc: array<u32>;\n{BLOCKFP_DECODE}\nfn load_w("
+                ),
+            )
+            .replace(
+                "{W_LOAD}",
+                "let c = (w[i >> 2u] >> ((i & 3u) * 8u)) & 255u; let g = i >> 5u; \
+                 let s = (wsc[g >> 2u] >> ((g & 3u) * 8u)) & 255u; \
+                 return e4m3_val(c) * select(bitcast<f32>(s << 23u), bitcast<f32>(0x400000u), s == 0u);",
+            )
+    }
+
+    /// The NVFP4 GEMM: E2M1 codes 8 per word, one E4M3 byte per 16 columns
+    /// (row-major, 4 per word at binding 5), `(e2m1 · e4m3) · alpha` with the
+    /// tensor scale's bits in `p._p` (the CPU's operation order).
+    fn nv_src(src: &str) -> String {
+        src.replace("{W_TYPE}", "u32")
+            .replace(
+                "fn load_w(",
+                &format!(
+                    "@group(0) @binding(5) var<storage, read> wsc: array<u32>;\n{BLOCKFP_DECODE}\nfn load_w("
+                ),
+            )
+            .replace(
+                "{W_LOAD}",
+                "let c = (w[i >> 3u] >> ((i & 7u) * 4u)) & 15u; let g = i >> 4u; \
+                 let s = (wsc[g >> 2u] >> ((g & 3u) * 8u)) & 255u; \
+                 return e2m1_val(c) * e4m3_val(s) * bitcast<f32>(p._p);",
+            )
+    }
+
+    /// Bytes packed 4 per little-endian word (zero padded).
+    fn upload_bytes(&self, bytes: &[u8]) -> GBuf {
+        let words: Vec<u32> = bytes
+            .chunks(4)
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .fold(0u32, |a, (j, &v)| a | (u32::from(v) << (8 * j)))
+            })
+            .collect();
+        self.upload_u32(&words)
+    }
+
+    /// MXFP8 W8A8's activation side into `out` (`[rows, k]`): every 32-column
+    /// block of `x[x_row..]` rounded as `Mxfp8::round_rows` does.
+    fn mx_round(&self, x: &GBuf, x_row: usize, rows: usize, k: usize, out: &GBuf) {
+        let blocks = rows * k / 32;
+        let pipe = self.pipeline("mx_act", || MX_ACT.to_string());
+        let p = [blocks as u32, (x_row * k) as u32, 0, 0];
+        self.dispatch(&pipe, &p, &[x, out], Self::grid(blocks.div_ceil(256)));
+    }
+
+    /// NVFP4 W4A4's activation side into `out`: the call's maximum (a tree
+    /// of `nv_amax` passes, no atomics), then `nv_act` per 16-column block,
+    /// as `Nvfp4::round_rows` does.
+    fn nv_round(&self, x: &GBuf, x_row: usize, rows: usize, k: usize, out: &GBuf) {
+        const CHUNK: usize = 4096;
+        let amax_pipe = self.pipeline("nv_amax", || NV_AMAX.to_string());
+        let n = rows * k;
+        let groups = n.div_ceil(CHUNK);
+        let mut cur = self.alloc(groups);
+        let p = [n as u32, (x_row * k) as u32, CHUNK as u32, 1, 0, 0, 0, 0];
+        self.dispatch(&amax_pipe, &p, &[x, &cur], Self::grid(groups));
+        let mut len = groups;
+        while len > 1 {
+            let groups = len.div_ceil(CHUNK);
+            let next = self.alloc(groups);
+            let p = [len as u32, 0, CHUNK as u32, 0, 0, 0, 0, 0];
+            self.dispatch(&amax_pipe, &p, &[&cur, &next], Self::grid(groups));
+            cur = next;
+            len = groups;
+        }
+        let blocks = n / 16;
+        let pipe = self.pipeline("nv_act", || NV_ACT.to_string());
+        let p = [blocks as u32, (x_row * k) as u32, 0, 0];
+        self.dispatch(&pipe, &p, &[x, &cur, out], Self::grid(blocks.div_ceil(256)));
     }
 
     /// Record one dispatch. `params` is the uniform block as 32-bit words.
@@ -1168,6 +1293,7 @@ impl Backend for Wgpu {
                 cols,
                 f16: true,
                 quant: None,
+                act: ActRound::None,
             }
         } else {
             GWeight {
@@ -1176,6 +1302,7 @@ impl Backend for Wgpu {
                 cols,
                 f16: false,
                 quant: None,
+                act: ActRound::None,
             }
         }
     }
@@ -1195,6 +1322,7 @@ impl Backend for Wgpu {
             cols: q.cols,
             f16: false,
             quant: Some((Quant::Q8, self.upload(&q.scales), q.group)),
+            act: ActRound::None,
         }
     }
 
@@ -1217,6 +1345,45 @@ impl Backend for Wgpu {
             cols: q.cols,
             f16: false,
             quant: Some((Quant::Q4, self.upload(&sz), q.group)),
+            act: ActRound::None,
+        }
+    }
+
+    fn weight_mxfp8(&self, q: &longlive_core::quant::Mxfp8) -> GWeight {
+        GWeight {
+            buf: self.upload_bytes(&q.codes),
+            rows: q.rows,
+            cols: q.cols,
+            f16: false,
+            quant: Some((Quant::Mx, self.upload_bytes(&q.scales_row_major()), 0)),
+            act: ActRound::Mx,
+        }
+    }
+
+    fn weight_nvfp4(&self, q: &longlive_core::quant::Nvfp4) -> GWeight {
+        // The GEMM reads the even column from the low nibble.
+        let swapped;
+        let codes = if q.first_high {
+            swapped = q
+                .packed
+                .iter()
+                .map(|b| b.rotate_left(4))
+                .collect::<Vec<u8>>();
+            &swapped
+        } else {
+            &q.packed
+        };
+        GWeight {
+            buf: self.upload_bytes(codes),
+            rows: q.rows,
+            cols: q.cols,
+            f16: false,
+            quant: Some((
+                Quant::Nv,
+                self.upload_bytes(&q.scales),
+                q.alpha.to_bits() as usize,
+            )),
+            act: if q.act4 { ActRound::Nv } else { ActRound::None },
         }
     }
 
@@ -1240,6 +1407,22 @@ impl Backend for Wgpu {
         y: &GBuf,
         y_row: usize,
     ) {
+        // MXFP8 W8A8 / NVFP4 W4A4: the activations rounded into a scratch
+        // copy first, then the GEMM decodes the weight codes in `load_w`.
+        let xq;
+        let (x, x_row) = match w.act {
+            ActRound::None => (x, x_row),
+            ActRound::Mx => {
+                xq = self.alloc(rows * w.cols);
+                self.mx_round(x, x_row, rows, w.cols, &xq);
+                (&xq, 0)
+            }
+            ActRound::Nv => {
+                xq = self.alloc(rows * w.cols);
+                self.nv_round(x, x_row, rows, w.cols, &xq);
+                (&xq, 0)
+            }
+        };
         let f16 = w.f16;
         if self.prof.is_some() {
             *self.tag.lock().unwrap() = Some(format!(
@@ -1277,6 +1460,8 @@ impl Backend for Wgpu {
             match kind {
                 Quant::Q8 => self.pipeline(&format!("{name}_q8"), || Self::q8_src(src)),
                 Quant::Q4 => self.pipeline(&format!("{name}_q4"), || Self::q4_src(src)),
+                Quant::Mx => self.pipeline(&format!("{name}_mx8"), || Self::mx_src(src)),
+                Quant::Nv => self.pipeline(&format!("{name}_nv4"), || Self::nv_src(src)),
             }
         } else if half && variant == 4 {
             self.pipeline("linear4h", || LINEAR4H.to_string())

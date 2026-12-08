@@ -218,7 +218,8 @@ pub struct LongArgs {
     pub out: PathBuf,
     #[arg(long)]
     pub ffn_chunk: Option<usize>,
-    /// DiT block weights: native | int8 | int4[-hqq][-gN][-ffn].
+    /// DiT block weights: native | int8 | int4[-hqq][-gN][-ffn] | mxfp8 (W8A8)
+    /// | nvfp4 (W4A4) | nvfp4-a16, the block-scaled ones made at load.
     #[arg(long, default_value = "native")]
     pub weights: WeightQuant,
     /// Real-ESRGAN compact model: upscale each block as it decodes.

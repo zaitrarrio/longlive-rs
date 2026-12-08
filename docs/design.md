@@ -306,6 +306,61 @@ dequantizes into the bf16 scratch). int4-hqq-g64-ffn is 1.18 GB; measured in
 Next for the browser: a wasm build that reads this file, and a text-encoder
 plan (UMT5-XXL is 11 GB).
 
+### Block-scaled formats: MXFP8 W8A8, NVFP4 W4A4 (h3-rs's)
+
+`--weights mxfp8 | nvfp4 | nvfp4-a16` quantize the block linears at load,
+the 8-bit and 4-bit formats NVIDIA's LongLive release runs in. The format
+code is h3-rs's (`quant/blockfp.rs`), with its semantics and tests:
+
+- MXFP8: E4M3 codes, one E8M0 scale per 32 input columns, stored in
+  cuBLASLt's `VEC32_UE8M0` swizzle (`mx_scale_offset`: 128-row × 4-group
+  tiles). W8A8: every GEMM call rounds its activations the same way, per
+  row and 32-column block (`Mxfp8::round_rows`: bf16 first, the device's
+  storage, then the block's E8M0 and E4M3 codes, decoded again).
+- NVFP4: E2M1 codes two per byte, one E4M3 scale per 16 columns, one f32
+  tensor scale `alpha`. Made here with the recipe the activations use: the
+  tensor's maximum gives `encode = 2688 / amax` (6 · 448), each 16-block
+  `e4m3(amax_b / 6 · encode)` and `e2m1(v · (encode / scale))`
+  (`nvfp4_block` fixes the f32 operations and their order; every kernel
+  repeats them with correctly rounded divisions, `__fdiv_rn` on CUDA,
+  `div_rn` in WGSL, since NVIDIA divides through a reciprocal). W4A4
+  (`nvfp4`) takes one tensor scale per GEMM call from the activations'
+  maximum (`Nvfp4::round_rows`); W4A16 (`nvfp4-a16`) leaves them alone.
+  `first_high` is ComfyUI's nibble order, read by every backend.
+
+Which linears: every block's self- and cross-attention q / k / v / o and
+the FFN up / down, in every block (no bf16 edge blocks, unlike h3-rs's
+recipe: LongLive's DiTs have no calibrated edge blocks, and a few-step
+causal rollout has no long ladder to accumulate error over). The patch and
+text / time embedders, the AdaLN projection and the head stay native. A
+linear whose input width does not tile (32 / 16) stays native too
+(`WeightQuant::for_cols`); every real Wan width tiles. LoRAs merge in f32
+before the quantization (`lora::Merged` is the weight source the loader
+quantizes), so an adapter changes the codes rather than being rounded
+away after them. The fused QKV / KV are quantized as one tensor: one NVFP4
+alpha per GEMM. The FFN runs in token chunks, so a W4A4 tensor scale is
+per chunk, on the CPU reference as on the GPUs.
+
+Backends: the CPU dequantizes the weight and rounds the activations with
+the oracles before its f32 GEMM. WebGPU keeps the codes on the device
+(decoded in the GEMM's `load_w`, scales row-major, NVFP4's alpha in the
+uniform block) and rounds the activations into a scratch copy
+(`mx_act.wgsl`; `nv_amax.wgsl`, a tree of passes with no atomics, then
+`nv_act.wgsl`). CUDA on sm_100+ runs cuBLASLt's block-scaled GEMMs (FP8
+with `VEC32_UE8M0`, FP4 with `VEC16_UE4M3` and alpha / beta as device
+pointers, so the activations' maximum never reaches the host), bias and
+tanh-GELU in the epilogue; the first call of a shape times the heuristic's
+candidates (`LONGLIVE_CUDA_LT_NTH=i` pins one) and, for MXFP8 shapes with
+n ≥ 16384, whole against two row slices (`mx_choice`, a 10 % margin;
+`LONGLIVE_CUDA_MX_SPLIT{,_MIN}`). Older cards, declined shapes and
+`LONGLIVE_CUDA_NO_FP8=1` expand the weight into the bf16 scratch and round
+the activations into bf16 (exact for MXFP8: E4M3 × 2^e is a bf16 value;
+NVFP4's tensor scale rounds once more).
+
+No stored form yet (`longlive quantize` refuses these formats); the
+weights are quantized from the bf16 checkpoint at every load. Not yet run on
+a GPU.
+
 ## LongLive Studio (`longlive serve`)
 
 LongLive's point is that the video is never finished: it is generated a

@@ -23,7 +23,7 @@ use longlive_core::{
     Result,
     backend::{Act, Backend, ModLayout, NormKind},
     config::WanConfig,
-    quant::{Q4, Q8, Stored, WeightQuant},
+    quant::{Mxfp8, Nvfp4, Q4, Q8, Stored, WeightQuant},
     rope::rope_table,
     timestep::{matvec, silu, sinusoid},
     weights::WeightSource,
@@ -78,13 +78,18 @@ fn load_linear<B: Backend>(
     }
     let w = if stored.is_empty() {
         // Quantize at load per `quant` (groups never span the fused keys, so
-        // this equals quantizing each key, as the exporter does).
-        match quant.for_key(keys[0]) {
+        // this equals quantizing each key, as the exporter does; NVFP4's
+        // tensor scale is the fused matrix's, one alpha per GEMM). `w` is
+        // the source's f32, so a LoRA merged by the source is quantized with
+        // the base, never merged into rounded weights.
+        match quant.for_key(keys[0]).for_cols(cols) {
             WeightQuant::Native => be.weight(&w, rows, cols),
             WeightQuant::Int8 => be.weight_q8(&Q8::quantize(&w, rows, cols)),
             WeightQuant::Int4 { group, hqq, .. } => {
                 be.weight_q4(&Q4::quantize(&w, rows, cols, group, hqq))
             }
+            WeightQuant::Mxfp8 => be.weight_mxfp8(&Mxfp8::quantize(&w, rows, cols)),
+            WeightQuant::Nvfp4 { act4 } => be.weight_nvfp4(&Nvfp4::quantize(&w, rows, cols, act4)),
         }
     } else if stored.len() != keys.len() {
         return Err(err(format!("{keys:?}: only some are stored quantized")));

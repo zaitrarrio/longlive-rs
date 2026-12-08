@@ -1,12 +1,19 @@
-//! Weight-only quantization of the DiT block linears: int8 ([`Q8`]) and
-//! 4-bit ([`Q4`]), and which linears get which ([`WeightQuant::for_key`]).
+//! Quantization of the DiT block linears: weight-only int8 ([`Q8`]) and
+//! 4-bit ([`Q4`]), MXFP8 W8A8 ([`Mxfp8`]) and NVFP4 W4A4 / W4A16
+//! ([`Nvfp4`]), and which linears get which ([`WeightQuant::for_key`]).
+//! The two block-scaled formats are h3-rs's (`h3_core::quant`), bit for bit.
 //!
-//! Symmetric round-to-nearest, one f32 scale per group of [`Q8_GROUP`]
+//! Int8: symmetric round-to-nearest, one f32 scale per group of [`Q8_GROUP`]
 //! consecutive input columns of a row (per row when the row length is not a
 //! multiple of it): `w ≈ q · s`, `q ∈ [-127, 127]`, `s = max|w| / 127`.
 //! Activations stay in the backend's precision; every backend computes
 //! `Σ x · (q · s)` with `q · s` formed in f32, so [`Q8::dequantize`] is the
-//! exact reference the GPU kernels are checked against.
+//! exact reference the GPU kernels are checked against. The block-scaled
+//! formats ([`blockfp`]) also round the activations per GEMM call, and their
+//! `round_rows` oracles are the reference for that half.
+
+mod blockfp;
+pub use blockfp::*;
 
 /// Columns sharing one scale.
 pub const Q8_GROUP: usize = 128;
@@ -27,6 +34,17 @@ pub enum WeightQuant {
         hqq: bool,
         ffn_only: bool,
     },
+    /// MXFP8 W8A8 ([`Mxfp8`]): E4M3 weights *and* activations with one E8M0
+    /// scale per 32 input columns; the GEMMs on FP8 tensor cores (cuBLASLt
+    /// `VEC32_UE8M0`, sm_100+), emulated exactly elsewhere. Made at load from
+    /// the bf16 checkpoint (after any LoRA merge).
+    Mxfp8,
+    /// NVFP4 ([`Nvfp4`]): E2M1 weights with one E4M3 scale per 16 input
+    /// columns and an f32 tensor scale, made at load ([`Nvfp4::quantize`]).
+    /// `act4`: W4A4, the activations rounded the same way per GEMM call
+    /// ([`Nvfp4::round_rows`]; FP4 tensor cores on sm_100+); false keeps
+    /// them in the backend's precision (W4A16).
+    Nvfp4 { act4: bool },
 }
 
 impl WeightQuant {
@@ -57,6 +75,26 @@ impl WeightQuant {
             _ => Self::Native,
         }
     }
+
+    /// `self` for a linear with `cols` input columns, or `Native` when the
+    /// format's scale blocks do not tile the row (MXFP8: 32 columns, NVFP4:
+    /// 16). Every block linear of the real Wan DiTs tiles (1536 / 3072 /
+    /// 5120 wide, FFN 8960 / 14336 / 13824); only the tiny test graphs fall
+    /// back.
+    pub fn for_cols(self, cols: usize) -> Self {
+        match self {
+            Self::Mxfp8 if !cols.is_multiple_of(MX_BLOCK) => Self::Native,
+            Self::Nvfp4 { .. } if !cols.is_multiple_of(NVFP4_GROUP) => Self::Native,
+            q => q,
+        }
+    }
+
+    /// W8A8 / W4A4: the activations are quantized per GEMM call too, so a
+    /// call's output depends on which rows it is given (NVFP4's tensor scale
+    /// is the call's maximum).
+    pub fn quantizes_activations(self) -> bool {
+        matches!(self, Self::Mxfp8 | Self::Nvfp4 { act4: true })
+    }
 }
 
 impl std::fmt::Display for WeightQuant {
@@ -64,6 +102,9 @@ impl std::fmt::Display for WeightQuant {
         match self {
             Self::Native => f.write_str("native"),
             Self::Int8 => f.write_str("int8"),
+            Self::Mxfp8 => f.write_str("mxfp8"),
+            Self::Nvfp4 { act4: true } => f.write_str("nvfp4"),
+            Self::Nvfp4 { act4: false } => f.write_str("nvfp4-a16"),
             Self::Int4 {
                 group,
                 hqq,
@@ -84,6 +125,9 @@ impl std::str::FromStr for WeightQuant {
         match s {
             "native" | "bf16" | "f16" => Ok(Self::Native),
             "int8" | "q8" => Ok(Self::Int8),
+            "mxfp8" | "fp8" => Ok(Self::Mxfp8),
+            "nvfp4" | "fp4" => Ok(Self::Nvfp4 { act4: true }),
+            "nvfp4-a16" | "fp4-a16" => Ok(Self::Nvfp4 { act4: false }),
             _ => {
                 // int4[-hqq][-g<N>][-ffn]
                 let (s, ffn_only) = match s.strip_suffix("-ffn") {
@@ -91,7 +135,10 @@ impl std::str::FromStr for WeightQuant {
                     None => (s, false),
                 };
                 let rest = s.strip_prefix("int4").ok_or_else(|| {
-                    format!("unknown weight format `{s}` (native | int8 | int4[-hqq][-gN][-ffn])")
+                    format!(
+                        "unknown weight format `{s}` \
+                         (native | int8 | int4[-hqq][-gN][-ffn] | mxfp8 | nvfp4 | nvfp4-a16)"
+                    )
                 })?;
                 let (hqq, rest) = match rest.strip_prefix("-hqq") {
                     Some(r) => (true, r),
