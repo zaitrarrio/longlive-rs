@@ -160,7 +160,14 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `fv-weights/weights/longlive-rs/564d3ef-20261206/` (`longlive-1.3b`,
   `-1.3b-lora`, `longlive2-5b`, `taew2_{1,2}`, `plug/wan22-ti2v-5b-{few-
   step,cfg}`); the Wan2.2 text encoder / tokenizer / dense DiT are the
-  volume's `wan22-ti2v-5b/`. Licences differ: LongLive-1.3B cc-by-nc-sa-4.0
+  volume's `wan22-ti2v-5b/`. GPU rounds run on RunPod pods through h3-rs's
+  `scripts/runpod/` (no copy here): with the volume the trees are under
+  `/w/<tree>`; without it (`pod.py GPU - - …`, any data centre) the boot
+  fetches `H3_R2="longlive-rs wan22-ti2v-5b …"` from `fv-weights/weights/`
+  (newest revision folder unless `TREE@REV`) onto `/w/<TREE>` with
+  weights-rs's `weights plan` before READY. `scripts/vast/make_boot.py`
+  pulls its set with `weights plan -j 32` too (`LONGLIVE_WEIGHTS_URL`,
+  curl per file when the CLI fails). Licences differ: LongLive-1.3B cc-by-nc-sa-4.0
   (non-commercial), LongLive-2.0-5B the NVIDIA Open Model License, Plug
   adapters apache-2.0; those trees' files carry a wrong `Apache-2.0`
   metadata string from the old converter, which now writes `--license`
