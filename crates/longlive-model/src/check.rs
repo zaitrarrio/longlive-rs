@@ -16,7 +16,7 @@ use longlive_core::{
     },
     config::{TaeConfig, WanConfig},
     geometry::Geometry,
-    quant::WeightQuant,
+    quant::{Fp4Recipe, WeightQuant},
     rng::Rng,
     schedule::DmdSchedule,
     weights::Synthetic,
@@ -201,6 +201,13 @@ pub fn run_all<B: Backend>(be: &B, tol: f32) -> Vec<CheckResult> {
             ffn_only: false,
         },
     );
+    blockfp_linears(&mut p);
+    blockfp_model(&mut p, WeightQuant::Mxfp8);
+    blockfp_model(&mut p, WeightQuant::nvfp4(false, Fp4Recipe::H3));
+    blockfp_model(&mut p, WeightQuant::nvfp4(true, Fp4Recipe::H3));
+    nvfp4_release(&mut p);
+    attn8_ops(&mut p);
+    attn8_models(&mut p);
     p.out
 }
 
@@ -222,6 +229,7 @@ pub fn ops_deferred<B: Backend>(be: &B, tol: f32) -> Deferred<B> {
     vsa_real(&mut p, &mut rng);
     pack(&mut p, &mut rng);
     unpack(&mut p, &mut rng);
+    blockfp_linears(&mut p);
     Deferred {
         done: p.out,
         pending: p.pending,
@@ -980,6 +988,47 @@ fn ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
             },
             3,
         ),
+        // CUDA's im2col + cuBLAS path (upsampling, cin ≥ 64, ≥ 1024 output
+        // pixels): the residual, concat + PReLU, 1×1 through the upsample.
+        (
+            ConvShape {
+                frames: 2,
+                cin_a: 64,
+                cin_b: 0,
+                cout: 40,
+                h: 12,
+                w: 13,
+                upsample: true,
+                k: 3,
+            },
+            2,
+        ),
+        (
+            ConvShape {
+                frames: 1,
+                cin_a: 40,
+                cin_b: 24,
+                cout: 24,
+                h: 17,
+                w: 16,
+                upsample: true,
+                k: 3,
+            },
+            3,
+        ),
+        (
+            ConvShape {
+                frames: 2,
+                cin_a: 64,
+                cin_b: 0,
+                cout: 16,
+                h: 16,
+                w: 9,
+                upsample: true,
+                k: 1,
+            },
+            0,
+        ),
     ];
     for (s, ep) in cases {
         let a = rng.normal(s.frames * s.cin_a * s.h * s.w);
@@ -1082,6 +1131,63 @@ fn vae_ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
             },
             0,
         ),
+        // CUDA's im2col + cuBLAS path (cin ≥ 64, k_len % 8 == 0, ≥ 1024
+        // output voxels; planes not multiples of 8): causal 3³ with the
+        // residual, one cached frame in front, the stride-2 downsample, the
+        // strided time conv, 1×1×1 (the input read as the column block).
+        (k333(64, 40, 2, 20, 27), 4),
+        (
+            Conv3dShape {
+                pad_t: (1, 0),
+                ..k333(72, 64, 3, 23, 24)
+            },
+            0,
+        ),
+        (
+            Conv3dShape {
+                cin: 64,
+                cout: 24,
+                t: 2,
+                h: 50,
+                w: 46,
+                k: (1, 3, 3),
+                stride: (1, 2, 2),
+                pad_t: (0, 0),
+                pad_h: (0, 1),
+                pad_w: (0, 1),
+            },
+            2,
+        ),
+        (
+            Conv3dShape {
+                cin: 64,
+                cout: 32,
+                t: 5,
+                h: 24,
+                w: 23,
+                k: (3, 1, 1),
+                stride: (2, 1, 1),
+                pad_t: (0, 0),
+                pad_h: (0, 0),
+                pad_w: (0, 0),
+            },
+            1,
+        ),
+        (
+            Conv3dShape {
+                cin: 64,
+                cout: 24,
+                t: 3,
+                h: 19,
+                w: 19,
+                k: (1, 1, 1),
+                stride: (1, 1, 1),
+                pad_t: (0, 0),
+                pad_h: (0, 0),
+                pad_w: (0, 0),
+            },
+            0,
+        ),
     ];
     for (s, ep) in cases {
         let x = rng.normal(s.in_len());
@@ -1164,6 +1270,53 @@ fn vae_ops<B: Backend>(p: &mut Pair<'_, B>, rng: &mut Rng) {
         );
     }
 
+    // dup_up3d (the decoder's residual up blocks): the three Wan 2.2 shapes
+    // (repeats 8 / 4 / 2), the first chunk's dropped frame, without a residual.
+    for &(c, t, h, w, stride, repeats, drop, add) in &[
+        (6, 1, 3, 5, (2, 2, 2), 8, 1, true),
+        (6, 2, 3, 4, (2, 2, 2), 4, 0, true),
+        (4, 4, 5, 3, (1, 2, 2), 2, 0, true),
+        (3, 3, 2, 7, (2, 2, 2), 8, 1, false),
+    ] {
+        let (co, ot, oh, ow) =
+            longlive_core::backend::dup_up_dims(c, t, h, w, stride, repeats, drop);
+        let n = ot * co * oh * ow;
+        let x = rng.normal(c * t * h * w);
+        let r = rng.normal(n);
+        let (gx, gr, go) = (be.upload(&x), be.upload(&r), be.alloc(n));
+        let (cx, cr, co_) = (cpu.upload(&x), cpu.upload(&r), cpu.alloc(n));
+        be.dup_up3d(
+            &gx,
+            c,
+            t,
+            h,
+            w,
+            stride,
+            repeats,
+            drop,
+            add.then_some(&gr),
+            &go,
+        );
+        cpu.dup_up3d(
+            &cx,
+            c,
+            t,
+            h,
+            w,
+            stride,
+            repeats,
+            drop,
+            add.then_some(&cr),
+            &co_,
+        );
+        let (g, cc) = (p.dl(go), cpu.download(&co_));
+        p.record(
+            format!("dup_up3d c{c} t{t} {h}x{w} s{stride:?} r{repeats} drop{drop} add={add}"),
+            g,
+            cc,
+        );
+    }
+
     // Wide heads (the VAE's mid attention is one head of 4 × base width):
     // one and two 128-wide channel halves, key chunk tails.
     for &(heads, sq, sk, d) in &[(1, 33, 33, 160), (2, 20, 140, 132), (1, 70, 70, 640)] {
@@ -1210,6 +1363,45 @@ fn wan_vae<B: Backend>(p: &mut Pair<'_, B>) {
             cz,
         );
     }
+    wan_vae_decoder(p);
+}
+
+/// The tiny Wan VAE decoders (synthetic weights) on both backends, streamed
+/// as a rollout hands them blocks: Wan 2.2's layout (residual, DupUp3D,
+/// patch 2; at decoder width 40 the mid attention has a 160-wide head) and
+/// Wan 2.1's, a one-frame first block then two-frame blocks, so every time
+/// cache, the first-chunk drops and the cached time-upsample convs run.
+fn wan_vae_decoder<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::wan_vae::WanVaeConfig;
+    use crate::wan_vae_decoder::WanVaeDecoder;
+    let (be, cpu) = (p.be, &Cpu);
+    let cases = [
+        ("2.2", WanVaeConfig::tiny(8, 8), 2, 3, 31u64),
+        ("2.2", WanVaeConfig::tiny(40, 8), 2, 2, 32),
+        ("2.1", WanVaeConfig::tiny_wan21(8, 6), 3, 4, 33),
+    ];
+    for (layout, cfg, h, w, seed) in cases {
+        let src = Synthetic { seed };
+        let base = cfg.decoder_base_dim;
+        let g = WanVaeDecoder::from_source(be, &src, cfg.clone()).expect("synthetic VAE");
+        let c = WanVaeDecoder::from_source(cpu, &src, cfg.clone()).expect("synthetic VAE");
+        let (mut gs, mut cs) = (g.stream(), c.stream());
+        let mut rng = Rng::new(seed);
+        for n in [1, 2, 2] {
+            let z = rng.uniform(cfg.z_dim * n * h * w, 1.0);
+            let gf = g.push_host(be, &mut gs, &z, n, h, w).expect("decode");
+            let cf = c.push_host(cpu, &mut cs, &z, n, h, w).expect("decode");
+            let at = cs.frames_out() - cf.frames;
+            let got = p.dl(gf.buf);
+            p.record(
+                format!(
+                    "tiny Wan {layout} VAE decoder width {base}, {n} latent frames at pixel frame {at}"
+                ),
+                got,
+                cpu.download(&cf.buf),
+            );
+        }
+    }
 }
 
 /// The tiny DiT for 3 DMD steps and the tiny TAEHV, synthetic weights, both backends.
@@ -1233,12 +1425,12 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
     };
     let gp = Pipeline {
         dit: WanDit::load(be, cfg.clone(), &src).unwrap(),
-        tae: TaeHv::load(be, tae.clone(), &src).unwrap(),
+        tae: Some(TaeHv::load(be, tae.clone(), &src).unwrap()),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     let cp = Pipeline {
         dit: WanDit::load(cpu, cfg.clone(), &src).unwrap(),
-        tae: TaeHv::load(cpu, tae, &src).unwrap(),
+        tae: Some(TaeHv::load(cpu, tae, &src).unwrap()),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     let (mut t1, mut t2) = (Timings::default(), Timings::default());
@@ -1278,7 +1470,8 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
     // Decode the *same* latent on both (float frames, not 8-bit: a one-level
     // rounding flip is not an error), so decoder error is not compounded.
     let (lt, lh, lw) = g.latent_for(&cfg);
-    let ch = gp.tae.cfg.latent_channels;
+    let (gt, ct) = (gp.tae.as_ref().unwrap(), cp.tae.as_ref().unwrap());
+    let ch = gt.cfg.latent_channels;
     let plane = lh * lw;
     let mut z = Vec::with_capacity(cl.len());
     for f in 0..lt {
@@ -1286,14 +1479,8 @@ fn model<B: Backend>(p: &mut Pair<'_, B>) {
             z.extend_from_slice(&cl[(c * lt + f) * plane..][..plane]);
         }
     }
-    let gf = gp
-        .tae
-        .decode_chunk(be, &mut gp.tae.state(), &z, lt, lh, lw)
-        .data;
-    let cf = cp
-        .tae
-        .decode_chunk(cpu, &mut cp.tae.state(), &z, lt, lh, lw)
-        .data;
+    let gf = gt.decode_chunk(be, &mut gt.state(), &z, lt, lh, lw).data;
+    let cf = ct.decode_chunk(cpu, &mut ct.state(), &z, lt, lh, lw).data;
     p.record("tiny TAEHV decode (frames)", gf, cf);
 }
 
@@ -1812,6 +1999,413 @@ fn memory_chain<B: Backend>(
     );
 }
 
+// ---------------------------------------------------------------- MXFP8 / NVFP4
+
+/// The block-scaled linears against the CPU reference, which dequantizes the
+/// weight and rounds the activations with the oracles (`Mxfp8::round_rows`,
+/// `Nvfp4::round_rows`): MXFP8 W8A8, NVFP4 W4A16 in both nibble orders and
+/// W4A4, odd M and row offsets, bias and tanh-GELU. A backend runs the
+/// block-scaled tensor cores or emulates; both must match. Its own RNG, so
+/// the cases above keep their inputs.
+fn blockfp_linears<B: Backend>(p: &mut Pair<'_, B>) {
+    use longlive_core::quant::{Mxfp8, Nvfp4};
+    let (be, cpu) = (p.be, &Cpu);
+    let mut rng = Rng::new(77);
+    let case = |p: &mut Pair<'_, B>,
+                name: String,
+                x: &[f32],
+                (x_row, m, n): (usize, usize, usize),
+                gw: &B::Weight,
+                cw: &<Cpu as Backend>::Weight,
+                b: Option<&[f32]>,
+                act: Act| {
+        let gx = be.upload(x);
+        let gb = b.map(|b| be.upload(b));
+        let gy = be.alloc((m + 2) * n);
+        be.linear(&gx, x_row, m, gw, gb.as_ref(), act, &gy, 2);
+        let cx = cpu.upload(x);
+        let cb = b.map(|b| cpu.upload(b));
+        let cy = cpu.alloc((m + 2) * n);
+        cpu.linear(&cx, x_row, m, cw, cb.as_ref(), act, &cy, 2);
+        p.record(name, p.dl(gy), cpu.download(&cy));
+    };
+    for &(m, k, n, act) in &[
+        (1, 32, 16, Act::None),
+        (37, 96, 33, Act::GeluTanh),
+        (130, 64, 200, Act::None),
+        (300, 256, 96, Act::GeluTanh),
+        (1100, 1536, 200, Act::None),
+    ] {
+        let x = rng.normal((m + 3) * k);
+        let w = rng.uniform(n * k, 0.2);
+        let b = rng.normal(n);
+        let mx = Mxfp8::quantize(&w, n, k);
+        case(
+            p,
+            format!("linear mxfp8 {m}x{k}x{n} {act:?}"),
+            &x,
+            (3, m, n),
+            &be.weight_mxfp8(&mx),
+            &cpu.weight_mxfp8(&mx),
+            Some(&b),
+            act,
+        );
+        case(
+            p,
+            format!("linear mxfp8 no-bias {m}x{k}x{n}"),
+            &x,
+            (0, m, n),
+            &be.weight_mxfp8(&mx),
+            &cpu.weight_mxfp8(&mx),
+            None,
+            Act::None,
+        );
+        let nv = Nvfp4::quantize(&w, n, k, false);
+        case(
+            p,
+            format!("linear nvfp4 w4a16 {m}x{k}x{n} {act:?}"),
+            &x,
+            (3, m, n),
+            &be.weight_nvfp4(&nv),
+            &cpu.weight_nvfp4(&nv),
+            Some(&b),
+            act,
+        );
+        // The same matrix in ComfyUI's nibble order (first code high).
+        let nvh = Nvfp4 {
+            packed: nv.packed.iter().map(|b| b.rotate_left(4)).collect(),
+            first_high: true,
+            ..nv.clone()
+        };
+        case(
+            p,
+            format!("linear nvfp4 w4a16 first-high {m}x{k}x{n}"),
+            &x,
+            (3, m, n),
+            &be.weight_nvfp4(&nvh),
+            &cpu.weight_nvfp4(&nvh),
+            None,
+            Act::None,
+        );
+        // W4A4: the activations through NVFP4 too (FP4 tensor cores on
+        // sm_100+, emulated elsewhere).
+        let nva = Nvfp4 { act4: true, ..nv };
+        case(
+            p,
+            format!("linear nvfp4 w4a4 {m}x{k}x{n} {act:?}"),
+            &x,
+            (3, m, n),
+            &be.weight_nvfp4(&nva),
+            &cpu.weight_nvfp4(&nva),
+            Some(&b),
+            act,
+        );
+        let nvha = Nvfp4 { act4: true, ..nvh };
+        case(
+            p,
+            format!("linear nvfp4 w4a4 first-high no-bias {m}x{k}x{n}"),
+            &x,
+            (1, m, n),
+            &be.weight_nvfp4(&nvha),
+            &cpu.weight_nvfp4(&nvha),
+            None,
+            Act::None,
+        );
+    }
+    // A shape the CUDA backend's per-shape split decision applies to (n ≥
+    // 16384, n % 256 == 0, rows ≥ 1024): its first call times the whole and
+    // split plans and must return the chosen plan's output, and a second
+    // call must agree with it exactly (h3-rs once returned a timing run's y).
+    {
+        let (m, k, n) = (1024, 32, 16384);
+        let x = rng.normal(m * k);
+        let w = rng.uniform(n * k, 0.2);
+        let b = rng.normal(n);
+        let mx = Mxfp8::quantize(&w, n, k);
+        let gw = be.weight_mxfp8(&mx);
+        let (gx, gb) = (be.upload(&x), be.upload(&b));
+        let run = || {
+            let gy = be.alloc(m * n);
+            be.linear(&gx, 0, m, &gw, Some(&gb), Act::None, &gy, 0);
+            gy
+        };
+        let (first, second) = (run(), run());
+        let cy = cpu.alloc(m * n);
+        let (cx, cb) = (cpu.upload(&x), cpu.upload(&b));
+        cpu.linear(
+            &cx,
+            0,
+            m,
+            &cpu.weight_mxfp8(&mx),
+            Some(&cb),
+            Act::None,
+            &cy,
+            0,
+        );
+        let want = cpu.download(&cy);
+        if p.defer {
+            p.record(
+                format!("linear mxfp8 {m}x{k}x{n} first call (split-decided)"),
+                p.dl(first),
+                want,
+            );
+        } else {
+            let (f, s) = (be.download(&first), be.download(&second));
+            let same = f.iter().zip(&s).all(|(a, b)| a.to_bits() == b.to_bits());
+            p.record_now(
+                format!("linear mxfp8 {m}x{k}x{n} first call (split-decided)"),
+                f,
+                want,
+            );
+            p.out.push(CheckResult {
+                name: format!("linear mxfp8 {m}x{k}x{n} second call == first"),
+                rel_err: if same { 0.0 } else { f32::INFINITY },
+                ok: same,
+            });
+        }
+    }
+}
+
+/// The tiny DiT with every block linear in a block-scaled format (FFN 96 so
+/// every linear tiles 32): three DMD steps against the CPU on the same
+/// quantized weights.
+fn blockfp_model<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = WanConfig {
+        ffn_dim: 96,
+        ..WanConfig::tiny_vsa()
+    };
+    let src = Synthetic { seed: 21 };
+    let g = Geometry {
+        width: 64,
+        height: 32,
+        frames: 9,
+    };
+    let embeds = Rng::new(22).normal(cfg.text_len * cfg.text_dim);
+    let opt = Options {
+        geometry: g,
+        seed: 23,
+        ffn_chunk: usize::MAX,
+        tae_chunk: 2,
+        attention: Some(crate::dit::Attention::Dense),
+    };
+    let gp = Pipeline {
+        dit: WanDit::load_with(be, cfg.clone(), &src, quant).unwrap(),
+        tae: Some(TaeHv::load(be, TaeConfig::tiny(), &src).unwrap()),
+        schedule: DmdSchedule::fastwan_1_3b(),
+    };
+    let cp = Pipeline {
+        dit: WanDit::load_with(cpu, cfg.clone(), &src, quant).unwrap(),
+        tae: Some(TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap()),
+        schedule: DmdSchedule::fastwan_1_3b(),
+    };
+    let (mut t1, mut t2) = (Timings::default(), Timings::default());
+    let gl = gp.denoise(be, &embeds, &opt, &mut t1).unwrap();
+    let cl = cp.denoise(cpu, &embeds, &opt, &mut t2).unwrap();
+    // The linears above match the CPU bit for bit on equal inputs; here the
+    // activations reach each call with the backend's own rounding, and a
+    // value that lands on the other side of an E4M3 / E2M1 boundary moves by
+    // a whole code (E2M1 steps are up to a third of the value) and compounds
+    // over three steps: lavapipe sits at 1.2e-3 (MXFP8) and 1.1e-2 (W4A4).
+    // The tolerance allows those flips, not a wrong kernel.
+    let flips = match quant {
+        WeightQuant::Mxfp8 => 5e-3,
+        WeightQuant::Nvfp4 { act4: true, .. } => 3e-2,
+        _ => 0.0,
+    };
+    p.out.push(result(
+        format!("tiny DiT, 3 DMD steps, {quant} (latent)"),
+        &gl,
+        &cl,
+        p.tol.max(flips),
+    ));
+}
+// ---------------------------------------------------------------- end MXFP8 / NVFP4
+
+// ---------------------------------------------------------------- LongLive 2.0 NVFP4 release
+
+/// The LongLive 2.0 NVFP4 release against the CPU: its two rounding recipes
+/// (TransformerEngine, FourOverSix) as W4A4 / W4A16 linears whose fused
+/// parts keep their own tensor scales (parts on 128-row boundaries take
+/// cuBLASLt's per-part FP4 GEMMs on sm_100+, the others the expansion), the
+/// tiny DiT under each, the 4-bit K/V cache ops, and a tiny LongLive 2.0
+/// rollout on the 4-bit cache. Its own RNG.
+fn nvfp4_release<B: Backend>(p: &mut Pair<'_, B>) {
+    use longlive_core::quant::{Nvfp4, kv4_words};
+    let (be, cpu) = (p.be, &Cpu);
+    let mut rng = Rng::new(91);
+    for recipe in [Fp4Recipe::Te, Fp4Recipe::FourOverSix] {
+        for (m, k, parts, act) in [
+            (37usize, 96usize, vec![16usize, 48, 32], Act::None),
+            (130, 64, vec![128, 128, 128], Act::None),
+            (300, 256, vec![128, 256], Act::GeluTanh),
+        ] {
+            let n: usize = parts.iter().sum();
+            let x = rng.normal((m + 1) * k);
+            let b = rng.normal(n);
+            // Parts at different magnitudes: distinct tensor scales.
+            let q = |act4: bool, rng: &mut Rng| {
+                Nvfp4::concat(
+                    parts
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &o)| {
+                            let w: Vec<f32> = rng
+                                .uniform(o * k, 0.2)
+                                .into_iter()
+                                .map(|v| v * (1.0 + j as f32))
+                                .collect();
+                            Nvfp4::quantize_with(&w, o, k, act4, recipe)
+                        })
+                        .collect(),
+                )
+                .unwrap()
+            };
+            for act4 in [true, false] {
+                let w = q(act4, &mut rng);
+                assert_eq!(w.alpha_parts().len(), parts.len());
+                let gx = be.upload(&x);
+                let gb = be.upload(&b);
+                let gy = be.alloc((m + 1) * n);
+                be.linear(&gx, 1, m, &be.weight_nvfp4(&w), Some(&gb), act, &gy, 1);
+                let cy = cpu.alloc((m + 1) * n);
+                cpu.linear(
+                    &cpu.upload(&x),
+                    1,
+                    m,
+                    &cpu.weight_nvfp4(&w),
+                    Some(&cpu.upload(&b)),
+                    act,
+                    &cy,
+                    1,
+                );
+                p.record(
+                    format!(
+                        "linear nvfp4 {} {recipe:?} {m}x{k}x{parts:?} {act:?}",
+                        if act4 { "w4a4" } else { "w4a16" }
+                    ),
+                    p.dl(gy),
+                    cpu.download(&cy),
+                );
+            }
+        }
+    }
+    blockfp_model(p, WeightQuant::nvfp4(true, Fp4Recipe::Te));
+    blockfp_model(p, WeightQuant::nvfp4(true, Fp4Recipe::FourOverSix));
+
+    // The 4-bit K/V cache: two blocks stored into a 3-head cache (one with
+    // a tiny-valued group whose scale rounds to zero, one split across two
+    // runs that share its maximum), then decoded, in place and packed.
+    for d in [64usize, 128] {
+        let (heads, n, stride) = (3, 10, 14);
+        let mut a = rng.normal(heads * n * d);
+        a[5] *= 30.0;
+        for v in &mut a[d..d + 16] {
+            *v *= 1e-6;
+        }
+        let bb: Vec<f32> = rng.normal(heads * n * d).iter().map(|v| v * 0.1).collect();
+        let words = kv4_words(heads, stride, d);
+        let (gq, cq) = (be.alloc_words(words), cpu.alloc_words(words));
+        let (ga, gbb) = (be.upload(&a), be.upload(&bb));
+        let (ca, cbb) = (cpu.upload(&a), cpu.upload(&bb));
+        be.kv4_store(&ga, n, (0, n), 0, n, heads, d, &gq, 0, stride);
+        cpu.kv4_store(&ca, n, (0, n), 0, n, heads, d, &cq, 0, stride);
+        // Rows 2..9 of b as one block written at rows 10..13 and 0..3.
+        for (from, len, row) in [(2usize, 4usize, 10usize), (6, 3, 0)] {
+            be.kv4_store(&gbb, n, (2, 7), from, len, heads, d, &gq, row, stride);
+            cpu.kv4_store(&cbb, n, (2, 7), from, len, heads, d, &cq, row, stride);
+        }
+        for (row, len, dst_row, ds) in [(0usize, 14usize, 0usize, 14usize), (3, 9, 1, 11)] {
+            let gy = be.alloc(heads * ds * d);
+            let cy = cpu.alloc(heads * ds * d);
+            be.kv4_load(&gq, heads, d, stride, row, len, &gy, dst_row, ds);
+            cpu.kv4_load(&cq, heads, d, stride, row, len, &cy, dst_row, ds);
+            p.record(
+                format!(
+                    "kv4 store / load d={d} rows {row}..{} into stride {ds}",
+                    row + len
+                ),
+                p.dl(gy),
+                cpu.download(&cy),
+            );
+        }
+    }
+    if !p.defer {
+        causal_kv4(p);
+    }
+}
+
+/// A tiny LongLive 2.0 rollout (head_dim 64) on the 4-bit K/V cache, with a
+/// scene cut and a pinned shot sink, against the CPU.
+fn causal_kv4<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::causal::{BlockInput, CausalConfig, CausalRollout, Sampler};
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = WanConfig {
+        head_dim: 64,
+        ..WanConfig::tiny()
+    };
+    let src = Synthetic { seed: 31 };
+    let mut rng = Rng::new(32);
+    let texts: Vec<Vec<f32>> = (0..2)
+        .map(|_| rng.normal(cfg.text_len * cfg.text_dim))
+        .collect();
+    let gd = WanDit::load(be, cfg.clone(), &src).unwrap();
+    let cd = WanDit::load(cpu, cfg.clone(), &src).unwrap();
+    let gp: Vec<_> = texts.iter().map(|e| gd.prepare_prompt(be, e)).collect();
+    let cp: Vec<_> = texts.iter().map(|e| cd.prepare_prompt(cpu, e)).collect();
+    let ccfg = CausalConfig {
+        block_frames: 2,
+        cap_frames: 6,
+        sink_frames: 2,
+        sampler: Sampler::UniPc {
+            steps: 2,
+            shift: 5.0,
+        },
+        shot_rope_offset: 1.5,
+        kv_quant: true,
+        ..CausalConfig::longlive2()
+    };
+    let mut g = CausalRollout::new(be, &gd, ccfg.clone(), (4, 6), 7, 21).unwrap();
+    let mut c = CausalRollout::new(cpu, &cd, ccfg, (4, 6), 7, 21).unwrap();
+    let (mut gl, mut cl) = (Vec::new(), Vec::new());
+    for (pi, cut) in [(0, false), (0, false), (0, false), (1, true), (1, false)] {
+        let nf = g.next_block_frames();
+        let n = cfg.in_channels * nf * 4 * 6;
+        let x = g
+            .next_block_with(
+                be,
+                &BlockInput {
+                    prompt: &gp[pi],
+                    negative: None,
+                    scene_cut: cut,
+                },
+            )
+            .unwrap();
+        gl.extend(&be.download(x)[..n]);
+        let x = c
+            .next_block_with(
+                cpu,
+                &BlockInput {
+                    prompt: &cp[pi],
+                    negative: None,
+                    scene_cut: cut,
+                },
+            )
+            .unwrap();
+        cl.extend(&cpu.download(x)[..n]);
+    }
+    // A decoded value that rounds to the other side of an E2M1 / E4M3
+    // boundary on the backend's activations moves by a code; allow those.
+    let tol = p.tol.max(2e-2);
+    p.out.push(result(
+        "tiny LongLive 2.0 rollout, 4-bit K/V cache, cut + shot sink (latent)".into(),
+        &gl,
+        &cl,
+        tol,
+    ));
+}
+// ---------------------------------------------------------------- end LongLive 2.0 NVFP4 release
+
 /// The tiny ×2 upscaler on two noise frames (raw network output, before the
 /// host-side shuffle), both backends.
 fn upscaler<B: Backend>(p: &mut Pair<'_, B>) {
@@ -1872,12 +2466,12 @@ fn model_vsa<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
     let mk = |_: &WanConfig| DmdSchedule::fastwan_1_3b();
     let gp = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &src, quant).unwrap(),
-        tae: TaeHv::load(be, TaeConfig::tiny(), &src).unwrap(),
+        tae: Some(TaeHv::load(be, TaeConfig::tiny(), &src).unwrap()),
         schedule: mk(&cfg),
     };
     let cp = Pipeline {
         dit: WanDit::load_with(cpu, cfg.clone(), &src, quant).unwrap(),
-        tae: TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap(),
+        tae: Some(TaeHv::load(cpu, TaeConfig::tiny(), &src).unwrap()),
         schedule: mk(&cfg),
     };
     let (mut t1, mut t2) = (Timings::default(), Timings::default());
@@ -1892,6 +2486,271 @@ fn model_vsa<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
         gl,
         cl,
     );
+}
+
+// ---------------------------------------------------------------- 8-bit attention
+
+/// [`rel`] with a per-element allowance taken off each difference first: the
+/// FP8 P·V cases pass the oracle's rounding-boundary slack.
+fn rel_slack(a: &[f32], b: &[f32], slack: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "output lengths differ");
+    let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())) + 1e-6;
+    let worst = a.iter().zip(b).zip(slack).fold(0f32, |m, ((x, y), s)| {
+        let d = (x - y).abs() - s;
+        if d.is_nan() { f32::INFINITY } else { m.max(d) }
+    });
+    worst / scale
+}
+
+/// `x` with `off` added on channel `c` of every row (rows of `d`): a channel
+/// offset the 8-bit recipes' means must take out.
+fn shift_channel(x: Vec<f32>, d: usize, c: usize, off: f32) -> Vec<f32> {
+    x.into_iter()
+        .enumerate()
+        .map(|(i, v)| if i % d == c { v + off } else { v })
+        .collect()
+}
+
+/// The 8-bit attention ops ([`longlive_core::attn8`]): INT8 Q·Kᵀ and FP8
+/// P·V, dense and over a K/V cache (strided and 16-bit where the backend
+/// reads one in place), against the CPU oracle. K and V carry a channel
+/// offset so the means matter. The inputs are bf16-representable (CUDA
+/// rounds uploads to bf16, and an E4M3 / INT8 code taken from an f32 value
+/// and from its bf16 rounding differ now and then), and the FP8 cases take
+/// the oracle's slack for P roundings within a few f32 ulps of an E4M3
+/// boundary, so a kernel's own `exp2` is not charged for a flip (h3-rs's
+/// checker). Where FP8 P·V does not run natively (CUDA before sm_89) the pv8
+/// call is held to the INT8-only oracle.
+fn attn8_ops<B: Backend>(p: &mut Pair<'_, B>) {
+    use longlive_core::attn8::{attention_pv8_reference_slack, pack_rows};
+    let (be, cpu) = (p.be, &Cpu);
+    let mut rng = Rng::new(88);
+    let slack_case = |p: &mut Pair<'_, B>,
+                      name: String,
+                      got: Vec<f32>,
+                      want: Vec<f32>,
+                      slack: Option<Vec<f32>>| {
+        let e = match &slack {
+            Some(s) => rel_slack(&got, &want, s),
+            None => rel(&got, &want),
+        };
+        p.out.push(CheckResult {
+            name,
+            rel_err: e,
+            ok: e <= p.tol,
+        });
+    };
+    // Dense: odd lengths, one query tile and several, d 16 / 64 / 128.
+    for &(heads, sq, sk, d) in &[
+        (2, 5, 5, 16),
+        (3, 70, 130, 64),
+        (2, 100, 13, 128),
+        (1, 33, 129, 128),
+        (2, 200, 200, 128),
+    ] {
+        let q = bf(rng.normal(heads * sq * d));
+        let k = bf(shift_channel(rng.normal(heads * sk * d), d, 1, 3.0));
+        let v = bf(shift_channel(rng.normal(heads * sk * d), d, 2, 2.0));
+        for pv8 in [false, true] {
+            let (gq, gk, gv, go) = (
+                be.upload(&q),
+                be.upload(&k),
+                be.upload(&v),
+                be.alloc(sq * heads * d),
+            );
+            be.attention_qk8(&gq, &gk, &gv, heads, sq, sk, d, pv8, &go);
+            let native = !pv8 || be.pv8_native(d);
+            let (want, slack) = if pv8 && native {
+                let (w, s) = attention_pv8_reference_slack(&q, &k, &v, heads, sq, sk, d);
+                (w, Some(s))
+            } else {
+                let (cq, ck, cv, co) = (
+                    cpu.upload(&q),
+                    cpu.upload(&k),
+                    cpu.upload(&v),
+                    cpu.alloc(sq * heads * d),
+                );
+                cpu.attention_qk8(&cq, &ck, &cv, heads, sq, sk, d, false, &co);
+                (cpu.download(&co), None)
+            };
+            let name = format!(
+                "attention {} h{heads} {sq}x{sk} d{d}{}",
+                if pv8 { "qk8+pv8" } else { "qk8" },
+                if native { "" } else { " (bf16 P·V here)" }
+            );
+            slack_case(p, name, be.download(&go), want, slack);
+        }
+    }
+    // K/V cache: two store runs, the valid prefix of a larger cache read in
+    // place where the backend can, f32 and 16-bit.
+    for &(heads, sq, valid, cap, d, half) in &[
+        (3, 70, 130, 200, 128, false),
+        (3, 70, 130, 200, 128, true),
+        (2, 33, 64, 96, 64, true),
+        (2, 40, 190, 190, 64, false),
+    ] {
+        let (strided, can_half) = be.kv_caps(d);
+        let half = half && can_half;
+        let cap = if strided { cap } else { valid };
+        let n = valid + 7;
+        let q = bf(rng.normal(heads * sq * d));
+        let k = bf(shift_channel(rng.normal(heads * n * d), d, 1, 3.0));
+        let v = bf(shift_channel(rng.normal(heads * n * d), d, 2, 2.0));
+        let a = valid / 3;
+        for pv8 in [false, true] {
+            let (gq, gk, gv, gkc, gvc, go) = (
+                be.upload(&q),
+                be.upload(&k),
+                be.upload(&v),
+                be.alloc_kv(heads * cap * d, half),
+                be.alloc_kv(heads * cap * d, half),
+                be.alloc(sq * heads * d),
+            );
+            for (src, dst) in [(&gk, &gkc), (&gv, &gvc)] {
+                be.kv_store(src, n, 3, a, heads, d, dst, 0, cap, half);
+                be.kv_store(src, n, 3 + a, valid - a, heads, d, dst, a, cap, half);
+            }
+            be.attention_kv_qk8(&gq, &gkc, &gvc, heads, sq, valid, cap, d, half, pv8, &go);
+            let (cq, ck, cv, ckc, cvc, co) = (
+                cpu.upload(&q),
+                cpu.upload(&k),
+                cpu.upload(&v),
+                cpu.alloc_kv(heads * cap * d, half),
+                cpu.alloc_kv(heads * cap * d, half),
+                cpu.alloc(sq * heads * d),
+            );
+            for (src, dst) in [(&ck, &ckc), (&cv, &cvc)] {
+                cpu.kv_store(src, n, 3, a, heads, d, dst, 0, cap, half);
+                cpu.kv_store(src, n, 3 + a, valid - a, heads, d, dst, a, cap, half);
+            }
+            let native = !pv8 || be.pv8_native(d);
+            let (want, slack) = if pv8 && native {
+                // The oracle over the cache's valid rows as the CPU holds them.
+                let pk = pack_rows(&cpu.download(&ckc), heads, valid, cap, d);
+                let pv = pack_rows(&cpu.download(&cvc), heads, valid, cap, d);
+                let (w, s) = attention_pv8_reference_slack(&q, &pk, &pv, heads, sq, valid, d);
+                (w, Some(s))
+            } else {
+                cpu.attention_kv_qk8(&cq, &ckc, &cvc, heads, sq, valid, cap, d, half, false, &co);
+                (cpu.download(&co), None)
+            };
+            let name = format!(
+                "kv cache {} h{heads} {sq}x{valid}/{cap} d{d}{}{}",
+                if pv8 { "qk8+pv8" } else { "qk8" },
+                if half { " f16" } else { "" },
+                if native { "" } else { " (bf16 P·V here)" }
+            );
+            slack_case(p, name, be.download(&go), want, slack);
+        }
+    }
+}
+
+/// The tiny graph at head_dim 64: the 8-bit tensor-core kernels' smallest
+/// head size, so the model-level cases below run them on CUDA.
+fn tiny_d64() -> WanConfig {
+    WanConfig {
+        head_dim: 64,
+        ..WanConfig::tiny()
+    }
+}
+
+/// The 8-bit recipes through the model: a dense tiny DiT (3 DMD steps), a
+/// rolling-cache rollout (four 2-frame blocks through a 5-frame cache, the
+/// cache 16-bit where the backend stores one) and a MemRoPE rollout (keys
+/// rotated into the scratch every forward), each with `qk8` and with `pv8`,
+/// GPU latents vs the CPU's. The roundings follow the cache as it fills and
+/// rolls (means and scales over the keys attended).
+fn attn8_models<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::causal::{CausalConfig, CausalRollout, Memory};
+    use longlive_core::attn8::Attn8;
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = tiny_d64();
+    let src = Synthetic { seed: 3 };
+    let embeds = Rng::new(5).normal(cfg.text_len * cfg.text_dim);
+    for a8 in [Attn8::Qk8, Attn8::Pv8] {
+        let tag = match a8 {
+            Attn8::Pv8 if !be.pv8_native(cfg.head_dim) => "qk8+pv8 (bf16 P·V here)",
+            Attn8::Pv8 => "qk8+pv8",
+            _ => "qk8",
+        };
+        let mut gd = WanDit::load(be, cfg.clone(), &src).unwrap();
+        let mut cd = WanDit::load(cpu, cfg.clone(), &src).unwrap();
+        gd.set_attn8(a8);
+        // The CPU runs the recipe the device runs.
+        cd.set_attn8(if be.pv8_native(cfg.head_dim) {
+            a8
+        } else {
+            Attn8::Qk8
+        });
+        // Dense DiT.
+        let opt = Options {
+            geometry: Geometry {
+                width: 64,
+                height: 32,
+                frames: 9,
+            },
+            seed: 11,
+            ffn_chunk: 7,
+            tae_chunk: 2,
+            attention: Some(crate::dit::Attention::Dense),
+        };
+        let (gp, cp) = (
+            Pipeline {
+                dit: gd,
+                tae: None,
+                schedule: DmdSchedule::fastwan_1_3b(),
+            },
+            Pipeline {
+                dit: cd,
+                tae: None,
+                schedule: DmdSchedule::fastwan_1_3b(),
+            },
+        );
+        let (mut t1, mut t2) = (Timings::default(), Timings::default());
+        let gl = gp.denoise(be, &embeds, &opt, &mut t1).unwrap();
+        let cl = cp.denoise(cpu, &embeds, &opt, &mut t2).unwrap();
+        p.record(format!("tiny DiT d64 {tag}, 3 DMD steps (latent)"), gl, cl);
+        let (gpr, cpr) = (
+            gp.dit.prepare_prompt(be, &embeds),
+            cp.dit.prepare_prompt(cpu, &embeds),
+        );
+        let base = CausalConfig {
+            block_frames: 2,
+            cap_frames: 5,
+            sink_frames: 1,
+            timesteps: CausalConfig::self_forcing().timesteps,
+            ..CausalConfig::self_forcing()
+        };
+        let rolling = CausalConfig {
+            half_kv: true,
+            memory: Memory::Window,
+            ..base.clone()
+        };
+        let memrope = CausalConfig {
+            cap_frames: 7,
+            memory: Memory::MemRope {
+                alpha_long: 0.01,
+                alpha_short: 0.1,
+            },
+            ..base
+        };
+        for (ccfg, blocks, what) in [(rolling, 4, "rolling cache"), (memrope, 6, "MemRoPE")] {
+            let mut g = CausalRollout::new(be, &gp.dit, ccfg.clone(), (4, 6), 7, 21).unwrap();
+            let mut c = CausalRollout::new(cpu, &cp.dit, ccfg, (4, 6), 7, 21).unwrap();
+            let (mut gl, mut cl) = (Vec::new(), Vec::new());
+            for _ in 0..blocks {
+                let x = g.next_block(be, &gpr).unwrap();
+                gl.extend(be.download(x));
+                let x = c.next_block(cpu, &cpr).unwrap();
+                cl.extend(cpu.download(x));
+            }
+            p.record(
+                format!("tiny causal rollout d64 {tag}, {blocks} blocks, {what} (latent)"),
+                gl,
+                cl,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1914,7 +2773,7 @@ mod tests {
         let cfg = WanConfig::tiny();
         let pipe = Pipeline {
             dit: WanDit::load(&cpu, cfg.clone(), &src).unwrap(),
-            tae: TaeHv::load(&cpu, TaeConfig::tiny(), &src).unwrap(),
+            tae: Some(TaeHv::load(&cpu, TaeConfig::tiny(), &src).unwrap()),
             schedule: DmdSchedule::fastwan_1_3b(),
         };
         let g = Geometry {
@@ -1923,12 +2782,13 @@ mod tests {
             frames: 17,
         };
         let (lt, lh, lw) = g.latent_for(&cfg);
-        let c = pipe.tae.cfg.latent_channels;
+        let tae = pipe.tae.as_ref().unwrap();
+        let c = tae.cfg.latent_channels;
         let latent = Rng::new(4).normal(c * lt * lh * lw);
         let mut t = Timings::default();
         let video = pipe.decode(&cpu, &latent, &g, 2, &mut t);
         // Reference: decode_chunk per chunk, then the old f32 → u8 loop.
-        let mut st = pipe.tae.state();
+        let mut st = tae.state();
         let mut want = Vec::new();
         let plane = lh * lw;
         for f0 in (0..lt).step_by(2) {
@@ -1939,7 +2799,7 @@ mod tests {
                     z.extend_from_slice(&latent[(ch * lt + f) * plane..][..plane]);
                 }
             }
-            let fr = pipe.tae.decode_chunk(&cpu, &mut st, &z, nfr, lh, lw);
+            let fr = tae.decode_chunk(&cpu, &mut st, &z, nfr, lh, lw);
             let px = fr.width * fr.height;
             for f in 0..fr.frames {
                 for i in 0..px {

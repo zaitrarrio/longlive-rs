@@ -284,6 +284,32 @@ pub fn avg_down_pad(t: usize, ft: usize) -> usize {
     (ft - t % ft) % ft
 }
 
+/// [`Backend::dup_up3d`]'s output `(channels, frames, h, w)` for an input
+/// `[t, c, h, w]`; panics on a shape the op does not take (the repeated
+/// channels must split into `st·sh·sw` groups, and some frame must remain).
+pub fn dup_up_dims(
+    c: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    stride: (usize, usize, usize),
+    repeats: usize,
+    drop_front: usize,
+) -> (usize, usize, usize, usize) {
+    let (st, sh, sw) = stride;
+    let f = st * sh * sw;
+    assert!(
+        f > 0 && repeats > 0 && (c * repeats).is_multiple_of(f),
+        "dup_up3d: {c} channels × {repeats} do not split by {stride:?}"
+    );
+    assert!(
+        t > 0 && drop_front < t * st,
+        "dup_up3d: dropping {drop_front} of {} frames",
+        t * st
+    );
+    (c * repeats / f, t * st - drop_front, h * sh, w * sw)
+}
+
 pub trait Backend {
     /// A flat device buffer of activations.
     type Buf;
@@ -322,6 +348,17 @@ pub trait Backend {
     /// A 4-bit weight-only matrix: the same contract as [`Backend::weight_q8`]
     /// with `weight(&q.dequantize())`.
     fn weight_q4(&self, q: &crate::quant::Q4) -> Self::Weight;
+    /// MXFP8 W8A8 ([`crate::quant::Mxfp8`]): [`Backend::linear`] with this
+    /// weight must equal the f32 GEMM of `q.dequantize()` against
+    /// [`crate::quant::Mxfp8::round_rows`] of the call's activations (the
+    /// CPU reference does exactly that; CUDA runs the FP8 tensor cores on
+    /// sm_100+ and the same rounding in bf16 below; WebGPU emulates).
+    fn weight_mxfp8(&self, q: &crate::quant::Mxfp8) -> Self::Weight;
+    /// NVFP4 ([`crate::quant::Nvfp4`]): `linear` must equal the f32 GEMM of
+    /// `q.dequantize()` against the activations, rounded first by
+    /// [`crate::quant::Nvfp4::round_rows`] over the whole call when
+    /// `q.act4` (W4A4), as they are otherwise (W4A16).
+    fn weight_nvfp4(&self, q: &crate::quant::Nvfp4) -> Self::Weight;
     /// Wait for queued work (timing only; downloads synchronise themselves).
     fn sync(&self);
 
@@ -331,6 +368,9 @@ pub trait Backend {
         None
     }
     fn profile_reset(&self) {}
+    /// Time what follows under `phase`, reported as a table of its own (CUDA;
+    /// elsewhere a no-op, one table). Diagnostics only: changes no output.
+    fn profile_phase(&self, _phase: &str) {}
 
     // ---- transformer -----------------------------------------------------
     /// `y[y_row + i, :] = act(x[x_row + i, :] · Wᵀ + b)` for `i < rows`.
@@ -503,6 +543,98 @@ pub trait Backend {
         self.attention(q, k, v, heads, sq, sk, head_dim, out);
     }
 
+    // ---- 4-bit K/V cache (the LongLive 2.0 NVFP4 release's `kv_quant`) ----
+    /// Quantize rows `from .. from + len` of every head of `src` (`[heads,
+    /// n, d]`) into the 4-bit cache `dst` (an [`Backend::alloc_words`]
+    /// buffer of [`crate::quant::kv4_words`]`(heads, stride, d)` words, laid
+    /// out as [`crate::quant::Kv4Layout`]) at row `dst_row` of each head,
+    /// FourOverSix with one maximum over rows `blk.0 .. blk.0 + blk.1` of
+    /// every head (the cache block's), the values rounded to bf16 first:
+    /// [`crate::quant::kv4_quantize`] bit for bit. Each written row's slot
+    /// in the maxima gets that maximum. `d % 64 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn kv4_store(
+        &self,
+        src: &Self::Buf,
+        n: usize,
+        blk: (usize, usize),
+        from: usize,
+        len: usize,
+        heads: usize,
+        d: usize,
+        dst: &Self::Buf,
+        dst_row: usize,
+        stride: usize,
+    );
+    /// Rows `row .. row + len` of every head of the 4-bit cache `src`
+    /// (`stride` rows per head) decoded as [`crate::quant::kv4_value`] into
+    /// `dst` (`[heads, dst_stride, d]`, the backend's activations) at row
+    /// `dst_row` of each head.
+    #[allow(clippy::too_many_arguments)]
+    fn kv4_load(
+        &self,
+        src: &Self::Buf,
+        heads: usize,
+        d: usize,
+        stride: usize,
+        row: usize,
+        len: usize,
+        dst: &Self::Buf,
+        dst_row: usize,
+        dst_stride: usize,
+    );
+    // ---- end 4-bit K/V cache
+
+    /// [`Backend::attention`] with INT8 Q·Kᵀ ([`crate::attn8`]): equal to
+    /// `attention` of [`crate::attn8::attn_qk8_round`]'s copies of Q and K
+    /// up to the backend's rounding (CUDA runs int8 tensor cores on the same
+    /// codes; the CPU and WebGPU round and run the exact kernel). With `pv8`
+    /// the P·V half runs in FP8 too and the oracle is
+    /// [`crate::attn8::attention_pv8_reference`] (where
+    /// [`Backend::pv8_native`] is false the backend runs bf16 P·V instead).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_qk8(
+        &self,
+        q: &Self::Buf,
+        k: &Self::Buf,
+        v: &Self::Buf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        head_dim: usize,
+        pv8: bool,
+        out: &Self::Buf,
+    );
+    /// [`Backend::attention_kv`] with the 8-bit recipes of
+    /// [`Backend::attention_qk8`]: means and scales over the `sk` valid rows
+    /// of each head. Called under the same rule as `attention_kv`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_kv_qk8(
+        &self,
+        q: &Self::Buf,
+        k: &Self::Buf,
+        v: &Self::Buf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        stride: usize,
+        head_dim: usize,
+        half: bool,
+        pv8: bool,
+        out: &Self::Buf,
+    ) {
+        assert!(
+            stride == sk && !half,
+            "attention_kv_qk8: this backend reads only full f32 caches (kv_caps)"
+        );
+        self.attention_qk8(q, k, v, heads, sq, sk, head_dim, pv8, out);
+    }
+    /// Whether `pv8` runs FP8 P·V at this head dim (CUDA before sm_89 has no
+    /// FP8 tensor cores: it warns and runs INT8 Q·Kᵀ with bf16 P·V).
+    fn pv8_native(&self, _head_dim: usize) -> bool {
+        true
+    }
+
     /// Whether [`Backend::vsa_attention`] can run at this head dim on this
     /// device (WebGPU needs its flash kernel: head_dim % 16 == 0, ≤ 128, and
     /// enough workgroup memory).
@@ -671,6 +803,31 @@ pub trait Backend {
         w: usize,
         stride: (usize, usize, usize),
         group: usize,
+        add: Option<&Self::Buf>,
+        out: &Self::Buf,
+    );
+
+    /// diffusers `DupUp3D` (+ a residual), frame-major, the inverse
+    /// rearrangement of [`Backend::avg_down3d`]: every channel of `x` `[t, c,
+    /// h, w]` repeated `repeats` times, then depth-to-space by `(st, sh, sw)`
+    /// (output channel `co` at frame `T·st + kt`, row `y·sh + kh`, column
+    /// `x·sw + kw` reads input channel `(((co·st + kt)·sh + kh)·sw + kw) /
+    /// repeats` at `(T, y, x)`); the first `drop_front` of the `t·st` frames
+    /// are dropped (the first chunk's `st − 1`), and `add` (shaped like the
+    /// output) is added when given. `out` is `[t·st − drop_front, c·repeats /
+    /// (st·sh·sw), h·sh, w·sw]`. With `repeats` 1 this is ltx-rs's
+    /// `depth_to_space3d` on a frame-major volume.
+    #[allow(clippy::too_many_arguments)]
+    fn dup_up3d(
+        &self,
+        x: &Self::Buf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        repeats: usize,
+        drop_front: usize,
         add: Option<&Self::Buf>,
         out: &Self::Buf,
     );

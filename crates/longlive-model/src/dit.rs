@@ -23,7 +23,7 @@ use longlive_core::{
     Result,
     backend::{Act, Backend, ModLayout, NormKind},
     config::WanConfig,
-    quant::{Q4, Q8, Stored, WeightQuant},
+    quant::{Fp4Recipe, Mxfp8, Nvfp4, Q4, Q8, Stored, WeightQuant},
     rope::rope_table,
     timestep::{matvec, silu, sinusoid},
     weights::WeightSource,
@@ -54,6 +54,7 @@ fn load_linear<B: Backend>(
 ) -> Result<Linear<B>> {
     let err = |m: String| longlive_core::Error::Weights(m);
     let (mut w, mut b, mut stored, mut rows, mut cols) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
+    let mut part_rows = Vec::with_capacity(keys.len());
     for k in keys {
         let shape = shapes
             .get(&format!("{k}.weight"))
@@ -64,6 +65,7 @@ fn load_linear<B: Backend>(
                 let (r, c) = match &s {
                     Stored::Q8(q) => (q.rows, q.cols),
                     Stored::Q4(q) => (q.rows, q.cols),
+                    Stored::Nvfp4(q) => (q.rows, q.cols),
                 };
                 if (r, c) != (o, i) {
                     return Err(err(format!("`{k}` is stored {r}x{c}, expected {o}x{i}")));
@@ -73,17 +75,46 @@ fn load_linear<B: Backend>(
             None => w.extend(src.get(&format!("{k}.weight"), shape)?),
         }
         b.extend(src.get(&format!("{k}.bias"), &[o])?);
+        part_rows.push(o);
         rows += o;
         cols = i;
     }
     let w = if stored.is_empty() {
         // Quantize at load per `quant` (groups never span the fused keys, so
-        // this equals quantizing each key, as the exporter does).
-        match quant.for_key(keys[0]) {
+        // this equals quantizing each key, as the exporter does; NVFP4's
+        // tensor scale is the fused matrix's, one alpha per GEMM). `w` is
+        // the source's f32, so a LoRA merged by the source is quantized with
+        // the base, never merged into rounded weights.
+        match quant.for_key(keys[0]).for_cols(cols) {
             WeightQuant::Native => be.weight(&w, rows, cols),
             WeightQuant::Int8 => be.weight_q8(&Q8::quantize(&w, rows, cols)),
             WeightQuant::Int4 { group, hqq, .. } => {
                 be.weight_q4(&Q4::quantize(&w, rows, cols, group, hqq))
+            }
+            WeightQuant::Mxfp8 => be.weight_mxfp8(&Mxfp8::quantize(&w, rows, cols)),
+            WeightQuant::Nvfp4 {
+                act4,
+                recipe: Fp4Recipe::H3,
+            } => be.weight_nvfp4(&Nvfp4::quantize(&w, rows, cols, act4)),
+            WeightQuant::Nvfp4 { act4, recipe } => {
+                // The release recipes: one tensor scale per `nn.Linear`, as
+                // TransformerEngine / FourOverSix quantize each module.
+                let mut at = 0;
+                let parts = part_rows
+                    .iter()
+                    .map(|&o| {
+                        let q = Nvfp4::quantize_with(
+                            &w[at * cols..(at + o) * cols],
+                            o,
+                            cols,
+                            act4,
+                            recipe,
+                        );
+                        at += o;
+                        q
+                    })
+                    .collect();
+                be.weight_nvfp4(&Nvfp4::concat(parts).expect("parts of one recipe"))
             }
         }
     } else if stored.len() != keys.len() {
@@ -108,8 +139,26 @@ fn load_linear<B: Backend>(
                 })
                 .collect(),
         ))
+    } else if stored.iter().all(|s| matches!(s, Stored::Nvfp4(_))) {
+        // A stored file decides its codes; `--weights nvfp4-*` may choose the
+        // activation side (default: the release's FourOverSix W4A4).
+        let mut q = Nvfp4::concat(
+            stored
+                .into_iter()
+                .map(|s| match s {
+                    Stored::Nvfp4(q) => q,
+                    _ => unreachable!(),
+                })
+                .collect(),
+        )
+        .ok_or_else(|| err(format!("{keys:?}: NVFP4 parts do not stack")))?;
+        if let WeightQuant::Nvfp4 { act4, recipe } = quant.for_key(keys[0]) {
+            q.act4 = act4;
+            q.recipe = recipe;
+        }
+        be.weight_nvfp4(&q)
     } else {
-        return Err(err(format!("{keys:?}: mixed int8 / int4 storage")));
+        return Err(err(format!("{keys:?}: mixed int8 / int4 / nvfp4 storage")));
     };
     Ok(Linear {
         w,
@@ -161,6 +210,9 @@ pub struct WanDit<B: Backend> {
     blocks: Vec<Block<B>>,
     proj_out: Linear<B>,
     time: TimeEmbed,
+    /// 8-bit self-attention ([`longlive_core::attn8`], `--attn8`): dense and
+    /// K/V-cached self-attention only; cross-attention and VSA are unchanged.
+    attn8: longlive_core::attn8::Attn8,
 }
 
 /// Per-step conditioning, on the device: one `[6, dim]` table per block and
@@ -336,6 +388,7 @@ impl<B: Backend> DitBuilder<B> {
             blocks: self.blocks,
             time,
             cfg,
+            attn8: Default::default(),
         })
     }
 }
@@ -482,6 +535,17 @@ impl<B: Backend> WanDit<B> {
             })
             .collect();
         Prompt { kv }
+    }
+
+    /// Set the self-attention's 8-bit recipe ([`longlive_core::attn8`]):
+    /// dense and K/V-cached self-attention run INT8 Q·Kᵀ (and FP8 P·V with
+    /// `Pv8`); cross-attention to the text and VSA layers are unchanged.
+    pub fn set_attn8(&mut self, attn8: longlive_core::attn8::Attn8) {
+        self.attn8 = attn8;
+    }
+
+    pub fn attn8(&self) -> longlive_core::attn8::Attn8 {
+        self.attn8
     }
 
     /// Whether every block carries `to_gate_compress` (a VSA checkpoint).
@@ -689,7 +753,7 @@ impl<B: Backend> WanDit<B> {
             match (&ws.vsa, &bl.gate) {
                 _ if cache.is_some() => {
                     let cache = cache.expect("checked");
-                    cache.attend(be, li, &ws.q, &ws.k, &ws.v, s, &ws.attn);
+                    cache.attend(be, li, &ws.q, &ws.k, &ws.v, s, &ws.attn, self.attn8);
                 }
                 (Some(vsa), Some(gate)) => {
                     // The gate is to_gate_compress of the same normed input,
@@ -707,7 +771,10 @@ impl<B: Backend> WanDit<B> {
                     be.head_split(&ws.tmp, s, d, 0, nh, hd, None, None, eps, &ws.g);
                     be.vsa_attention(&ws.q, &ws.k, &ws.v, &ws.g, vsa, &ws.attn);
                 }
-                _ => be.attention(&ws.q, &ws.k, &ws.v, nh, s, s, hd, &ws.attn),
+                _ => match self.attn8.pv8() {
+                    None => be.attention(&ws.q, &ws.k, &ws.v, nh, s, s, hd, &ws.attn),
+                    Some(pv8) => be.attention_qk8(&ws.q, &ws.k, &ws.v, nh, s, s, hd, pv8, &ws.attn),
+                },
             }
             be.linear(
                 &ws.attn,

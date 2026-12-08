@@ -87,7 +87,7 @@ fn main() {
         let cpu = Cpu;
         let pipe = Pipeline {
             dit: WanDit::load_with(&cpu, cfg.clone(), &file, WeightQuant::Native).unwrap(),
-            tae: TaeHv::load(&cpu, tcfg.clone(), &tsrc).unwrap(),
+            tae: Some(TaeHv::load(&cpu, tcfg.clone(), &tsrc).unwrap()),
             schedule: longlive_core::DmdSchedule::fastwan_1_3b(),
         };
         let opt = Options {
@@ -159,7 +159,7 @@ fn main() {
         // Clip mode at Prompt Studio's 5 s length (21 latent frames: VSA).
         let pipe = Pipeline {
             dit,
-            tae,
+            tae: Some(tae),
             schedule: longlive_core::DmdSchedule::fastwan_1_3b(),
         };
         let opt = Options {

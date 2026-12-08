@@ -105,6 +105,13 @@ pub struct CausalConfig {
     /// of keys and values. Ignored where unsupported, and with MemRoPE (its
     /// `kv_ema` / `rope_heads` / shifts work on f32 caches).
     pub half_kv: bool,
+    /// The LongLive 2.0 NVFP4 release's 4-bit K/V cache (`kv_quant`): cached
+    /// keys and values stored as FourOverSix NVFP4, one maximum per
+    /// `block_frames` chunk of a forward, decoded to the activations'
+    /// precision for each forward while the forward's own block attends to
+    /// itself unrounded ([`Backend::kv4_store`] / [`Backend::kv4_load`]).
+    /// Window cache only, `head_dim % 64 == 0`.
+    pub kv_quant: bool,
     /// The cache policy once it is full.
     pub memory: Memory,
     pub sampler: Sampler,
@@ -149,6 +156,7 @@ impl CausalConfig {
             sink_frames: 3,
             timesteps: [1000.0, 750.0, 500.0, 250.0].map(warp).to_vec(),
             half_kv: false,
+            kv_quant: false,
             memory: Memory::Window,
             sampler: Sampler::Dmd,
             independent_first_frame: false,
@@ -191,6 +199,7 @@ impl CausalConfig {
             sink_frames: 8,
             timesteps: Vec::new(),
             half_kv: false,
+            kv_quant: false,
             memory: Memory::Window,
             sampler: Sampler::UniPc {
                 steps: 4,
@@ -202,6 +211,17 @@ impl CausalConfig {
             shot_clean_recache: false,
             guidance_scale: 1.0,
             switch_recache: false,
+        }
+    }
+
+    /// The LongLive 2.0 NVFP4 releases (`configs/nvfp4/inference_nvfp4.yaml`,
+    /// Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S4 / -S2): the 2.0 rollout
+    /// with `sampling_steps` 4 (S4) or 2 (S2) and the 4-bit K/V cache.
+    pub fn longlive2_nvfp4(steps: usize) -> Self {
+        Self {
+            sampler: Sampler::UniPc { steps, shift: 5.0 },
+            kv_quant: true,
+            ..Self::longlive2()
         }
     }
 
@@ -288,6 +308,20 @@ pub struct KvCache<B: Backend> {
     /// The rank each slot's key was last rotated at (Relative), to skip
     /// re-uploading an unchanged table.
     rel_ranks: Vec<Option<usize>>,
+    /// The 4-bit cache ([`CausalConfig::kv_quant`]); `k` / `v` are then empty.
+    kv4: Option<Kv4Cache<B>>,
+}
+
+/// [`CausalConfig::kv_quant`]'s storage: per layer one word buffer of K and
+/// one of V ([`longlive_core::quant::Kv4Layout`] over `[heads, cap · tpf,
+/// head_dim]`), and one shared full-precision scratch K / V the forward
+/// attends to (the decoded cache with the current block written in raw).
+struct Kv4Cache<B: Backend> {
+    k: Vec<B::Buf>,
+    v: Vec<B::Buf>,
+    scratch: (B::Buf, B::Buf),
+    /// Frames sharing one maximum (`block_frames`).
+    unit: usize,
 }
 
 /// One block's keys and values in every layer, `[heads, frames · tpf,
@@ -372,11 +406,34 @@ impl<B: Backend> KvCache<B> {
         // relative key rotation read the cache as f32 (bf16 on CUDA): no
         // 16-bit cache there.
         let half = cfg.half_kv && can_half && !memrope;
+        let kv4 = if cfg.kv_quant {
+            if cfg.memory != Memory::Window {
+                return Err(Error::Geometry(
+                    "the 4-bit K/V cache needs the window cache (no MemRoPE / Infinity-RoPE)"
+                        .into(),
+                ));
+            }
+            if !head_dim.is_multiple_of(64) {
+                return Err(Error::Geometry(format!(
+                    "the 4-bit K/V cache needs head_dim % 64 == 0, got {head_dim}"
+                )));
+            }
+            let words = longlive_core::quant::kv4_words(heads, cfg.cap_frames * tpf, head_dim);
+            Some(Kv4Cache {
+                k: (0..layers).map(|_| be.alloc_words(words)).collect(),
+                v: (0..layers).map(|_| be.alloc_words(words)).collect(),
+                scratch: (be.alloc(n), be.alloc(n)),
+                unit: cfg.block_frames.max(1),
+            })
+        } else {
+            None
+        };
+        let per_layer = if kv4.is_some() { 0 } else { layers };
         Ok(Self {
-            k: (0..layers).map(|_| be.alloc_kv(n, half)).collect(),
-            v: (0..layers).map(|_| be.alloc_kv(n, half)).collect(),
+            k: (0..per_layer).map(|_| be.alloc_kv(n, half)).collect(),
+            v: (0..per_layer).map(|_| be.alloc_kv(n, half)).collect(),
             // MemRoPE always needs a scratch (rotated keys, the shift).
-            pack: (!strided || memrope).then(|| (be.alloc(n), be.alloc(n))),
+            pack: (kv4.is_none() && (!strided || memrope)).then(|| (be.alloc(n), be.alloc(n))),
             strided,
             half,
             heads,
@@ -396,6 +453,7 @@ impl<B: Backend> KvCache<B> {
             pin: None,
             rel_bank: None,
             rel_ranks: vec![None; cfg.cap_frames],
+            kv4,
         })
     }
 
@@ -616,6 +674,11 @@ impl<B: Backend> KvCache<B> {
     /// Memory blocks hold keys rotated at absolute frames: the window
     /// policy only.
     fn check_blocks_op(&self) -> Result<()> {
+        if self.kv4.is_some() {
+            return Err(Error::Geometry(
+                "memory blocks are read from a full-precision cache (no 4-bit K/V cache)".into(),
+            ));
+        }
         if self.memory != Memory::Window {
             return Err(Error::Geometry(
                 "memory blocks need the window cache (keys rotated before they are stored)".into(),
@@ -843,6 +906,7 @@ impl<B: Backend> KvCache<B> {
 
     /// Write layer `li`'s block keys/values (`[heads, n, d]`) into their
     /// slots, then attend `q` to every valid cache entry into `out`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend(
         &self,
         be: &B,
@@ -852,9 +916,21 @@ impl<B: Backend> KvCache<B> {
         v: &B::Buf,
         n: usize,
         out: &B::Buf,
+        attn8: longlive_core::attn8::Attn8,
     ) {
         let (hd, tpf, heads) = (self.head_dim, self.tpf, self.heads);
+        // The 8-bit recipes ([`longlive_core::attn8`]) over the attended keys:
+        // the cache's valid rows, the block's own included.
+        let attn_kv =
+            |k: &B::Buf, v: &B::Buf, sk: usize, stride: usize, half: bool| match attn8.pv8() {
+                None => be.attention_kv(q, k, v, heads, n, sk, stride, hd, half, out),
+                Some(pv8) => be.attention_kv_qk8(q, k, v, heads, n, sk, stride, hd, half, pv8, out),
+            };
         let stride = self.cap * tpf;
+        if let Some(q4) = &self.kv4 {
+            self.attend_kv4(be, q4, li, q, k, v, n, out);
+            return;
+        }
         // One store per run of slots, all heads at once.
         for r in &self.runs {
             let (from, len, row) = (r.from * tpf, r.frames * tpf, r.slot * tpf);
@@ -922,7 +998,7 @@ impl<B: Backend> KvCache<B> {
                 }
                 pv
             };
-            be.attention_kv(q, pk, v, heads, n, rows, kstride, hd, false, out);
+            attn_kv(pk, v, rows, kstride, false);
             return;
         }
         assert!(
@@ -930,18 +1006,7 @@ impl<B: Backend> KvCache<B> {
             "MemRoPE cache without its key RoPE table"
         );
         if valid == self.cap || self.strided {
-            be.attention_kv(
-                q,
-                &self.k[li],
-                &self.v[li],
-                heads,
-                n,
-                valid * tpf,
-                stride,
-                hd,
-                self.half,
-                out,
-            );
+            attn_kv(&self.k[li], &self.v[li], valid * tpf, stride, self.half);
         } else {
             // Pack the prefix so each head is contiguous (f32 caches only).
             let (pk, pv) = self.pack.as_ref().expect("a packing cache");
@@ -950,7 +1015,112 @@ impl<B: Backend> KvCache<B> {
                 be.copy(&self.k[li], h * stride * hd, pk, h * len, len);
                 be.copy(&self.v[li], h * stride * hd, pv, h * len, len);
             }
-            be.attention(q, pk, pv, heads, n, valid * tpf, hd, out);
+            match attn8.pv8() {
+                None => be.attention(q, pk, pv, heads, n, valid * tpf, hd, out),
+                Some(pv8) => be.attention_qk8(q, pk, pv, heads, n, valid * tpf, hd, pv8, out),
+            }
+        }
+    }
+}
+
+impl<B: Backend> KvCache<B> {
+    /// [`KvCache::attend`] over the 4-bit cache (the release's `kv_quant`):
+    /// the block's K/V go raw into the scratch and FourOverSix-quantized into
+    /// their slots (one maximum per `unit` frames of the forward), every
+    /// other valid slot is decoded into the scratch, and `q` attends to it.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_kv4(
+        &self,
+        be: &B,
+        q4: &Kv4Cache<B>,
+        li: usize,
+        q: &B::Buf,
+        k: &B::Buf,
+        v: &B::Buf,
+        n: usize,
+        out: &B::Buf,
+    ) {
+        let (hd, tpf, heads) = (self.head_dim, self.tpf, self.heads);
+        let stride = self.cap * tpf;
+        let valid = self.frames();
+        debug_assert!(
+            self.slot_frame[..valid].iter().all(Option::is_some),
+            "cached frames must be a prefix of the slots"
+        );
+        // The scratch keeps the cache's layout where attention reads it in
+        // place (or the cache is full), else the valid prefix packed per head.
+        let in_place = self.strided || valid == self.cap;
+        let ds = if in_place { stride } else { valid * tpf };
+        let (sk, sv) = &q4.scratch;
+        let frames = n / tpf;
+        let mut current = vec![false; self.cap];
+        for r in &self.runs {
+            for j in 0..r.frames {
+                current[r.slot + j] = true;
+            }
+            for (src, store, scr) in [(k, &q4.k[li], sk), (v, &q4.v[li], sv)] {
+                be.kv_store(
+                    src,
+                    n,
+                    r.from * tpf,
+                    r.frames * tpf,
+                    heads,
+                    hd,
+                    scr,
+                    r.slot * tpf,
+                    ds,
+                    false,
+                );
+                // Split the run at the forward's `unit`-frame chunks: each
+                // chunk is one cache block of the release, one maximum.
+                let mut f = r.from;
+                while f < r.from + r.frames {
+                    let u0 = f / q4.unit * q4.unit;
+                    let u1 = (u0 + q4.unit).min(frames);
+                    let end = u1.min(r.from + r.frames);
+                    be.kv4_store(
+                        src,
+                        n,
+                        (u0 * tpf, (u1 - u0) * tpf),
+                        f * tpf,
+                        (end - f) * tpf,
+                        heads,
+                        hd,
+                        store,
+                        (r.slot + f - r.from) * tpf,
+                        stride,
+                    );
+                    f = end;
+                }
+            }
+        }
+        // Decode the other valid slots, run by run.
+        let mut s = 0;
+        while s < valid {
+            if current[s] {
+                s += 1;
+                continue;
+            }
+            let e = (s..valid).find(|&e| current[e]).unwrap_or(valid);
+            for (store, scr) in [(&q4.k[li], sk), (&q4.v[li], sv)] {
+                be.kv4_load(
+                    store,
+                    heads,
+                    hd,
+                    stride,
+                    s * tpf,
+                    (e - s) * tpf,
+                    scr,
+                    s * tpf,
+                    ds,
+                );
+            }
+            s = e;
+        }
+        if in_place {
+            be.attention_kv(q, sk, sv, heads, n, valid * tpf, stride, hd, false, out);
+        } else {
+            be.attention(q, sk, sv, heads, n, valid * tpf, hd, out);
         }
     }
 }

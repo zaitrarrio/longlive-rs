@@ -4,6 +4,7 @@
 //! [`backend::Backend`]; the CPU reference, WebGPU and CUDA backends implement
 //! that one op vocabulary. Nothing here allocates device memory.
 
+pub mod attn8;
 pub mod backend;
 pub mod config;
 pub mod export;

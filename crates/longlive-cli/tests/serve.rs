@@ -19,6 +19,10 @@ impl Drop for Engine {
 }
 
 fn start(variant: &str) -> Engine {
+    start_with(variant, &[])
+}
+
+fn start_with(variant: &str, extra: &[&str]) -> Engine {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -35,6 +39,7 @@ fn start(variant: &str) -> Engine {
             variant,
         ])
         .args(["--addr", &addr, "--max-seconds", "40"])
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -263,6 +268,27 @@ fn longlive2_cuts_with_anchor_memory() {
     assert_eq!(v["shots"][3]["recall"], 1);
     assert_eq!(v["blocks_done"], 5);
     assert_eq!(e.frames(id), v["frames"].as_u64().unwrap() as usize);
+}
+
+/// `--decoder vae`: the engine decodes each block with the (tiny) Wan VAE,
+/// in order, `4 · 8 − 3` frames for the first 8-frame block and 32 after.
+#[test]
+fn wan_vae_decoder_on_the_engine() {
+    let e = start_with("longlive2", &["--decoder", "vae"]);
+    assert_eq!(e.get("/api/info")["decoder"], "vae");
+    let id = e
+        .post(
+            "/api/generate",
+            json!({"shots": [{"prompt": "a fox", "seconds": 2.0}], "seed": 1}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let v = e.wait(id, "done");
+    let blocks = v["blocks_done"].as_u64().unwrap() as usize;
+    assert!(blocks >= 1, "{v}");
+    assert_eq!(v["frames"].as_u64().unwrap() as usize, 32 * blocks - 3);
+    assert_eq!(e.frames(id), 32 * blocks - 3);
 }
 
 /// A production: shots arrive while it streams, it waits at the end of its

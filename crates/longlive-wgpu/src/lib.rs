@@ -11,6 +11,7 @@
 //! a host write or read flushes first, so queue ordering always matches
 //! program order.
 
+mod attn8;
 #[cfg(target_arch = "wasm32")]
 mod canvas;
 #[cfg(target_arch = "wasm32")]
@@ -18,7 +19,7 @@ pub use canvas::CanvasView;
 
 use longlive_core::backend::{
     Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
-    avg_down_pad,
+    avg_down_pad, dup_up_dims,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -56,7 +57,35 @@ const VSA_COARSE: &str = include_str!("shaders/vsa_coarse.wgsl");
 const CONV3D: &str = include_str!("shaders/conv3d.wgsl");
 const CHANNEL_NORM: &str = include_str!("shaders/channel_norm.wgsl");
 const AVG_DOWN3D: &str = include_str!("shaders/avg_down3d.wgsl");
+const DUP_UP3D: &str = include_str!("shaders/dup_up3d.wgsl");
 const ATTN_WIDE: &str = include_str!("shaders/attn_wide.wgsl");
+// ---- MXFP8 / NVFP4 (block-scaled linears) ----
+const MX_ACT: &str = include_str!("shaders/mx_act.wgsl");
+const NV_AMAX: &str = include_str!("shaders/nv_amax.wgsl");
+const NV_ACT: &str = include_str!("shaders/nv_act.wgsl");
+// The LongLive 2.0 NVFP4 release: shared FP4 helpers and the 4-bit K/V cache.
+const FP4: &str = include_str!("shaders/fp4.wgsl");
+const KV4_AMAX: &str = include_str!("shaders/kv4_amax.wgsl");
+const KV4_STORE: &str = include_str!("shaders/kv4_store.wgsl");
+const KV4_LOAD: &str = include_str!("shaders/kv4_load.wgsl");
+/// Decoders the MXFP8 / NVFP4 GEMMs' `load_w` calls, powers of two by bitcast.
+const BLOCKFP_DECODE: &str = "
+fn e4m3_val(b: u32) -> f32 {
+    let e = (b >> 3u) & 15u;
+    let m = b & 7u;
+    var v = f32(m) * (1.0 / 512.0);
+    if (e != 0u) { v = bitcast<f32>(((e + 120u) << 23u) | (m << 20u)); }
+    if ((b & 0x80u) != 0u) { v = -v; }
+    return v;
+}
+fn e2m1_val(c: u32) -> f32 {
+    let m = c & 7u;
+    var v = f32(m) * 0.5;
+    if (m >= 2u) { v = bitcast<f32>((((m >> 1u) + 126u) << 23u) | ((m & 1u) << 22u)); }
+    if ((c & 8u) != 0u) { v = -v; }
+    return v;
+}
+";
 /// Shared memory the flash kernel declares (Q|K panel, S tile, row state).
 const FLASH_SHARED: u32 = 2048 * 4 + 4160 * 4 + 5 * 64 * 4;
 
@@ -277,8 +306,21 @@ pub struct GWeight {
     f16: bool,
     /// Weight-only quantized: `buf` holds the codes, this buffer the
     /// per-group scales (Q8) or interleaved scale / zero pairs (Q4), then the
-    /// group size.
+    /// group size (for NVFP4 the tensor scale's f32 bits).
     quant: Option<(Quant, GBuf, usize)>,
+    /// What the GEMM does to the activations first (MXFP8 W8A8, NVFP4 W4A4).
+    act: ActRound,
+}
+
+/// The activation side of a block-scaled format: rounded through
+/// `mx_act.wgsl` / `nv_amax.wgsl` + `nv_act.wgsl` into a scratch copy before
+/// the GEMM (the oracles are `Mxfp8::round_rows` / `Nvfp4::round_rows`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActRound {
+    None,
+    Mx,
+    /// NVFP4 under a [`longlive_core::quant::Fp4Recipe`] (its id).
+    Nv(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -287,6 +329,13 @@ enum Quant {
     Q8,
     /// [`longlive_core::quant::Q4`]: 8 codes per word.
     Q4,
+    /// [`longlive_core::quant::Mxfp8`]: E4M3 codes 4 per word, the E8M0
+    /// scales row-major 4 per word.
+    Mx,
+    /// [`longlive_core::quant::Nvfp4`]: E2M1 codes 8 per word (even column
+    /// low), the E4M3 scales row-major 4 per word, then one tensor scale per
+    /// row (f32 bits; a fused q / k / v keeps one per part) from word `p._p`.
+    Nv,
 }
 
 struct Pending {
@@ -617,6 +666,92 @@ impl Wgpu {
                 "let c = f32((w[i >> 3u] >> ((i & 7u) * 4u)) & 15u); \
                  let g = wsz[i / p._p]; return (c - g.y) * g.x;",
             )
+    }
+
+    /// The MXFP8 GEMM: E4M3 codes 4 per word, one E8M0 byte per 32 columns
+    /// (row-major, 4 per word at binding 5), `code · 2^(byte − 127)`.
+    fn mx_src(src: &str) -> String {
+        src.replace("{W_TYPE}", "u32")
+            .replace(
+                "fn load_w(",
+                &format!(
+                    "@group(0) @binding(5) var<storage, read> wsc: array<u32>;\n{BLOCKFP_DECODE}\nfn load_w("
+                ),
+            )
+            .replace(
+                "{W_LOAD}",
+                "let c = (w[i >> 2u] >> ((i & 3u) * 8u)) & 255u; let g = i >> 5u; \
+                 let s = (wsc[g >> 2u] >> ((g & 3u) * 8u)) & 255u; \
+                 return e4m3_val(c) * select(bitcast<f32>(s << 23u), bitcast<f32>(0x400000u), s == 0u);",
+            )
+    }
+
+    /// The NVFP4 GEMM: E2M1 codes 8 per word, one E4M3 byte per 16 columns
+    /// (row-major, 4 per word at binding 5), `(e2m1 · e4m3) · alpha` with the
+    /// row's tensor scale at word `p._p + row` of the same binding (the CPU's
+    /// operation order).
+    fn nv_src(src: &str) -> String {
+        src.replace("{W_TYPE}", "u32")
+            .replace(
+                "fn load_w(",
+                &format!(
+                    "@group(0) @binding(5) var<storage, read> wsc: array<u32>;\n{BLOCKFP_DECODE}\nfn load_w("
+                ),
+            )
+            .replace(
+                "{W_LOAD}",
+                "let c = (w[i >> 3u] >> ((i & 7u) * 4u)) & 15u; let g = i >> 4u; \
+                 let s = (wsc[g >> 2u] >> ((g & 3u) * 8u)) & 255u; \
+                 return e2m1_val(c) * e4m3_val(s) * bitcast<f32>(wsc[p._p + i / p.k]);",
+            )
+    }
+
+    /// Bytes packed 4 per little-endian word (zero padded).
+    fn upload_bytes(&self, bytes: &[u8]) -> GBuf {
+        let words: Vec<u32> = bytes
+            .chunks(4)
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .fold(0u32, |a, (j, &v)| a | (u32::from(v) << (8 * j)))
+            })
+            .collect();
+        self.upload_u32(&words)
+    }
+
+    /// MXFP8 W8A8's activation side into `out` (`[rows, k]`): every 32-column
+    /// block of `x[x_row..]` rounded as `Mxfp8::round_rows` does.
+    fn mx_round(&self, x: &GBuf, x_row: usize, rows: usize, k: usize, out: &GBuf) {
+        let blocks = rows * k / 32;
+        let pipe = self.pipeline("mx_act", || MX_ACT.to_string());
+        let p = [blocks as u32, (x_row * k) as u32, 0, 0];
+        self.dispatch(&pipe, &p, &[x, out], Self::grid(blocks.div_ceil(256)));
+    }
+
+    /// NVFP4 W4A4's activation side into `out`: the call's maximum (a tree
+    /// of `nv_amax` passes, no atomics), then `nv_act` per 16-column block,
+    /// as `Nvfp4::round_rows` does.
+    fn nv_round(&self, x: &GBuf, x_row: usize, rows: usize, k: usize, recipe: u32, out: &GBuf) {
+        const CHUNK: usize = 4096;
+        let amax_pipe = self.pipeline("nv_amax", || NV_AMAX.to_string());
+        let n = rows * k;
+        let groups = n.div_ceil(CHUNK);
+        let mut cur = self.alloc(groups);
+        let p = [n as u32, (x_row * k) as u32, CHUNK as u32, 1, 0, 0, 0, 0];
+        self.dispatch(&amax_pipe, &p, &[x, &cur], Self::grid(groups));
+        let mut len = groups;
+        while len > 1 {
+            let groups = len.div_ceil(CHUNK);
+            let next = self.alloc(groups);
+            let p = [len as u32, 0, CHUNK as u32, 0, 0, 0, 0, 0];
+            self.dispatch(&amax_pipe, &p, &[&cur, &next], Self::grid(groups));
+            cur = next;
+            len = groups;
+        }
+        let blocks = n / 16;
+        let pipe = self.pipeline("nv_act", || format!("{FP4}\n{NV_ACT}"));
+        let p = [blocks as u32, (x_row * k) as u32, recipe, 0];
+        self.dispatch(&pipe, &p, &[x, &cur, out], Self::grid(blocks.div_ceil(256)));
     }
 
     /// Record one dispatch. `params` is the uniform block as 32-bit words.
@@ -1168,6 +1303,7 @@ impl Backend for Wgpu {
                 cols,
                 f16: true,
                 quant: None,
+                act: ActRound::None,
             }
         } else {
             GWeight {
@@ -1176,6 +1312,7 @@ impl Backend for Wgpu {
                 cols,
                 f16: false,
                 quant: None,
+                act: ActRound::None,
             }
         }
     }
@@ -1195,6 +1332,7 @@ impl Backend for Wgpu {
             cols: q.cols,
             f16: false,
             quant: Some((Quant::Q8, self.upload(&q.scales), q.group)),
+            act: ActRound::None,
         }
     }
 
@@ -1217,6 +1355,59 @@ impl Backend for Wgpu {
             cols: q.cols,
             f16: false,
             quant: Some((Quant::Q4, self.upload(&sz), q.group)),
+            act: ActRound::None,
+        }
+    }
+
+    fn weight_mxfp8(&self, q: &longlive_core::quant::Mxfp8) -> GWeight {
+        GWeight {
+            buf: self.upload_bytes(&q.codes),
+            rows: q.rows,
+            cols: q.cols,
+            f16: false,
+            quant: Some((Quant::Mx, self.upload_bytes(&q.scales_row_major()), 0)),
+            act: ActRound::Mx,
+        }
+    }
+
+    fn weight_nvfp4(&self, q: &longlive_core::quant::Nvfp4) -> GWeight {
+        // The GEMM reads the even column from the low nibble.
+        let swapped;
+        let codes = if q.first_high {
+            swapped = q
+                .packed
+                .iter()
+                .map(|b| b.rotate_left(4))
+                .collect::<Vec<u8>>();
+            &swapped
+        } else {
+            &q.packed
+        };
+        // Scales 4 per word, then each row's tensor scale.
+        let mut words: Vec<u32> = q
+            .scales
+            .chunks(4)
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .fold(0u32, |a, (j, &v)| a | (u32::from(v) << (8 * j)))
+            })
+            .collect();
+        let at = words.len();
+        for (s, e, a) in q.alpha_parts() {
+            words.extend(std::iter::repeat_n(a.to_bits(), e - s));
+        }
+        GWeight {
+            buf: self.upload_bytes(codes),
+            rows: q.rows,
+            cols: q.cols,
+            f16: false,
+            quant: Some((Quant::Nv, self.upload_u32(&words), at)),
+            act: if q.act4 {
+                ActRound::Nv(q.recipe.id())
+            } else {
+                ActRound::None
+            },
         }
     }
 
@@ -1240,6 +1431,22 @@ impl Backend for Wgpu {
         y: &GBuf,
         y_row: usize,
     ) {
+        // MXFP8 W8A8 / NVFP4 W4A4: the activations rounded into a scratch
+        // copy first, then the GEMM decodes the weight codes in `load_w`.
+        let xq;
+        let (x, x_row) = match w.act {
+            ActRound::None => (x, x_row),
+            ActRound::Mx => {
+                xq = self.alloc(rows * w.cols);
+                self.mx_round(x, x_row, rows, w.cols, &xq);
+                (&xq, 0)
+            }
+            ActRound::Nv(recipe) => {
+                xq = self.alloc(rows * w.cols);
+                self.nv_round(x, x_row, rows, w.cols, recipe, &xq);
+                (&xq, 0)
+            }
+        };
         let f16 = w.f16;
         if self.prof.is_some() {
             *self.tag.lock().unwrap() = Some(format!(
@@ -1277,6 +1484,8 @@ impl Backend for Wgpu {
             match kind {
                 Quant::Q8 => self.pipeline(&format!("{name}_q8"), || Self::q8_src(src)),
                 Quant::Q4 => self.pipeline(&format!("{name}_q4"), || Self::q4_src(src)),
+                Quant::Mx => self.pipeline(&format!("{name}_mx8"), || Self::mx_src(src)),
+                Quant::Nv => self.pipeline(&format!("{name}_nv4"), || Self::nv_src(src)),
             }
         } else if half && variant == 4 {
             self.pipeline("linear4h", || LINEAR4H.to_string())
@@ -1464,6 +1673,99 @@ impl Backend for Wgpu {
         );
     }
 
+    // ---- 4-bit K/V cache
+    fn kv4_store(
+        &self,
+        src: &GBuf,
+        n: usize,
+        blk: (usize, usize),
+        from: usize,
+        len: usize,
+        heads: usize,
+        d: usize,
+        dst: &GBuf,
+        dst_row: usize,
+        stride: usize,
+    ) {
+        const CHUNK: usize = 4096;
+        assert!(d.is_multiple_of(64), "kv4 needs head_dim % 64 == 0");
+        if len == 0 {
+            return;
+        }
+        // The block's maximum: a strided first pass, then nv_amax's tree.
+        let total = heads * blk.1 * d;
+        let groups = total.div_ceil(CHUNK).max(1);
+        let mut cur = self.alloc(groups);
+        let pipe = self.pipeline("kv4_amax", || format!("{FP4}\n{KV4_AMAX}"));
+        let p = [heads, n, blk.0, blk.1, d, CHUNK, 0, 0].map(|v| v as u32);
+        self.dispatch(&pipe, &p, &[src, &cur], Self::grid(groups));
+        let amax_pipe = self.pipeline("nv_amax", || NV_AMAX.to_string());
+        let mut len_p = groups;
+        while len_p > 1 {
+            let g = len_p.div_ceil(CHUNK);
+            let next = self.alloc(g);
+            let p = [len_p as u32, 0, CHUNK as u32, 0, 0, 0, 0, 0];
+            self.dispatch(&amax_pipe, &p, &[&cur, &next], Self::grid(g));
+            cur = next;
+            len_p = g;
+        }
+        let lay = longlive_core::quant::Kv4Layout { heads, stride, d };
+        let pipe = self.pipeline("kv4_store", || format!("{FP4}\n{KV4_STORE}"));
+        let items = heads * len * d / 64;
+        let p = [
+            n,
+            from,
+            len,
+            heads,
+            d,
+            dst_row,
+            stride,
+            lay.codes(),
+            lay.codes() + lay.scales(),
+        ]
+        .map(|v| v as u32);
+        self.dispatch(
+            &pipe,
+            &p,
+            &[src, &cur, dst],
+            Self::grid(items.div_ceil(256)),
+        );
+    }
+
+    fn kv4_load(
+        &self,
+        src: &GBuf,
+        heads: usize,
+        d: usize,
+        stride: usize,
+        row: usize,
+        len: usize,
+        dst: &GBuf,
+        dst_row: usize,
+        dst_stride: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let lay = longlive_core::quant::Kv4Layout { heads, stride, d };
+        let pipe = self.pipeline("kv4_load", || format!("{FP4}\n{KV4_LOAD}"));
+        let items = heads * len * d / 8;
+        let p = [
+            heads,
+            d,
+            stride,
+            row,
+            len,
+            dst_row,
+            dst_stride,
+            lay.codes(),
+            lay.codes() + lay.scales(),
+        ]
+        .map(|v| v as u32);
+        self.dispatch(&pipe, &p, &[src, dst], Self::grid(items.div_ceil(256)));
+    }
+    // ---- end 4-bit K/V cache
+
     fn attention_kv(
         &self,
         q: &GBuf,
@@ -1513,6 +1815,39 @@ impl Backend for Wgpu {
             &[q, k, v, out, d0, d0, d0, d0],
             (sq.div_ceil(64) as u32, heads as u32, 1),
         );
+    }
+
+    fn attention_qk8(
+        &self,
+        q: &GBuf,
+        k: &GBuf,
+        v: &GBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        pv8: bool,
+        out: &GBuf,
+    ) {
+        self.attention8(q, k, v, heads, sq, sk, sk, d, false, pv8, out);
+    }
+
+    fn attention_kv_qk8(
+        &self,
+        q: &GBuf,
+        k: &GBuf,
+        v: &GBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        pv8: bool,
+        out: &GBuf,
+    ) {
+        // The roundings read the cache in place, f32 or 16-bit.
+        self.attention8(q, k, v, heads, sq, sk, stride, d, half, pv8, out);
     }
 
     fn attention(
@@ -1975,6 +2310,46 @@ impl Backend for Wgpu {
             co as u32,
             ot as u32,
             add.is_some() as u32,
+        ];
+        self.dispatch(
+            &pipe,
+            &p,
+            &[x, add.unwrap_or(&self.dummy), out],
+            Self::grid(n.div_ceil(256)),
+        );
+    }
+
+    fn dup_up3d(
+        &self,
+        x: &GBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        repeats: usize,
+        drop_front: usize,
+        add: Option<&GBuf>,
+        out: &GBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let (co, ot, oh, ow) = dup_up_dims(c, t, h, w, stride, repeats, drop_front);
+        let n = ot * co * oh * ow;
+        assert!(x.len >= c * t * h * w && out.len >= n, "dup_up3d sizes");
+        let pipe = self.pipeline("dup_up3d", || DUP_UP3D.to_string());
+        let p = [
+            c as u32,
+            h as u32,
+            w as u32,
+            st as u32,
+            sh as u32,
+            sw as u32,
+            repeats as u32,
+            drop_front as u32,
+            co as u32,
+            ot as u32,
+            add.is_some() as u32,
+            0,
         ];
         self.dispatch(
             &pipe,

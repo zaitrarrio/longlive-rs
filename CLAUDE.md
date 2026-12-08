@@ -15,12 +15,15 @@ State and invariants only; the reasoning is in `docs/design.md`.
   op means: CPU reference, WGSL kernel, CUDA kernel, and a case in
   `longlive-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
-  `longlive check --backend <b>` passes on that hardware. 101 / 101 on the
-  CPU and on lavapipe (WebGPU) at 2e-3, including the LongLive cases (1.0
+  `longlive check --backend <b>` passes on that hardware. 201 / 201 on the
+  CPU and on lavapipe (WebGPU) at 2e-3 (the NVFP4 release's recipes, the 4-bit K/V cache and 8-bit attention included), including the LongLive cases (1.0
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
-  sinks, I2V with CFG 3, anchor-memory prefills) and the Wan 2.2 VAE
-  encoder's ops and tiny model (18 cases; the CUDA kernels compile but have
-  not run on a GPU yet); 83 / 83 (before the VAE cases) on an RTX PRO
+  sinks, I2V with CFG 3, anchor-memory prefills), the Wan 2.2 VAE
+  encoder's ops and tiny model (18 cases) and the Wan VAE decoder's
+  (`dup_up3d`, three tiny decoders streamed block by block: 13 cases;
+  201 / 201 on CUDA, below), and the
+  block-scaled formats' linears and tiny DiTs, and the 8-bit attention
+  recipes' ops and tiny models (24 cases); 83 / 83 (before the VAE cases) on an RTX PRO
   6000 Server Edition (sm_120, 595.112.07) for CUDA at 3e-2 and WebGPU
   (Vulkan on the NVIDIA card, not llvmpipe) at 2e-3. Real weights run clean
   there (`docs/runs/2026-12-06-runpod-pro6000-real-weights`): LongLive 1.0
@@ -151,17 +154,58 @@ State and invariants only; the reasoning is in `docs/design.md`.
   single-head mid attention runs `attn_wide`). A JPEG decodes through the
   `image` crate, not libjpeg: a level of difference from PIL is possible;
   PNGs are exact. Not yet run on the real VAE. Decode with TAEHV
-  (`taew2_1` for Wan 2.1, `taew2_2` for 2.2). Large downloads need the
+  (`taew2_1` for Wan 2.1, `taew2_2` for 2.2) or the VAE (below). Large downloads need the
   owner's approval. Converted weights (add-only, sha256.txt):
   EU volume `/workspace/weights/longlive-rs/` and R2
   `fv-weights/weights/longlive-rs/564d3ef-20261206/` (`longlive-1.3b`,
   `-1.3b-lora`, `longlive2-5b`, `taew2_{1,2}`, `plug/wan22-ti2v-5b-{few-
   step,cfg}`); the Wan2.2 text encoder / tokenizer / dense DiT are the
-  volume's `wan22-ti2v-5b/`. Licences differ: LongLive-1.3B cc-by-nc-sa-4.0
+  volume's `wan22-ti2v-5b/`. GPU rounds run on RunPod pods through h3-rs's
+  `scripts/runpod/` (no copy here): with the volume the trees are under
+  `/w/<tree>`; without it (`pod.py GPU - - …`, any data centre) the boot
+  fetches `H3_R2="longlive-rs wan22-ti2v-5b …"` from `fv-weights/weights/`
+  (newest revision folder unless `TREE@REV`) onto `/w/<TREE>` with
+  weights-rs's `weights plan` before READY. `scripts/vast/make_boot.py`
+  pulls its set with `weights plan -j 32` too (`LONGLIVE_WEIGHTS_URL`,
+  curl per file when the CLI fails). Licences differ: LongLive-1.3B cc-by-nc-sa-4.0
   (non-commercial), LongLive-2.0-5B the NVIDIA Open Model License, Plug
   adapters apache-2.0; those trees' files carry a wrong `Apache-2.0`
   metadata string from the old converter, which now writes `--license`
   or a pointer to the model card.
+- Wan VAE decoder (`wan_vae_decoder.rs`; `--decoder vae --vae DIR` on
+  `long`, `plug`, `serve`, TAEHV stays the default; `decoder.rs` in the
+  CLI): diffusers 0.43.0's `AutoencoderKLWan` decoder in both layouts,
+  chosen by the `vae/` tree's `config.json` (Wan 2.2: residual, `DupUp3D`,
+  patch 2, ×16; Wan 2.1: plain, ×8); the loader checks every tensor
+  against `decoder_manifest` (= diffusers' module tree for both released
+  configs). It takes the rollout's normalised latents (the de-normalisation
+  `zn / (1 / std) + mean` is folded into `post_quant_conv`) and decodes one
+  latent frame at a time with diffusers' causal caches, which `VaeStream`
+  carries across blocks: streamed == one-shot exactly, in any split (first
+  latent frame → 1 frame, later ones → 4). `conv_out` is permuted / scaled
+  at load so the output packs with `pack_rgba8` like TAEHV's. New op
+  `dup_up3d` (depth-to-space with repeats, first-chunk drop and residual).
+  Held to `make_wan_vae_decoder_fixture.py` (torch 2.15, tiny models of
+  both layouts; `tests/wan_vae_decoder.rs`, ≤ 5.5e-6). `serve` decodes on
+  the engine thread after each block, in order; no second-stream overlap.
+  On CUDA its convs (conv3d, and conv2d with `upsample`; cin ≥ 64,
+  k_len % 8 == 0, ≥ 1024 output voxels) run ltx-rs's chunked im2col +
+  cuBLAS adapted to frame-major volumes (`conv_gemm_fm`, `fw_im2col_fm`:
+  whole output frames per strided-batched GEMM, or pixel ranges of one
+  frame when its columns exceed `LONGLIVE_CUDA_CONV_CHUNK_MB`, default
+  512; 1×1×1 convs read the input as the column block;
+  `LONGLIVE_CUDA_CONV=mma` keeps `fw_conv3d_mma`); TAEHV and Real-ESRGAN
+  keep the conv2d kernel. `check` has GEMM-path cases (frame planes not
+  multiples of 8). RTX PRO 6000 Server Edition
+  (`docs/runs/2026-12-08-runpod-pro6000-vae-gemm`): 201 / 201 CUDA checks,
+  plain and with `LONGLIVE_CUDA_CONV_CHUNK_MB=1`; LongLive 2.0 509 frames
+  at 1280×704 with the Wan VAE 167.2 → 107.1 s (first frames 8.9 → 5.4 s),
+  45.4 dB from the old kernel's clip, clean; LongLive 1.0's Wan 2.1 VAE
+  unchanged (56 s, the decode is small at 832×480). What is left of the
+  decode: im2col 30 %, 4591 zeroed allocations 13 %, the GEMMs 40 % at
+  285 TFLOP/s (synced profile). `long` with
+  `LONGLIVE_PROFILE=1` prints a denoise and a decode table
+  (`Backend::profile_phase`, CUDA only; one table elsewhere).
 - `--synthetic` on `long` runs any variant on the tiny model
   (`WanConfig::tiny` / `tiny_wan22`, tiny TAEHV, hashed text embeddings):
   `crates/longlive-cli/tests/long.rs` drives stories, memory and switches
@@ -170,6 +214,83 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `weights::wan_manifest` / `tae_manifest`. A missing key is an error,
   never a default. Check linear presence with `has_linear`, never
   `contains("….weight")` (quantized files store `.weight.q4`).
+- Block-scaled weights (`--weights mxfp8 | nvfp4 | nvfp4-a16` on `long`,
+  `plug`, `serve`; `quant/blockfp.rs`, h3-rs's formats and tests): MXFP8
+  W8A8 = E4M3 codes + one E8M0 scale per 32 columns in cuBLASLt's
+  `VEC32_UE8M0` swizzle, activations rounded per call by
+  `Mxfp8::round_rows`; NVFP4 = E2M1 + E4M3 per 16 + one f32 alpha, W4A4
+  (`nvfp4`) rounds the activations by `Nvfp4::round_rows` (one tensor scale
+  per GEMM call; the FFN's token chunks each get their own), `nvfp4-a16`
+  does not. `nvfp4_block` fixes the f32 operation order every kernel
+  repeats (correctly rounded divisions: `__fdiv_rn`, WGSL `div_rn`, never
+  `/`). Every block linear of every block (attn1 / attn2 q k v o, FFN up /
+  down), no bf16 edge blocks; embedders, AdaLN and head native; a width
+  that does not tile stays native (`WeightQuant::for_cols`). Quantized at
+  load from the bf16 checkpoint, after LoRA merges (`lora::Merged` is what
+  the loader quantizes); `quantize` writes none of them (the one stored
+  form is the NVFP4 release's, below). CPU:
+  dequantized weight + rounded activations, f32 GEMM (the reference).
+  WebGPU: codes decoded in `load_w`, `mx_act.wgsl` / `nv_amax.wgsl` (passes,
+  no atomics) + `nv_act.wgsl` into a scratch. CUDA: cuBLASLt FP8 / FP4
+  block-scaled GEMMs on sm_100+ (FP4 alpha / beta device pointers, bias /
+  GELU epilogues, candidates timed per shape, `LONGLIVE_CUDA_LT_NTH=i`
+  pins; MXFP8 `mx_choice` whole vs ×2 row slices for n ≥ 16384 at a 10 %
+  margin, `LONGLIVE_CUDA_MX_SPLIT{,_MIN}`), else bf16 emulation
+  (`LONGLIVE_CUDA_NO_FP8=1` forces it). `check` holds each format's
+  linears and a tiny DiT per format (FFN 96, so every linear tiles) to the
+  CPU. Passes on the CPU, lavapipe and an RTX PRO 6000 Server Edition's
+  CUDA (`docs/runs/2026-12-08-runpod-pro6000-suite`): LongLive 2.0 509 frames at 1280×704 with TAEHV,
+  bf16 39.3 s, `mxfp8` 34.5 s (19.2 GB peak), `nvfp4` 31.5 s (16.9 GB),
+  all clean, 15.8–17.1 dB from bf16 (other samples of the same scene).
+- LongLive 2.0 NVFP4 release (`Efficient-Large-Model/LongLive-2.0-5B-NVFP4-
+  S4` / `-S2`; docs/design.md "The LongLive 2.0 NVFP4 release"): variants
+  `longlive2-nvfp4-s4` / `-s2` (`CausalConfig::longlive2_nvfp4(4 | 2)`, no
+  LoRA, 4-bit K/V on). `model_4o6.pt` converts (`convert_longlive.py`: U8 /
+  I32 / float8 storages, `_rebuild_tensor_v3`) to `<module>.weight.nvfp4`
+  / `_scale` / `_amax` / `_shape`, loaded as `Stored::Nvfp4`, bytes never
+  re-quantized; `model_te.pt` is merged bf16, quantized at load with
+  `nvfp4-te`. On those variants `--weights native` means the release's own.
+  Recipes `Fp4Recipe::{Te, FourOverSix}` (`--weights nvfp4-te | nvfp4-4o6
+  [-a16]`): one tensor scale per release module (fused QKV / KV keep one
+  alpha per part, `Nvfp4::row_alpha`; cuBLASLt one GEMM per part), FourOverSix's
+  error sum is an FMA chain (`fma` in WGSL, exact rationals in the
+  fixture). `--kv-quant auto | on | off` (`CausalConfig::kv_quant`): K / V
+  as `Kv4Layout` words (one f32 amax per cache row), one maximum per
+  `block_frames` chunk of a forward, the forward's own block attended raw
+  from a shared scratch; window cache only, `head_dim % 64 == 0`. Held to
+  transcriptions: `longlive-core/tests/nvfp4_release.rs` (bit-exact codes,
+  scales, alphas, activations; a release-shaped `.pt` through the converter),
+  `longlive-model/tests/kv4_release.rs` (one block bit-exact; a rollout with
+  cuts / pins / roll at 1e-6, the plain cache 3e-2 off),
+  `nvfp4_stored.rs`. On the RTX PRO 6000 Server Edition (`docs/runs/2026-12-08-runpod-pro6000-suite`):
+  S4 4o6 34.8 s at 9.8 GB peak, S4 TE 33.1 s, 4-bit K/V off 33.2 s, S2
+  ~22 s (more saturated, smears on fast motion); all clean. TE's GEMM
+  alpha rounding is unchecked.
+- 8-bit self-attention (`--attn8 qk8 | pv8` on `long`, `plug`, `serve`;
+  off by default; `longlive_core::attn8`, h3-rs's `--qk8` / `--pv8`
+  without mask or GQA): INT8 Q·Kᵀ (one scale per 64-row tile of Q and of
+  K minus its per-head mean, `x · (1 / scale)` rounded to even) and FP8 P·V
+  (`pv8` implies qk8: V minus its mean as E4M3 with one scale per head,
+  the row maximum rounded up to an integer in log2 units, `p = exp2(s −
+  ⌈m⌉ + 6)` E4M3 for the product, exact for the denominator). Dense and
+  K/V-cached self-attention only (`WanDit::set_attn8`; cross-attention and
+  VSA unchanged); over a cache the means and scales cover the rows
+  attended (valid cache incl. the block, MemRoPE's rotated scratch, f16
+  caches as stored). `Backend::attention_qk8` / `attention_kv_qk8`. CPU:
+  the oracle. WebGPU, an emulation: `attn_qk8.wgsl` rounds copies (reading
+  a strided / f16 cache in place, `div_rn` scales), the exact flash kernel
+  for qk8, `attn_pv8.wgsl` (two-pass, a workgroup per row and head, d ≤
+  128) for pv8. CUDA (`attn8.cu`, concatenated after `kernels.cu`):
+  `fw_attention_{qk8,pv8}_{64,128}` (h3's `attn_mma2` dense body, `mma.s8`,
+  `mma.e4m3` on V transposed into fragment order by `fw_attn_v8`); other
+  head dims, pre-sm_80 and `LONGLIVE_CUDA_SCALAR_ATTN` run the host oracle;
+  sm_80–86 warn and run bf16 P·V for pv8 (`Backend::pv8_native`). `check`
+  holds the ops (dense, strided and f16 caches) to the oracle with
+  bf16-representable inputs and, for pv8, the oracle's E4M3-boundary slack,
+  plus a d = 64 tiny DiT, rolling and MemRoPE rollouts per recipe. Passes on
+  the CPU, lavapipe and the RTX PRO 6000 Server Edition's CUDA (`docs/runs/2026-12-08-runpod-pro6000-suite`:
+  LongLive 2.0 509 frames, bf16 39.3 s, `qk8` 35.4 s, `pv8` 32.5 s, clean);
+  the kernels compile for sm_80 / 89 / 100 / 120.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero

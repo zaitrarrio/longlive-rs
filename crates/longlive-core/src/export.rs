@@ -99,6 +99,11 @@ pub fn quantize_dit(
                     f16_bytes(&q.zeros),
                 ));
             }
+            WeightQuant::Mxfp8 | WeightQuant::Nvfp4 { .. } => {
+                return Err(Error::Weights(format!(
+                    "{quant}: no stored form yet; pass `--weights {quant}` to quantize at load"
+                )));
+            }
             WeightQuant::Native => unreachable!(),
         }
     }

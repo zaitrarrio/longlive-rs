@@ -18,6 +18,7 @@ use longlive_model::{
 };
 use std::path::{Path, PathBuf};
 
+mod decoder;
 mod encode_image;
 mod gallery;
 mod long;
@@ -62,8 +63,9 @@ struct AttnArgs {
     /// Fraction of key tiles VSA skips (FastVideo's default 0.8).
     #[arg(long, default_value_t = longlive_core::vsa::DEFAULT_SPARSITY)]
     vsa_sparsity: f64,
-    /// DiT block weights on the device: `native` (bf16 / f16) or `int8`
-    /// (weight-only, per-128-column scales: half the memory).
+    /// DiT block weights on the device: `native` (bf16 / f16), `int8`
+    /// (weight-only, per-128-column scales: half the memory), `int4…`,
+    /// `mxfp8` (W8A8) or `nvfp4` (W4A4) / `nvfp4-a16`.
     #[arg(long, default_value = "native")]
     weights: longlive_core::quant::WeightQuant,
 }
@@ -151,9 +153,9 @@ enum Cmd {
         /// LoRA files merged at load (LongLive's `lora.safetensors`).
         #[arg(long = "lora")]
         loras: Vec<String>,
-        /// TAEHV (taew2_1 for Wan 2.1 variants, taew2_2 for LongLive 2.0).
-        #[arg(long, required_unless_present = "synthetic")]
-        tae: Option<PathBuf>,
+        /// TAEHV (the default) or the Wan VAE decodes each block.
+        #[command(flatten)]
+        decoder: decoder::DecoderArgs,
         /// The UMT5 `text_encoder/` directory.
         #[arg(long, required_unless_present = "synthetic")]
         text_encoder: Option<PathBuf>,
@@ -175,8 +177,17 @@ enum Cmd {
         /// until they end), in seconds of video.
         #[arg(long, default_value_t = 1800.0)]
         max_production_seconds: f64,
+        /// DiT block weights: native | int8 | int4[-hqq][-gN][-ffn] | mxfp8
+        /// (W8A8) | nvfp4 (W4A4) | nvfp4-a16 | nvfp4-te / nvfp4-4o6[-a16]
+        /// (the NVFP4 release's recipes), quantized at load after the
+        /// variant's LoRA merges. On the NVFP4 variants `native` is the
+        /// release's own (stored model_4o6 codes, or nvfp4-te for model_te).
         #[arg(long, default_value = "native")]
         weights: longlive_core::quant::WeightQuant,
+        /// 8-bit self-attention: `qk8` (INT8 Q·Kᵀ) or `pv8` (FP8 P·V as
+        /// well, implies qk8), dense and K/V-cached self-attention only.
+        #[arg(long, default_value = "off")]
+        attn8: longlive_core::attn8::Attn8,
         #[arg(long)]
         ffn_chunk: Option<usize>,
         /// Precomputed prompts (`longlive encode --out-dir`): cached at load,
@@ -477,7 +488,7 @@ fn main() -> Result<()> {
             variant,
             transformer,
             loras,
-            tae,
+            decoder,
             text_encoder,
             tokenizer,
             synthetic,
@@ -486,6 +497,7 @@ fn main() -> Result<()> {
             max_seconds,
             max_production_seconds,
             weights,
+            attn8,
             ffn_chunk,
             gallery,
             allow_origin,
@@ -499,7 +511,6 @@ fn main() -> Result<()> {
                 serve::Weights::Real {
                     transformer: transformer.expect("clap requires --transformer"),
                     loras,
-                    tae: tae.expect("clap requires --tae"),
                     text_encoder: text_encoder.expect("clap requires --text-encoder"),
                     tokenizer: tokenizer.expect("clap requires --tokenizer"),
                 }
@@ -508,7 +519,9 @@ fn main() -> Result<()> {
                 addr,
                 variant,
                 weights: w,
+                decoder,
                 quant: weights,
+                attn8,
                 width,
                 height,
                 max_seconds,
@@ -723,7 +736,7 @@ fn bench<B: Backend>(
     let t0 = std::time::Instant::now();
     let pipe = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &src, quant)?,
-        tae: TaeHv::load(be, TaeConfig::taew2_1(), &src)?,
+        tae: Some(TaeHv::load(be, TaeConfig::taew2_1(), &src)?),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     println!("load (synthetic) {:.2}s", t0.elapsed().as_secs_f64());
@@ -818,7 +831,7 @@ fn generate<B: Backend>(
     }
     let pipe = Pipeline {
         dit: WanDit::load_with(be, cfg.clone(), &wsrc, quant)?,
-        tae: TaeHv::load(be, tcfg, &tsrc)?,
+        tae: Some(TaeHv::load(be, tcfg, &tsrc)?),
         schedule: DmdSchedule::fastwan_1_3b(),
     };
     be.sync();

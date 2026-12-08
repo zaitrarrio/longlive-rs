@@ -5,8 +5,9 @@
 
 use longlive_core::backend::{
     Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
-    avg_down_pad, pack_pixel,
+    avg_down_pad, dup_up_dims, pack_pixel,
 };
+use longlive_core::quant::{Fp4Recipe, Mxfp8, Nvfp4};
 use longlive_core::vsa::{TILE_ELEMS, VsaSpec};
 use rayon::prelude::*;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -29,6 +30,18 @@ pub struct CpuWeight {
     data: Vec<f32>,
     rows: usize,
     cols: usize,
+    /// How [`Backend::linear`] rounds its activations before the f32 GEMM
+    /// (MXFP8 W8A8 / NVFP4 W4A4; none for every other format).
+    act: ActRound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActRound {
+    None,
+    /// [`Mxfp8::round_rows`]: E4M3 with an E8M0 scale per 32 columns.
+    Mx,
+    /// [`Nvfp4::round_rows_with`] over the whole call.
+    Nv(Fp4Recipe),
 }
 
 #[derive(Default)]
@@ -229,6 +242,7 @@ impl Backend for Cpu {
             data: data.to_vec(),
             rows,
             cols,
+            act: ActRound::None,
         }
     }
     fn sync(&self) {}
@@ -239,6 +253,24 @@ impl Backend for Cpu {
 
     fn weight_q4(&self, q: &longlive_core::quant::Q4) -> CpuWeight {
         self.weight(&q.dequantize(), q.rows, q.cols)
+    }
+
+    fn weight_mxfp8(&self, q: &Mxfp8) -> CpuWeight {
+        CpuWeight {
+            act: ActRound::Mx,
+            ..self.weight(&q.dequantize(), q.rows, q.cols)
+        }
+    }
+
+    fn weight_nvfp4(&self, q: &Nvfp4) -> CpuWeight {
+        CpuWeight {
+            act: if q.act4 {
+                ActRound::Nv(q.recipe)
+            } else {
+                ActRound::None
+            },
+            ..self.weight(&q.dequantize(), q.rows, q.cols)
+        }
     }
 
     fn linear(
@@ -257,6 +289,18 @@ impl Backend for Cpu {
         let b = bias.map(|b| b.r());
         let mut y = y.w();
         let x = &x[x_row * k..(x_row + rows) * k];
+        let xq;
+        let x = match w.act {
+            ActRound::None => x,
+            ActRound::Mx => {
+                xq = Mxfp8::round_rows(x, k);
+                &xq[..]
+            }
+            ActRound::Nv(recipe) => {
+                xq = Nvfp4::round_rows_with(x, k, recipe);
+                &xq[..]
+            }
+        };
         y[y_row * n..(y_row + rows) * n]
             .par_chunks_mut(n)
             .zip(x.par_chunks(k))
@@ -460,6 +504,103 @@ impl Backend for Cpu {
         }
     }
 
+    // ---- 4-bit K/V cache
+    fn kv4_store(
+        &self,
+        src: &CpuBuf,
+        n: usize,
+        blk: (usize, usize),
+        from: usize,
+        len: usize,
+        heads: usize,
+        d: usize,
+        dst: &CpuBuf,
+        dst_row: usize,
+        stride: usize,
+    ) {
+        use longlive_core::quant::{Kv4Layout, NVFP4_GROUP, bf16_round, fp4_block, fp4_global};
+        assert!(d.is_multiple_of(64), "kv4 needs head_dim % 64 == 0");
+        let src = src.r();
+        let mut dst = dst.w();
+        let lay = Kv4Layout { heads, stride, d };
+        let row = |h: usize, r: usize| -> Vec<f32> {
+            src[(h * n + r) * d..][..d]
+                .iter()
+                .map(|&v| bf16_round(v))
+                .collect()
+        };
+        let mut amax = 0f32;
+        for h in 0..heads {
+            for r in blk.0..blk.0 + blk.1 {
+                for v in row(h, r) {
+                    let v = v.abs();
+                    if v > amax || v.is_nan() {
+                        amax = v;
+                    }
+                }
+            }
+        }
+        let (enc, dec) = fp4_global(Fp4Recipe::FourOverSix, amax);
+        let (cw, sw) = (d / 8, d / 64);
+        for h in 0..heads {
+            for i in 0..len {
+                let x = row(h, from + i);
+                let ri = h * stride + dst_row + i;
+                let (mut codes, mut scales) = (vec![0u32; cw], vec![0u32; sw]);
+                for (g, b) in x.chunks_exact(NVFP4_GROUP).enumerate() {
+                    let (s, c) = fp4_block(Fp4Recipe::FourOverSix, b, amax, enc, dec);
+                    scales[g / 4] |= u32::from(s) << (8 * (g % 4));
+                    for (j, &c) in c.iter().enumerate() {
+                        let col = g * NVFP4_GROUP + j;
+                        codes[col / 8] |= u32::from(c) << (4 * (col % 8));
+                    }
+                }
+                for (j, w) in codes.into_iter().enumerate() {
+                    dst[ri * cw + j] = f32::from_bits(w);
+                }
+                for (j, w) in scales.into_iter().enumerate() {
+                    dst[lay.codes() + ri * sw + j] = f32::from_bits(w);
+                }
+            }
+        }
+        for i in 0..len {
+            dst[lay.codes() + lay.scales() + dst_row + i] = amax;
+        }
+    }
+
+    fn kv4_load(
+        &self,
+        src: &CpuBuf,
+        heads: usize,
+        d: usize,
+        stride: usize,
+        row: usize,
+        len: usize,
+        dst: &CpuBuf,
+        dst_row: usize,
+        dst_stride: usize,
+    ) {
+        use longlive_core::quant::{Kv4Layout, kv4_value};
+        let src = src.r();
+        let mut dst = dst.w();
+        let lay = Kv4Layout { heads, stride, d };
+        let (cw, sw) = (d / 8, d / 64);
+        for h in 0..heads {
+            for i in 0..len {
+                let ri = h * stride + row + i;
+                let amax = src[lay.codes() + lay.scales() + row + i];
+                let o = &mut dst[(h * dst_stride + dst_row + i) * d..][..d];
+                for (c, o) in o.iter_mut().enumerate() {
+                    let code = (src[ri * cw + c / 8].to_bits() >> (4 * (c % 8))) & 15;
+                    let g = c / 16;
+                    let s = (src[lay.codes() + ri * sw + g / 4].to_bits() >> (8 * (g % 4))) & 255;
+                    *o = kv4_value(code as u8, s as u8, amax);
+                }
+            }
+        }
+    }
+    // ---- end 4-bit K/V cache
+
     fn attention_kv(
         &self,
         q: &CpuBuf,
@@ -484,6 +625,79 @@ impl Backend for Cpu {
         };
         let (pk, pv) = (pack(k), pack(v));
         self.attention(q, &pk, &pv, heads, sq, sk, d, out);
+    }
+
+    fn attention_qk8(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        pv8: bool,
+        out: &CpuBuf,
+    ) {
+        let n = heads * sk * d;
+        if pv8 {
+            let o = {
+                let (q, k, v) = (q.r(), k.r(), v.r());
+                longlive_core::attn8::attention_pv8_reference(
+                    &q[..heads * sq * d],
+                    &k[..n],
+                    &v[..n],
+                    heads,
+                    sq,
+                    sk,
+                    d,
+                )
+            };
+            out.w()[..sq * heads * d].copy_from_slice(&o);
+            return;
+        }
+        let (q8, k8) = {
+            let (q, k) = (q.r(), k.r());
+            longlive_core::attn8::attn_qk8_round(&q[..heads * sq * d], &k[..n], heads, sq, sk, d)
+        };
+        self.attention(
+            &self.upload(&q8),
+            &self.upload(&k8),
+            v,
+            heads,
+            sq,
+            sk,
+            d,
+            out,
+        );
+    }
+
+    fn attention_kv_qk8(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        stride: usize,
+        d: usize,
+        _half: bool,
+        pv8: bool,
+        out: &CpuBuf,
+    ) {
+        // The valid rows of each head, then the dense recipe over them.
+        let pack = |b: &CpuBuf| {
+            self.upload(&longlive_core::attn8::pack_rows(
+                &b.r(),
+                heads,
+                sk,
+                stride,
+                d,
+            ))
+        };
+        let (pk, pv) = (pack(k), pack(v));
+        self.attention_qk8(q, &pk, &pv, heads, sq, sk, d, pv8, out);
     }
 
     fn attention(
@@ -929,6 +1143,44 @@ impl Backend for Cpu {
                         }
                     }
                     let mut val = acc / group as f32;
+                    if let Some(a) = &add {
+                        val += a[r * ow + xo];
+                    }
+                    *v = val;
+                }
+            });
+    }
+
+    fn dup_up3d(
+        &self,
+        x: &CpuBuf,
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        stride: (usize, usize, usize),
+        repeats: usize,
+        drop_front: usize,
+        add: Option<&CpuBuf>,
+        out: &CpuBuf,
+    ) {
+        let (st, sh, sw) = stride;
+        let (co, ot, oh, ow) = dup_up_dims(c, t, h, w, stride, repeats, drop_front);
+        let x = x.r();
+        let add = add.map(|a| a.r());
+        let mut o = out.w();
+        o[..ot * co * oh * ow]
+            .par_chunks_mut(ow)
+            .enumerate()
+            .for_each(|(r, row)| {
+                let yo = r % oh;
+                let cc = (r / oh) % co;
+                let tf = r / (oh * co) + drop_front;
+                let (ti, kt, yi, kh) = (tf / st, tf % st, yo / sh, yo % sh);
+                for (xo, v) in row.iter_mut().enumerate() {
+                    let (xi, kw) = (xo / sw, xo % sw);
+                    let ci = (((cc * st + kt) * sh + kh) * sw + kw) / repeats;
+                    let mut val = x[((ti * c + ci) * h + yi) * w + xi];
                     if let Some(a) = &add {
                         val += a[r * ow + xo];
                     }

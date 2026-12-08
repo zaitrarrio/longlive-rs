@@ -203,3 +203,61 @@ fn replayed_noise_reproduces_the_seeded_rollout() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("draw 5 asked for, only 5 recorded"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `--decoder vae`: the tiny Wan VAE of each layout (Wan 2.1 for LongLive
+/// 1.0, Wan 2.2's patched one for 2.0) streams the blocks into the Y4M at
+/// the canvas size (96×64; the synthetic TAEHV is ×8 even for the ×16
+/// model), `1 + 4 (n − 1)` frames for `n` latent frames.
+#[test]
+fn wan_vae_decoder_streams_blocks() {
+    let dir = std::env::temp_dir().join(format!("longlive-vae-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (variant, video_frames, latent) in [("longlive", "33", 9), ("longlive2", "61", 16)] {
+        let out = dir.join(format!("{variant}.y4m"));
+        let log = run(&[
+            "--variant",
+            variant,
+            "--frames",
+            video_frames,
+            "--decoder",
+            "vae",
+            "--prompt",
+            "a fox",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(frames(&out), 4 * (latent - 1) + 1, "{variant}: {log}");
+        let b = std::fs::read(&out).unwrap();
+        let end = b.iter().position(|&c| c == b'\n').unwrap();
+        let header = String::from_utf8_lossy(&b[..end]).into_owned();
+        assert!(header.contains(" W96 H64 "), "{variant}: {header}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The NVFP4 release variant (2 steps, 4-bit K/V cache) through the binary:
+/// a cut, the cache rolling past its 32-frame window; `--kv-quant off` runs
+/// the same rollout on the plain cache, a different video.
+#[test]
+fn nvfp4_release_variant_with_the_4bit_cache() {
+    let dir = std::env::temp_dir().join(format!("longlive-nvfp4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (q, plain) = (dir.join("kv4.y4m"), dir.join("plain.y4m"));
+    let args = |out: &std::path::Path, kv: &str| {
+        run(&[
+            "--variant",
+            "longlive2-nvfp4-s2",
+            "--prompt",
+            "3 | a fox in snow\n3 | a cabin at night",
+            "--kv-quant",
+            kv,
+            "--out",
+            out.to_str().unwrap(),
+        ])
+    };
+    let log = args(&q, "auto");
+    assert_eq!(frames(&q), 4 * (6 * 8 - 1) + 1, "{log}");
+    args(&plain, "off");
+    assert_ne!(std::fs::read(&q).unwrap(), std::fs::read(&plain).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
