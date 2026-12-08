@@ -261,7 +261,9 @@ self-attention. That drives the next steps:
   prompt on the RTX PRO 6000 pod's host
   (`longlive-studio/docs/runs/2026-12-07-runpod-pro6000-production`), so
   `serve` moves the projections (9.3 GB) to the GPU when there is room
-  (`DeviceUmt5`, `--text-device`); the host keeps the 2.1 GB embedding table
+  (`DeviceUmt5`, `--text-device`; ~1.1 s a prompt there, and the
+  2026-12-07 production re-filmed at 0.52× real time instead of 0.14×,
+  `…/2026-12-08-runpod-pro6000-refilm-gpu-text`); the host keeps the 2.1 GB embedding table
   (a row per token), the norms and the relative-bias attention, which a
   ≤ 512-token prompt makes cheap, and the f32 residual stream. `long` /
   `encode` still run it on the CPU. Wan's ftfy text fixing is not ported; whitespace and HTML

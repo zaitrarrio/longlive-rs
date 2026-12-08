@@ -211,7 +211,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
   host encoder on the CPU backend (exact) in
   `longlive-text/tests/hf_parity.rs`. A production cut
   encodes two prompts (cut-prefixed and plain): on the CPU ~20 s each for
-  studio prompts, which held the 2026-12-07 production to 0.14× real time. A job the page has
+  studio prompts, which held the 2026-12-07 production to 0.14× real time;
+  on the GPU ~1.1 s, and the same 41 shots re-filmed in 574 s against
+  2134 s (0.52× real time, the GPU's speed: a shot's first block 2.48 s
+  against 21.4 s, first frame 2.75 s against 37.0 s; RTX PRO 6000 Server
+  Edition, 600 W, 595.112.07; longlive-studio
+  `docs/runs/2026-12-08-runpod-pro6000-refilm-gpu-text`). A job the page has
   not polled for 60 s stops; finished jobs' JPEGs are evicted over 3 GB.
   It binds 127.0.0.1, sends CORS for one `--allow-origin` only and rejects
   non-JSON / foreign-origin POSTs. `cargo test -p longlive-cli --test
