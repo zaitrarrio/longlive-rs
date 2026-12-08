@@ -16,7 +16,7 @@ use longlive_core::{
     },
     config::{TaeConfig, WanConfig},
     geometry::Geometry,
-    quant::WeightQuant,
+    quant::{Fp4Recipe, WeightQuant},
     rng::Rng,
     schedule::DmdSchedule,
     weights::Synthetic,
@@ -203,8 +203,9 @@ pub fn run_all<B: Backend>(be: &B, tol: f32) -> Vec<CheckResult> {
     );
     blockfp_linears(&mut p);
     blockfp_model(&mut p, WeightQuant::Mxfp8);
-    blockfp_model(&mut p, WeightQuant::Nvfp4 { act4: false });
-    blockfp_model(&mut p, WeightQuant::Nvfp4 { act4: true });
+    blockfp_model(&mut p, WeightQuant::nvfp4(false, Fp4Recipe::H3));
+    blockfp_model(&mut p, WeightQuant::nvfp4(true, Fp4Recipe::H3));
+    nvfp4_release(&mut p);
     p.out
 }
 
@@ -2028,7 +2029,7 @@ fn blockfp_model<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
     // The tolerance allows those flips, not a wrong kernel.
     let flips = match quant {
         WeightQuant::Mxfp8 => 5e-3,
-        WeightQuant::Nvfp4 { act4: true } => 3e-2,
+        WeightQuant::Nvfp4 { act4: true, .. } => 3e-2,
         _ => 0.0,
     };
     p.out.push(result(
@@ -2039,6 +2040,190 @@ fn blockfp_model<B: Backend>(p: &mut Pair<'_, B>, quant: WeightQuant) {
     ));
 }
 // ---------------------------------------------------------------- end MXFP8 / NVFP4
+
+// ---------------------------------------------------------------- LongLive 2.0 NVFP4 release
+
+/// The LongLive 2.0 NVFP4 release against the CPU: its two rounding recipes
+/// (TransformerEngine, FourOverSix) as W4A4 / W4A16 linears whose fused
+/// parts keep their own tensor scales (parts on 128-row boundaries take
+/// cuBLASLt's per-part FP4 GEMMs on sm_100+, the others the expansion), the
+/// tiny DiT under each, the 4-bit K/V cache ops, and a tiny LongLive 2.0
+/// rollout on the 4-bit cache. Its own RNG.
+fn nvfp4_release<B: Backend>(p: &mut Pair<'_, B>) {
+    use longlive_core::quant::{Nvfp4, kv4_words};
+    let (be, cpu) = (p.be, &Cpu);
+    let mut rng = Rng::new(91);
+    for recipe in [Fp4Recipe::Te, Fp4Recipe::FourOverSix] {
+        for (m, k, parts, act) in [
+            (37usize, 96usize, vec![16usize, 48, 32], Act::None),
+            (130, 64, vec![128, 128, 128], Act::None),
+            (300, 256, vec![128, 256], Act::GeluTanh),
+        ] {
+            let n: usize = parts.iter().sum();
+            let x = rng.normal((m + 1) * k);
+            let b = rng.normal(n);
+            // Parts at different magnitudes: distinct tensor scales.
+            let q = |act4: bool, rng: &mut Rng| {
+                Nvfp4::concat(
+                    parts
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &o)| {
+                            let w: Vec<f32> = rng
+                                .uniform(o * k, 0.2)
+                                .into_iter()
+                                .map(|v| v * (1.0 + j as f32))
+                                .collect();
+                            Nvfp4::quantize_with(&w, o, k, act4, recipe)
+                        })
+                        .collect(),
+                )
+                .unwrap()
+            };
+            for act4 in [true, false] {
+                let w = q(act4, &mut rng);
+                assert_eq!(w.alpha_parts().len(), parts.len());
+                let gx = be.upload(&x);
+                let gb = be.upload(&b);
+                let gy = be.alloc((m + 1) * n);
+                be.linear(&gx, 1, m, &be.weight_nvfp4(&w), Some(&gb), act, &gy, 1);
+                let cy = cpu.alloc((m + 1) * n);
+                cpu.linear(
+                    &cpu.upload(&x),
+                    1,
+                    m,
+                    &cpu.weight_nvfp4(&w),
+                    Some(&cpu.upload(&b)),
+                    act,
+                    &cy,
+                    1,
+                );
+                p.record(
+                    format!(
+                        "linear nvfp4 {} {recipe:?} {m}x{k}x{parts:?} {act:?}",
+                        if act4 { "w4a4" } else { "w4a16" }
+                    ),
+                    p.dl(gy),
+                    cpu.download(&cy),
+                );
+            }
+        }
+    }
+    blockfp_model(p, WeightQuant::nvfp4(true, Fp4Recipe::Te));
+    blockfp_model(p, WeightQuant::nvfp4(true, Fp4Recipe::FourOverSix));
+
+    // The 4-bit K/V cache: two blocks stored into a 3-head cache (one with
+    // a tiny-valued group whose scale rounds to zero, one split across two
+    // runs that share its maximum), then decoded, in place and packed.
+    for d in [64usize, 128] {
+        let (heads, n, stride) = (3, 10, 14);
+        let mut a = rng.normal(heads * n * d);
+        a[5] *= 30.0;
+        for v in &mut a[d..d + 16] {
+            *v *= 1e-6;
+        }
+        let bb: Vec<f32> = rng.normal(heads * n * d).iter().map(|v| v * 0.1).collect();
+        let words = kv4_words(heads, stride, d);
+        let (gq, cq) = (be.alloc_words(words), cpu.alloc_words(words));
+        let (ga, gbb) = (be.upload(&a), be.upload(&bb));
+        let (ca, cbb) = (cpu.upload(&a), cpu.upload(&bb));
+        be.kv4_store(&ga, n, (0, n), 0, n, heads, d, &gq, 0, stride);
+        cpu.kv4_store(&ca, n, (0, n), 0, n, heads, d, &cq, 0, stride);
+        // Rows 2..9 of b as one block written at rows 10..13 and 0..3.
+        for (from, len, row) in [(2usize, 4usize, 10usize), (6, 3, 0)] {
+            be.kv4_store(&gbb, n, (2, 7), from, len, heads, d, &gq, row, stride);
+            cpu.kv4_store(&cbb, n, (2, 7), from, len, heads, d, &cq, row, stride);
+        }
+        for (row, len, dst_row, ds) in [(0usize, 14usize, 0usize, 14usize), (3, 9, 1, 11)] {
+            let gy = be.alloc(heads * ds * d);
+            let cy = cpu.alloc(heads * ds * d);
+            be.kv4_load(&gq, heads, d, stride, row, len, &gy, dst_row, ds);
+            cpu.kv4_load(&cq, heads, d, stride, row, len, &cy, dst_row, ds);
+            p.record(
+                format!(
+                    "kv4 store / load d={d} rows {row}..{} into stride {ds}",
+                    row + len
+                ),
+                p.dl(gy),
+                cpu.download(&cy),
+            );
+        }
+    }
+    if !p.defer {
+        causal_kv4(p);
+    }
+}
+
+/// A tiny LongLive 2.0 rollout (head_dim 64) on the 4-bit K/V cache, with a
+/// scene cut and a pinned shot sink, against the CPU.
+fn causal_kv4<B: Backend>(p: &mut Pair<'_, B>) {
+    use crate::causal::{BlockInput, CausalConfig, CausalRollout, Sampler};
+    let (be, cpu) = (p.be, &Cpu);
+    let cfg = WanConfig {
+        head_dim: 64,
+        ..WanConfig::tiny()
+    };
+    let src = Synthetic { seed: 31 };
+    let mut rng = Rng::new(32);
+    let texts: Vec<Vec<f32>> = (0..2)
+        .map(|_| rng.normal(cfg.text_len * cfg.text_dim))
+        .collect();
+    let gd = WanDit::load(be, cfg.clone(), &src).unwrap();
+    let cd = WanDit::load(cpu, cfg.clone(), &src).unwrap();
+    let gp: Vec<_> = texts.iter().map(|e| gd.prepare_prompt(be, e)).collect();
+    let cp: Vec<_> = texts.iter().map(|e| cd.prepare_prompt(cpu, e)).collect();
+    let ccfg = CausalConfig {
+        block_frames: 2,
+        cap_frames: 6,
+        sink_frames: 2,
+        sampler: Sampler::UniPc {
+            steps: 2,
+            shift: 5.0,
+        },
+        shot_rope_offset: 1.5,
+        kv_quant: true,
+        ..CausalConfig::longlive2()
+    };
+    let mut g = CausalRollout::new(be, &gd, ccfg.clone(), (4, 6), 7, 21).unwrap();
+    let mut c = CausalRollout::new(cpu, &cd, ccfg, (4, 6), 7, 21).unwrap();
+    let (mut gl, mut cl) = (Vec::new(), Vec::new());
+    for (pi, cut) in [(0, false), (0, false), (0, false), (1, true), (1, false)] {
+        let nf = g.next_block_frames();
+        let n = cfg.in_channels * nf * 4 * 6;
+        let x = g
+            .next_block_with(
+                be,
+                &BlockInput {
+                    prompt: &gp[pi],
+                    negative: None,
+                    scene_cut: cut,
+                },
+            )
+            .unwrap();
+        gl.extend(&be.download(x)[..n]);
+        let x = c
+            .next_block_with(
+                cpu,
+                &BlockInput {
+                    prompt: &cp[pi],
+                    negative: None,
+                    scene_cut: cut,
+                },
+            )
+            .unwrap();
+        cl.extend(&cpu.download(x)[..n]);
+    }
+    // A decoded value that rounds to the other side of an E2M1 / E4M3
+    // boundary on the backend's activations moves by a code; allow those.
+    let tol = p.tol.max(2e-2);
+    p.out.push(result(
+        "tiny LongLive 2.0 rollout, 4-bit K/V cache, cut + shot sink (latent)".into(),
+        &gl,
+        &cl,
+        tol,
+    ));
+}
+// ---------------------------------------------------------------- end LongLive 2.0 NVFP4 release
 
 /// The tiny ×2 upscaler on two noise frames (raw network output, before the
 /// host-side shuffle), both backends.

@@ -514,6 +514,48 @@ pub trait Backend {
         self.attention(q, k, v, heads, sq, sk, head_dim, out);
     }
 
+    // ---- 4-bit K/V cache (the LongLive 2.0 NVFP4 release's `kv_quant`) ----
+    /// Quantize rows `from .. from + len` of every head of `src` (`[heads,
+    /// n, d]`) into the 4-bit cache `dst` (an [`Backend::alloc_words`]
+    /// buffer of [`crate::quant::kv4_words`]`(heads, stride, d)` words, laid
+    /// out as [`crate::quant::Kv4Layout`]) at row `dst_row` of each head,
+    /// FourOverSix with one maximum over rows `blk.0 .. blk.0 + blk.1` of
+    /// every head (the cache block's), the values rounded to bf16 first:
+    /// [`crate::quant::kv4_quantize`] bit for bit. Each written row's slot
+    /// in the maxima gets that maximum. `d % 64 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn kv4_store(
+        &self,
+        src: &Self::Buf,
+        n: usize,
+        blk: (usize, usize),
+        from: usize,
+        len: usize,
+        heads: usize,
+        d: usize,
+        dst: &Self::Buf,
+        dst_row: usize,
+        stride: usize,
+    );
+    /// Rows `row .. row + len` of every head of the 4-bit cache `src`
+    /// (`stride` rows per head) decoded as [`crate::quant::kv4_value`] into
+    /// `dst` (`[heads, dst_stride, d]`, the backend's activations) at row
+    /// `dst_row` of each head.
+    #[allow(clippy::too_many_arguments)]
+    fn kv4_load(
+        &self,
+        src: &Self::Buf,
+        heads: usize,
+        d: usize,
+        stride: usize,
+        row: usize,
+        len: usize,
+        dst: &Self::Buf,
+        dst_row: usize,
+        dst_stride: usize,
+    );
+    // ---- end 4-bit K/V cache
+
     /// Whether [`Backend::vsa_attention`] can run at this head dim on this
     /// device (WebGPU needs its flash kernel: head_dim % 16 == 0, ≤ 128, and
     /// enough workgroup memory).

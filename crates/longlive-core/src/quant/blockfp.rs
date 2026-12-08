@@ -395,6 +395,13 @@ pub struct Nvfp4 {
     /// FP4 tensor cores on sm_100+; false keeps them in the backend's
     /// precision (W4A16, the weights expanded per GEMM).
     pub act4: bool,
+    /// How the activations are rounded under W4A4 ([`Nvfp4::round_rows_with`]).
+    pub recipe: Fp4Recipe,
+    /// Per-part tensor scales of a stacked matrix (a fused q / k / v whose
+    /// parts were quantized each with its own maximum, as the LongLive 2.0
+    /// NVFP4 release does): `(first row, alpha)` in row order, the first at
+    /// row 0. Empty: `alpha` for every row.
+    pub row_alpha: Vec<(usize, f32)>,
 }
 
 impl Nvfp4 {
@@ -431,6 +438,8 @@ impl Nvfp4 {
             cols,
             first_high: false,
             act4,
+            recipe: Fp4Recipe::H3,
+            row_alpha: Vec::new(),
         }
     }
 
@@ -510,6 +519,8 @@ impl Nvfp4 {
             cols,
             first_high,
             act4: false,
+            recipe: Fp4Recipe::H3,
+            row_alpha: Vec::new(),
         }
     }
 
@@ -525,42 +536,85 @@ impl Nvfp4 {
     /// Rows `[start, end)` as their own matrix (a part of a fused QKV).
     pub fn rows(&self, start: usize, end: usize) -> Self {
         let groups = self.cols / NVFP4_GROUP;
+        let parts: Vec<(usize, f32)> = self
+            .alpha_parts()
+            .into_iter()
+            .filter(|&(s, e, _)| s < end && e > start)
+            .map(|(s, _, a)| (s.max(start) - start, a))
+            .collect();
+        let alpha = parts.first().map_or(self.alpha, |p| p.1);
         Self {
             packed: self.packed[start * self.cols / 2..end * self.cols / 2].to_vec(),
             scales: self.scales[start * groups..end * groups].to_vec(),
-            alpha: self.alpha,
+            alpha,
             rows: end - start,
             cols: self.cols,
             first_high: self.first_high,
             act4: self.act4,
+            recipe: self.recipe,
+            row_alpha: if parts.len() > 1 { parts } else { Vec::new() },
         }
+    }
+
+    /// `(start, end, alpha)` row ranges covering every row, one per part
+    /// (one range when the matrix has a single tensor scale).
+    pub fn alpha_parts(&self) -> Vec<(usize, usize, f32)> {
+        if self.row_alpha.is_empty() {
+            return vec![(0, self.rows, self.alpha)];
+        }
+        let mut out = Vec::with_capacity(self.row_alpha.len());
+        for (i, &(s, a)) in self.row_alpha.iter().enumerate() {
+            let e = self.row_alpha.get(i + 1).map_or(self.rows, |p| p.0);
+            out.push((s, e, a));
+        }
+        out
+    }
+
+    /// The tensor scale of row `r`.
+    pub fn alpha_of(&self, r: usize) -> f32 {
+        self.row_alpha
+            .iter()
+            .rev()
+            .find(|p| p.0 <= r)
+            .map_or(self.alpha, |p| p.1)
     }
 
     pub fn dequantize(&self) -> Vec<f32> {
         let groups = self.cols / NVFP4_GROUP;
         let mut out = Vec::with_capacity(self.rows * self.cols);
         for r in 0..self.rows {
+            let alpha = self.alpha_of(r);
             for c in 0..self.cols {
                 let s = e4m3_decode(self.scales[r * groups + c / NVFP4_GROUP]);
-                out.push(E2M1[self.code(r, c) as usize] * s * self.alpha);
+                out.push(E2M1[self.code(r, c) as usize] * s * alpha);
             }
         }
         out
     }
 
-    /// Stack by rows (fused QKV) when the alphas agree; otherwise the caller
-    /// dequantizes.
+    /// Stack by rows (fused QKV / KV). Parts with different tensor scales
+    /// keep each its own ([`Nvfp4::row_alpha`]). `None` when the column
+    /// counts, nibble orders or activation recipes differ.
     pub fn concat(parts: Vec<Nvfp4>) -> Option<Self> {
         let mut it = parts.into_iter();
         let mut a = it.next()?;
+        let mut segs: Vec<(usize, f32)> = a.alpha_parts().iter().map(|p| (p.0, p.2)).collect();
         for b in it {
-            if a.cols != b.cols || a.alpha != b.alpha || a.first_high != b.first_high {
+            if a.cols != b.cols
+                || a.first_high != b.first_high
+                || a.act4 != b.act4
+                || a.recipe != b.recipe
+            {
                 return None;
             }
+            segs.extend(b.alpha_parts().iter().map(|p| (a.rows + p.0, p.2)));
             a.packed.extend(b.packed);
             a.scales.extend(b.scales);
             a.rows += b.rows;
         }
+        segs.dedup_by(|b, a| a.1 == b.1);
+        a.alpha = segs[0].1;
+        a.row_alpha = if segs.len() > 1 { segs } else { Vec::new() };
         Some(a)
     }
 
@@ -609,6 +663,300 @@ impl Nvfp4 {
         }
         (packed, scales)
     }
+}
+
+// ------------------------------------------------------------------ NVFP4 release recipes
+
+/// How a tensor becomes NVFP4: its tensor scale from the maximum and each
+/// 16-value block's E4M3 scale and E2M1 codes. Every recipe stores the same
+/// format (E2M1 codes, E4M3 scales per 16, an f32 tensor scale) and feeds
+/// cuBLASLt's block-scaled FP4 GEMM unchanged; they differ in the rounding.
+/// `docs/design.md` "LongLive 2.0 NVFP4" has the sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fp4Recipe {
+    /// h3-rs's: encode `2688 / amax`, scale `e4m3(amax_b / 6 · encode)`,
+    /// codes `e2m1(x · (encode / scale))` ([`nvfp4_block`]).
+    #[default]
+    H3,
+    /// TransformerEngine's `NVFP4BlockScaling` as the LongLive 2.0 NVFP4
+    /// release runs it (1×16 weight blocks, no Hadamard transform, round to
+    /// nearest, the static-6 rule): `S_enc = min(2688 / amax, FLT_MAX)` (1
+    /// for a zero maximum), `S_dec = f32(1 / f64(S_enc))`, scale
+    /// `e4m3(amax_b · (S_enc · f32(1/6)))`, codes `e2m1(x · min(1 / (scale ·
+    /// S_dec), FLT_MAX))` (TE 61ba2b3 `core_nvfp4.cuh`).
+    Te,
+    /// FourOverSix's 4/6 rule with the MSE criterion (fouroversix's CUDA
+    /// `Fp4ArrayQuant`, the release's `model_4o6.pt` and its K/V cache):
+    /// encode `1536 / amax` (E4M3 headroom 256), two candidate scales per
+    /// block, `e4m3(s)` and `e4m3(1.5 · s)` with `s = amax_b / 6 · encode`,
+    /// each with codes `e2m1(x · min(1 / (decode · scale), FLT_MAX))`; the
+    /// ×1.5 one wins when its squared error (`((e2m1 · scale) · amax) /
+    /// 1536` against x, an FMA per value in order) is strictly smaller.
+    FourOverSix,
+}
+
+impl Fp4Recipe {
+    /// The kernels' recipe argument.
+    pub fn id(self) -> u32 {
+        match self {
+            Self::H3 => 0,
+            Self::Te => 1,
+            Self::FourOverSix => 2,
+        }
+    }
+}
+
+/// `(encode, decode)` of a tensor with maximum `amax` under `recipe`. The
+/// decode is the tensor scale a weight stores (`alpha`) and the factor an
+/// activation's decoded values carry.
+pub fn fp4_global(recipe: Fp4Recipe, amax: f32) -> (f32, f32) {
+    match recipe {
+        Fp4Recipe::H3 => nvfp4_global(amax),
+        Fp4Recipe::Te => {
+            let enc = (2688.0f32 / amax).min(f32::MAX);
+            if amax == 0.0 || enc == 0.0 || enc.is_nan() {
+                (1.0, 1.0)
+            } else {
+                // `1.0 / S_enc` in double, then f32: equal to the correctly
+                // rounded f32 reciprocal (53 ≥ 2·24 + 2), which the kernels
+                // compute (`__fdiv_rn`, `div_rn`).
+                (enc, (1.0f64 / f64::from(enc)) as f32)
+            }
+        }
+        Fp4Recipe::FourOverSix => {
+            if amax > 0.0 && amax.is_finite() {
+                let enc = 1536.0f32 / amax;
+                (enc, (1.0f64 / f64::from(enc)) as f32)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+    }
+}
+
+/// One 16-value block of `b` (bf16 values) under `recipe`, given the
+/// tensor's maximum and [`fp4_global`]: its E4M3 scale byte and codes.
+pub fn fp4_block(
+    recipe: Fp4Recipe,
+    b: &[f32],
+    amax: f32,
+    enc: f32,
+    dec: f32,
+) -> (u8, [u8; NVFP4_GROUP]) {
+    let bmax = amax_abs(b);
+    let mut codes = [0u8; NVFP4_GROUP];
+    // `min(1 / (scale · decode), FLT_MAX)`: a zero scale gives FLT_MAX.
+    let quant = |sf: f32, codes: &mut [u8; NVFP4_GROUP]| {
+        let inv = (1.0f32 / (sf * dec)).min(f32::MAX);
+        for (c, &v) in codes.iter_mut().zip(b) {
+            *c = e2m1_code(v * inv);
+        }
+    };
+    match recipe {
+        Fp4Recipe::H3 => nvfp4_block(b, enc),
+        Fp4Recipe::Te => {
+            const RCP6: f32 = 1.0 / 6.0;
+            let s = e4m3_satfinite(bmax * (enc * RCP6));
+            quant(e4m3_decode(s), &mut codes);
+            (s, codes)
+        }
+        Fp4Recipe::FourOverSix => {
+            if amax.is_nan() || amax <= 0.0 {
+                // The kernel returns before writing: zero codes and scales.
+                return (0, codes);
+            }
+            let high = bmax / 6.0 * enc;
+            // `high * 1.5` in double is exact; its f32 is the f32 product.
+            let s4 = e4m3_satfinite((f64::from(high) * 1.5) as f32);
+            let s6 = e4m3_satfinite(high);
+            let err = |s: u8, codes: &mut [u8; NVFP4_GROUP]| {
+                let sf = e4m3_decode(s);
+                quant(sf, codes);
+                let mut e = 0.0f32;
+                for (&c, &x) in codes.iter().zip(b) {
+                    let d = E2M1[c as usize] * sf * amax / 1536.0 - x;
+                    e = d.mul_add(d, e);
+                }
+                e
+            };
+            let mut c6 = [0u8; NVFP4_GROUP];
+            let (e4, e6) = (err(s4, &mut codes), err(s6, &mut c6));
+            if e4 < e6 { (s4, codes) } else { (s6, c6) }
+        }
+    }
+}
+
+/// `e2m1 · scale · decode` for a decoded value (the activation side's
+/// output and [`Nvfp4::dequantize`]'s order).
+fn fp4_value(code: u8, sf: f32, dec: f32) -> f32 {
+    E2M1[code as usize] * sf * dec
+}
+
+impl Nvfp4 {
+    /// Quantize an f32 `[rows, cols]` weight under `recipe`. The release
+    /// recipes ([`Fp4Recipe::Te`], [`Fp4Recipe::FourOverSix`]) round the
+    /// weight to bf16 first, as the released parameters are; the tensor
+    /// scale is the matrix's own (quantize a fused matrix part by part and
+    /// [`Nvfp4::concat`] the parts to keep one per `nn.Linear`).
+    pub fn quantize_with(
+        w: &[f32],
+        rows: usize,
+        cols: usize,
+        act4: bool,
+        recipe: Fp4Recipe,
+    ) -> Self {
+        if recipe == Fp4Recipe::H3 {
+            return Self::quantize(w, rows, cols, act4);
+        }
+        assert!(
+            cols.is_multiple_of(NVFP4_GROUP) && w.len() == rows * cols,
+            "NVFP4 needs cols % 16 == 0, got {cols}"
+        );
+        let wb: Vec<f32> = w.iter().map(|&v| bf16_round(v)).collect();
+        let amax = amax_abs(&wb);
+        let (enc, dec) = fp4_global(recipe, amax);
+        let groups = cols / NVFP4_GROUP;
+        let mut packed = vec![0u8; rows * cols / 2];
+        let mut scales = vec![0u8; rows * groups];
+        if rows > 0 {
+            par_chunks2(&mut packed, cols / 2, &mut scales, groups, |r, pr, sr| {
+                let row = &wb[r * cols..(r + 1) * cols];
+                for (g, blk) in row.chunks_exact(NVFP4_GROUP).enumerate() {
+                    let (s, codes) = fp4_block(recipe, blk, amax, enc, dec);
+                    sr[g] = s;
+                    for i in 0..NVFP4_GROUP / 2 {
+                        pr[g * NVFP4_GROUP / 2 + i] = codes[2 * i] | (codes[2 * i + 1] << 4);
+                    }
+                }
+            });
+        }
+        Self {
+            packed,
+            scales,
+            alpha: dec,
+            rows,
+            cols,
+            first_high: false,
+            act4,
+            recipe,
+            row_alpha: Vec::new(),
+        }
+    }
+
+    /// A FourOverSix `QuantizedTensor` as `save_merged_nvfp4_generator.py`
+    /// writes it (`quantized_weight_values` U8 `[rows_p, cols_p / 2]`, even
+    /// column low; `quantized_weight_scale_factors` E4M3 in torchao's
+    /// `to_blocked` order over the padded matrix; `quantized_weight_amax`;
+    /// `quantized_weight_metadata` = original then padded shape), cropped
+    /// to the original shape. The tensor scale is [`fp4_global`]'s decode
+    /// of the stored maximum; the activations use `recipe` under W4A4.
+    pub fn from_fouroversix(
+        packed: &[u8],
+        blocked_scales: &[u8],
+        amax: f32,
+        (rows, cols): (usize, usize),
+        (rows_p, cols_p): (usize, usize),
+        recipe: Fp4Recipe,
+    ) -> Self {
+        assert!(rows <= rows_p && cols <= cols_p && cols.is_multiple_of(NVFP4_GROUP));
+        assert_eq!(packed.len(), rows_p * cols_p / 2, "4o6 values bytes");
+        let scales_p = Self::unswizzle_scales(blocked_scales, rows_p, cols_p / NVFP4_GROUP);
+        let (gp, g) = (cols_p / NVFP4_GROUP, cols / NVFP4_GROUP);
+        let mut codes = Vec::with_capacity(rows * cols / 2);
+        let mut scales = Vec::with_capacity(rows * g);
+        for r in 0..rows {
+            codes.extend_from_slice(&packed[r * cols_p / 2..][..cols / 2]);
+            scales.extend_from_slice(&scales_p[r * gp..][..g]);
+        }
+        let (_, dec) = fp4_global(Fp4Recipe::FourOverSix, amax);
+        Self {
+            recipe,
+            act4: true,
+            ..Self::from_unswizzled(&codes, &scales, dec, rows, cols, false)
+        }
+    }
+
+    /// The activation side of W4A4 under `recipe` ([`Nvfp4::round_rows`]
+    /// for [`Fp4Recipe::H3`]): bf16 first, one tensor maximum over the whole
+    /// call, then [`fp4_block`] per 16 values, decoded as `e2m1 · scale ·
+    /// decode`.
+    pub fn round_rows_with(x: &[f32], k: usize, recipe: Fp4Recipe) -> Vec<f32> {
+        if recipe == Fp4Recipe::H3 {
+            return Self::round_rows(x, k);
+        }
+        assert!(k.is_multiple_of(NVFP4_GROUP) && x.len().is_multiple_of(k));
+        let b: Vec<f32> = x.iter().map(|&v| bf16_round(v)).collect();
+        let amax = amax_abs(&b);
+        let (enc, dec) = fp4_global(recipe, amax);
+        let mut out = Vec::with_capacity(b.len());
+        for blk in b.chunks_exact(NVFP4_GROUP) {
+            let (s, codes) = fp4_block(recipe, blk, amax, enc, dec);
+            let sf = e4m3_decode(s);
+            out.extend(codes.iter().map(|&c| fp4_value(c, sf, dec)));
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------ 4-bit K/V cache
+
+/// `f32(1 / 1536)`: the release's K/V dequant multiplies the stored maximum
+/// by it (`kv_dequant_cuda.cu`'s `inv_global_scale_denom`).
+pub const KV4_INV_DENOM: f32 = (1.0f64 / 1536.0) as f32;
+
+/// 32-bit words of one 4-bit K/V cache buffer of `heads × stride` rows of
+/// `d` channels ([`Kv4Layout`]).
+pub fn kv4_words(heads: usize, stride: usize, d: usize) -> usize {
+    Kv4Layout { heads, stride, d }.words()
+}
+
+/// Where a 4-bit K/V cache keeps its codes, scales and maxima in one buffer
+/// of 32-bit words (the backends' `kv4_store` / `kv4_load`): per row (head
+/// `h`, cache row `r`, `i = h · stride + r`) `d / 8` words of E2M1 codes
+/// (column `c` at bits `4 · (c % 8)` of word `c / 8`), then all rows' E4M3
+/// scales `d / 64` words each (group `g` at byte `g % 4` of word `g / 4`),
+/// then one f32 maximum per cache row (shared by every head). `d % 64 == 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kv4Layout {
+    pub heads: usize,
+    pub stride: usize,
+    pub d: usize,
+}
+
+impl Kv4Layout {
+    pub fn codes(&self) -> usize {
+        self.heads * self.stride * self.d / 8
+    }
+    pub fn scales(&self) -> usize {
+        self.heads * self.stride * self.d / 64
+    }
+    pub fn words(&self) -> usize {
+        self.codes() + self.scales() + self.stride
+    }
+}
+
+/// The release's K/V cache block quantizer on the host: `x` (`[rows, d]`,
+/// any row order, already bf16 values) through [`Fp4Recipe::FourOverSix`]
+/// with one maximum over the whole block. Returns `(codes, scales, amax)`:
+/// one code per value (row-major), one scale byte per 16 values.
+pub fn kv4_quantize(x: &[f32], d: usize) -> (Vec<u8>, Vec<u8>, f32) {
+    assert!(d.is_multiple_of(NVFP4_GROUP) && x.len().is_multiple_of(d));
+    let amax = amax_abs(x);
+    let (enc, dec) = fp4_global(Fp4Recipe::FourOverSix, amax);
+    let mut codes = Vec::with_capacity(x.len());
+    let mut scales = Vec::with_capacity(x.len() / NVFP4_GROUP);
+    for blk in x.chunks_exact(NVFP4_GROUP) {
+        let (s, c) = fp4_block(Fp4Recipe::FourOverSix, blk, amax, enc, dec);
+        scales.push(s);
+        codes.extend_from_slice(&c);
+    }
+    (codes, scales, amax)
+}
+
+/// The release's K/V dequant of one value (`kv_dequant_cuda.cu`): `(e2m1 ·
+/// scale) · (amax · f32(1/1536))`, rounded to bf16.
+pub fn kv4_value(code: u8, scale: u8, amax: f32) -> f32 {
+    bf16_round(E2M1[code as usize] * e4m3_decode(scale) * (amax * KV4_INV_DENOM))
 }
 
 #[cfg(test)]
@@ -738,6 +1086,8 @@ mod tests {
                 cols,
                 first_high,
                 act4: true,
+                recipe: Fp4Recipe::H3,
+                row_alpha: Vec::new(),
             };
             let (p, s) = q.cublas_layout();
             assert_eq!(s.len(), nvfp4_scale_len(rows, cols));
@@ -878,15 +1228,24 @@ mod tests {
     fn formats_parse_print_and_route_every_block_linear() {
         for (s, q) in [
             ("mxfp8", WeightQuant::Mxfp8),
-            ("nvfp4", WeightQuant::Nvfp4 { act4: true }),
-            ("nvfp4-a16", WeightQuant::Nvfp4 { act4: false }),
+            ("nvfp4", WeightQuant::nvfp4(true, Fp4Recipe::H3)),
+            ("nvfp4-a16", WeightQuant::nvfp4(false, Fp4Recipe::H3)),
+            ("nvfp4-te", WeightQuant::nvfp4(true, Fp4Recipe::Te)),
+            (
+                "nvfp4-4o6",
+                WeightQuant::nvfp4(true, Fp4Recipe::FourOverSix),
+            ),
+            (
+                "nvfp4-4o6-a16",
+                WeightQuant::nvfp4(false, Fp4Recipe::FourOverSix),
+            ),
         ] {
             assert_eq!(s.parse::<WeightQuant>(), Ok(q));
             assert_eq!(q.to_string(), s);
         }
         assert_eq!("fp8".parse(), Ok(WeightQuant::Mxfp8));
         // Every block linear of every block (no bf16 edge blocks), nothing else.
-        for q in [WeightQuant::Mxfp8, WeightQuant::Nvfp4 { act4: true }] {
+        for q in [WeightQuant::Mxfp8, WeightQuant::nvfp4(true, Fp4Recipe::H3)] {
             for l in [0, 1, 29] {
                 for role in [
                     "attn1.to_q",
@@ -919,15 +1278,15 @@ mod tests {
         assert_eq!(WeightQuant::Mxfp8.for_cols(1536), WeightQuant::Mxfp8);
         assert_eq!(WeightQuant::Mxfp8.for_cols(40), WeightQuant::Native);
         assert_eq!(
-            WeightQuant::Nvfp4 { act4: true }.for_cols(48),
-            WeightQuant::Nvfp4 { act4: true }
+            WeightQuant::nvfp4(true, Fp4Recipe::H3).for_cols(48),
+            WeightQuant::nvfp4(true, Fp4Recipe::H3)
         );
         assert_eq!(
-            WeightQuant::Nvfp4 { act4: true }.for_cols(40),
+            WeightQuant::nvfp4(true, Fp4Recipe::H3).for_cols(40),
             WeightQuant::Native
         );
         assert_eq!(WeightQuant::Int8.for_cols(40), WeightQuant::Int8);
         assert!(WeightQuant::Mxfp8.quantizes_activations());
-        assert!(!WeightQuant::Nvfp4 { act4: false }.quantizes_activations());
+        assert!(!WeightQuant::nvfp4(false, Fp4Recipe::H3).quantizes_activations());
     }
 }

@@ -7,7 +7,7 @@ use longlive_core::backend::{
     Act, Backend, Conv3dShape, ConvEpilogue, ConvShape, ModLayout, NormKind, PackShape,
     avg_down_pad, pack_pixel,
 };
-use longlive_core::quant::{Mxfp8, Nvfp4};
+use longlive_core::quant::{Fp4Recipe, Mxfp8, Nvfp4};
 use longlive_core::vsa::{TILE_ELEMS, VsaSpec};
 use rayon::prelude::*;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -40,8 +40,8 @@ enum ActRound {
     None,
     /// [`Mxfp8::round_rows`]: E4M3 with an E8M0 scale per 32 columns.
     Mx,
-    /// [`Nvfp4::round_rows`] over the whole call.
-    Nv,
+    /// [`Nvfp4::round_rows_with`] over the whole call.
+    Nv(Fp4Recipe),
 }
 
 #[derive(Default)]
@@ -264,7 +264,11 @@ impl Backend for Cpu {
 
     fn weight_nvfp4(&self, q: &Nvfp4) -> CpuWeight {
         CpuWeight {
-            act: if q.act4 { ActRound::Nv } else { ActRound::None },
+            act: if q.act4 {
+                ActRound::Nv(q.recipe)
+            } else {
+                ActRound::None
+            },
             ..self.weight(&q.dequantize(), q.rows, q.cols)
         }
     }
@@ -292,8 +296,8 @@ impl Backend for Cpu {
                 xq = Mxfp8::round_rows(x, k);
                 &xq[..]
             }
-            ActRound::Nv => {
-                xq = Nvfp4::round_rows(x, k);
+            ActRound::Nv(recipe) => {
+                xq = Nvfp4::round_rows_with(x, k, recipe);
                 &xq[..]
             }
         };
@@ -499,6 +503,103 @@ impl Backend for Cpu {
             }
         }
     }
+
+    // ---- 4-bit K/V cache
+    fn kv4_store(
+        &self,
+        src: &CpuBuf,
+        n: usize,
+        blk: (usize, usize),
+        from: usize,
+        len: usize,
+        heads: usize,
+        d: usize,
+        dst: &CpuBuf,
+        dst_row: usize,
+        stride: usize,
+    ) {
+        use longlive_core::quant::{Kv4Layout, NVFP4_GROUP, bf16_round, fp4_block, fp4_global};
+        assert!(d.is_multiple_of(64), "kv4 needs head_dim % 64 == 0");
+        let src = src.r();
+        let mut dst = dst.w();
+        let lay = Kv4Layout { heads, stride, d };
+        let row = |h: usize, r: usize| -> Vec<f32> {
+            src[(h * n + r) * d..][..d]
+                .iter()
+                .map(|&v| bf16_round(v))
+                .collect()
+        };
+        let mut amax = 0f32;
+        for h in 0..heads {
+            for r in blk.0..blk.0 + blk.1 {
+                for v in row(h, r) {
+                    let v = v.abs();
+                    if v > amax || v.is_nan() {
+                        amax = v;
+                    }
+                }
+            }
+        }
+        let (enc, dec) = fp4_global(Fp4Recipe::FourOverSix, amax);
+        let (cw, sw) = (d / 8, d / 64);
+        for h in 0..heads {
+            for i in 0..len {
+                let x = row(h, from + i);
+                let ri = h * stride + dst_row + i;
+                let (mut codes, mut scales) = (vec![0u32; cw], vec![0u32; sw]);
+                for (g, b) in x.chunks_exact(NVFP4_GROUP).enumerate() {
+                    let (s, c) = fp4_block(Fp4Recipe::FourOverSix, b, amax, enc, dec);
+                    scales[g / 4] |= u32::from(s) << (8 * (g % 4));
+                    for (j, &c) in c.iter().enumerate() {
+                        let col = g * NVFP4_GROUP + j;
+                        codes[col / 8] |= u32::from(c) << (4 * (col % 8));
+                    }
+                }
+                for (j, w) in codes.into_iter().enumerate() {
+                    dst[ri * cw + j] = f32::from_bits(w);
+                }
+                for (j, w) in scales.into_iter().enumerate() {
+                    dst[lay.codes() + ri * sw + j] = f32::from_bits(w);
+                }
+            }
+        }
+        for i in 0..len {
+            dst[lay.codes() + lay.scales() + dst_row + i] = amax;
+        }
+    }
+
+    fn kv4_load(
+        &self,
+        src: &CpuBuf,
+        heads: usize,
+        d: usize,
+        stride: usize,
+        row: usize,
+        len: usize,
+        dst: &CpuBuf,
+        dst_row: usize,
+        dst_stride: usize,
+    ) {
+        use longlive_core::quant::{Kv4Layout, kv4_value};
+        let src = src.r();
+        let mut dst = dst.w();
+        let lay = Kv4Layout { heads, stride, d };
+        let (cw, sw) = (d / 8, d / 64);
+        for h in 0..heads {
+            for i in 0..len {
+                let ri = h * stride + row + i;
+                let amax = src[lay.codes() + lay.scales() + row + i];
+                let o = &mut dst[(h * dst_stride + dst_row + i) * d..][..d];
+                for (c, o) in o.iter_mut().enumerate() {
+                    let code = (src[ri * cw + c / 8].to_bits() >> (4 * (c % 8))) & 15;
+                    let g = c / 16;
+                    let s = (src[lay.codes() + ri * sw + g / 4].to_bits() >> (8 * (g % 4))) & 255;
+                    *o = kv4_value(code as u8, s as u8, amax);
+                }
+            }
+        }
+    }
+    // ---- end 4-bit K/V cache
 
     fn attention_kv(
         &self,

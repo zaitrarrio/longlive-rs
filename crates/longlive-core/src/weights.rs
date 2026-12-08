@@ -31,6 +31,7 @@ pub trait WeightSource {
         self.contains(&format!("{key}.weight"))
             || self.contains(&format!("{key}.weight.q8"))
             || self.contains(&format!("{key}.weight.q4"))
+            || self.contains(&format!("{key}.weight.nvfp4"))
     }
 }
 
@@ -196,6 +197,45 @@ impl WeightSource for SafetensorsDir {
             }
             return Ok(Some(Stored::Q4(Q4::from_packed(
                 data, scales, zeros, rows, cols,
+            ))));
+        }
+        let nv = format!("{key}.weight.nvfp4");
+        if self.contains_raw(&nv) {
+            // FourOverSix's QuantizedTensor through scripts/convert_longlive.py:
+            // `.weight.nvfp4` U8 [rows_p, cols_p / 2], `.nvfp4_scale` E4M3
+            // (to_blocked), `.nvfp4_amax` F32 [1], `.nvfp4_shape` I32
+            // [rows, cols, rows_p, cols_p].
+            let (dt, shape, data) = self.raw(&nv)?;
+            if dt != Dtype::U8 || shape.len() != 2 {
+                return Err(bad(format!("nvfp4 codes are {dt:?} {shape:?}")));
+            }
+            let (st, _, meta) = self.raw(&format!("{key}.weight.nvfp4_shape"))?;
+            if st != Dtype::I32 || meta.len() != 16 {
+                return Err(bad(format!("nvfp4_shape is {st:?}, {} bytes", meta.len())));
+            }
+            let m: Vec<usize> = meta
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as usize)
+                .collect();
+            let ((rows, cols), (rp, cp)) = ((m[0], m[1]), (m[2], m[3]));
+            if shape != [rp, cp / 2] || rows > rp || cols > cp || cols % 16 != 0 || cp % 64 != 0 {
+                return Err(bad(format!("nvfp4 codes {shape:?} for shape {m:?}")));
+            }
+            let (sdt, _, scales) = self.raw(&format!("{key}.weight.nvfp4_scale"))?;
+            if sdt != Dtype::F8_E4M3 || scales.len() != rp.div_ceil(128) * 128 * cp / 16 {
+                return Err(bad(format!(
+                    "nvfp4_scale is {sdt:?}, {} bytes",
+                    scales.len()
+                )));
+            }
+            let amax = self.get(&format!("{key}.weight.nvfp4_amax"), &[1])?[0];
+            return Ok(Some(Stored::Nvfp4(crate::quant::Nvfp4::from_fouroversix(
+                data,
+                scales,
+                amax,
+                (rows, cols),
+                (rp, cp),
+                crate::quant::Fp4Recipe::FourOverSix,
             ))));
         }
         Ok(None)
@@ -384,10 +424,12 @@ pub fn missing(src: &dyn WeightSource, manifest: &[(String, Vec<usize>)]) -> Vec
     manifest
         .iter()
         .filter(|(n, _)| {
-            // A quantized checkpoint stores `X.weight` as `X.weight.q8` / `.q4`.
+            // A quantized checkpoint stores `X.weight` as `X.weight.q8` /
+            // `.q4` / `.nvfp4`.
             !(src.contains(n)
                 || src.contains(&format!("{n}.q8"))
-                || src.contains(&format!("{n}.q4")))
+                || src.contains(&format!("{n}.q4"))
+                || src.contains(&format!("{n}.nvfp4")))
         })
         .map(|(n, _)| n.clone())
         .collect()
