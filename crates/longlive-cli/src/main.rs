@@ -182,6 +182,10 @@ enum Cmd {
         /// variant's LoRA merges.
         #[arg(long, default_value = "native")]
         weights: longlive_core::quant::WeightQuant,
+        /// 8-bit self-attention: `qk8` (INT8 Q·Kᵀ) or `pv8` (FP8 P·V as
+        /// well, implies qk8), dense and K/V-cached self-attention only.
+        #[arg(long, default_value = "off")]
+        attn8: longlive_core::attn8::Attn8,
         #[arg(long)]
         ffn_chunk: Option<usize>,
         /// Precomputed prompts (`longlive encode --out-dir`): cached at load,
@@ -491,6 +495,7 @@ fn main() -> Result<()> {
             max_seconds,
             max_production_seconds,
             weights,
+            attn8,
             ffn_chunk,
             gallery,
             allow_origin,
@@ -514,6 +519,7 @@ fn main() -> Result<()> {
                 weights: w,
                 decoder,
                 quant: weights,
+                attn8,
                 width,
                 height,
                 max_seconds,

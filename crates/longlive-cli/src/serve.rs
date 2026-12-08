@@ -86,6 +86,8 @@ pub struct Settings {
     /// synthetic engine builds a tiny one of the kind asked for).
     pub decoder: crate::decoder::DecoderArgs,
     pub quant: WeightQuant,
+    /// 8-bit self-attention (`--attn8`).
+    pub attn8: longlive_core::attn8::Attn8,
     pub width: Option<usize>,
     pub height: Option<usize>,
     /// Longest job, in seconds of video.
@@ -512,7 +514,7 @@ pub fn engine<B: Backend>(
     };
     stage(&format!("starting on {}", be.name()));
     let cfg = &m.cfg;
-    let (dit, decoder, text) = match &s.weights {
+    let (mut dit, decoder, text) = match &s.weights {
         Weights::Synthetic => (
             WanDit::load_with(&be, cfg.clone(), &Synthetic { seed: 1 }, s.quant)?,
             Decoder::load(&be, &s.decoder, cfg, true, m.variant.default_tae())?,
@@ -561,6 +563,7 @@ pub fn engine<B: Backend>(
             (dit, decoder, text)
         }
     };
+    dit.set_attn8(s.attn8);
     let text_device = text.device();
     eprintln!("engine: prompts encode on {text_device}");
     shared.info.lock().unwrap()["text_device"] = json!(text_device);
@@ -1643,6 +1646,7 @@ mod tests {
             weights: Weights::Synthetic,
             decoder: Default::default(),
             quant: WeightQuant::default(),
+            attn8: Default::default(),
             width: None,
             height: None,
             max_seconds: 60.0,

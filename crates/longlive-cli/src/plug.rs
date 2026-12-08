@@ -118,6 +118,10 @@ pub struct PlugArgs {
     /// | nvfp4 (W4A4) | nvfp4-a16, quantized at load after the adapters merge.
     #[arg(long, default_value = "native")]
     pub weights: WeightQuant,
+    /// 8-bit self-attention: `qk8` (INT8 Q·Kᵀ) or `pv8` (FP8 P·V as well,
+    /// implies qk8), dense and K/V-cached self-attention only. Off by default.
+    #[arg(long, default_value = "off")]
+    pub attn8: longlive_core::attn8::Attn8,
     /// Start from recorded noise instead of the seed: `noise.00000`
     /// `[C, F, h, w]` (`release_side_by_side.py`'s layout).
     #[arg(long)]
@@ -181,7 +185,8 @@ pub fn run<B: Backend>(be: &B, a: &PlugArgs) -> Result<()> {
     let t0 = std::time::Instant::now();
     // Released recipes use alpha = rank (scale 1) unless the file says.
     let src = crate::long::open_dit_source(&cfg, &a.transformer, &loras, None)?;
-    let dit = WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?;
+    let mut dit = WanDit::load_with(be, cfg.clone(), src.as_ref(), a.weights)?;
+    dit.set_attn8(a.attn8);
     drop(src);
     let decoder =
         crate::decoder::Decoder::load(be, &a.decoder, &cfg, false, a.family.default_tae())?;

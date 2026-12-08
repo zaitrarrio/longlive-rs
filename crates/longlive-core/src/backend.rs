@@ -540,6 +540,56 @@ pub trait Backend {
         self.attention(q, k, v, heads, sq, sk, head_dim, out);
     }
 
+    /// [`Backend::attention`] with INT8 Q·Kᵀ ([`crate::attn8`]): equal to
+    /// `attention` of [`crate::attn8::attn_qk8_round`]'s copies of Q and K
+    /// up to the backend's rounding (CUDA runs int8 tensor cores on the same
+    /// codes; the CPU and WebGPU round and run the exact kernel). With `pv8`
+    /// the P·V half runs in FP8 too and the oracle is
+    /// [`crate::attn8::attention_pv8_reference`] (where
+    /// [`Backend::pv8_native`] is false the backend runs bf16 P·V instead).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_qk8(
+        &self,
+        q: &Self::Buf,
+        k: &Self::Buf,
+        v: &Self::Buf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        head_dim: usize,
+        pv8: bool,
+        out: &Self::Buf,
+    );
+    /// [`Backend::attention_kv`] with the 8-bit recipes of
+    /// [`Backend::attention_qk8`]: means and scales over the `sk` valid rows
+    /// of each head. Called under the same rule as `attention_kv`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_kv_qk8(
+        &self,
+        q: &Self::Buf,
+        k: &Self::Buf,
+        v: &Self::Buf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        stride: usize,
+        head_dim: usize,
+        half: bool,
+        pv8: bool,
+        out: &Self::Buf,
+    ) {
+        assert!(
+            stride == sk && !half,
+            "attention_kv_qk8: this backend reads only full f32 caches (kv_caps)"
+        );
+        self.attention_qk8(q, k, v, heads, sq, sk, head_dim, pv8, out);
+    }
+    /// Whether `pv8` runs FP8 P·V at this head dim (CUDA before sm_89 has no
+    /// FP8 tensor cores: it warns and runs INT8 Q·Kᵀ with bf16 P·V).
+    fn pv8_native(&self, _head_dim: usize) -> bool {
+        true
+    }
+
     /// Whether [`Backend::vsa_attention`] can run at this head dim on this
     /// device (WebGPU needs its flash kernel: head_dim % 16 == 0, ≤ 128, and
     /// enough workgroup memory).

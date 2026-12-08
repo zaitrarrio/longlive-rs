@@ -11,6 +11,7 @@
 //! a host write or read flushes first, so queue ordering always matches
 //! program order.
 
+mod attn8;
 #[cfg(target_arch = "wasm32")]
 mod canvas;
 #[cfg(target_arch = "wasm32")]
@@ -1699,6 +1700,39 @@ impl Backend for Wgpu {
             &[q, k, v, out, d0, d0, d0, d0],
             (sq.div_ceil(64) as u32, heads as u32, 1),
         );
+    }
+
+    fn attention_qk8(
+        &self,
+        q: &GBuf,
+        k: &GBuf,
+        v: &GBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        pv8: bool,
+        out: &GBuf,
+    ) {
+        self.attention8(q, k, v, heads, sq, sk, sk, d, false, pv8, out);
+    }
+
+    fn attention_kv_qk8(
+        &self,
+        q: &GBuf,
+        k: &GBuf,
+        v: &GBuf,
+        heads: usize,
+        sq: usize,
+        sk: usize,
+        stride: usize,
+        d: usize,
+        half: bool,
+        pv8: bool,
+        out: &GBuf,
+    ) {
+        // The roundings read the cache in place, f32 or 16-bit.
+        self.attention8(q, k, v, heads, sq, sk, stride, d, half, pv8, out);
     }
 
     fn attention(
