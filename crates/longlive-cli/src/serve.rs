@@ -29,22 +29,18 @@
 //! pages cannot queue jobs on your GPU. `--allow-origin <url>` opens the API
 //! to exactly one origin (the hosted studio) and to nothing else.
 
+use crate::decoder::{Decoder, DecoderKind, Packed};
 use crate::long::Variant;
 use anyhow::{Context, Result, anyhow};
 use longlive_core::{
-    Backend,
-    config::{TaeConfig, WanConfig},
-    geometry::Geometry,
-    quant::WeightQuant,
-    rng::Rng,
-    weights::{SafetensorsDir, Synthetic, missing, tae_manifest},
+    Backend, config::WanConfig, geometry::Geometry, quant::WeightQuant, rng::Rng,
+    weights::Synthetic,
 };
 use longlive_model::{
     causal::{BlockInput, CausalConfig, CausalRollout},
     dit::{Prompt, WanDit},
     memory::{Anchor, AnchorBank},
     script::{BlockPlan, Script, Shot},
-    taehv::TaeHv,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -77,7 +73,6 @@ pub enum Weights {
     Real {
         transformer: PathBuf,
         loras: Vec<String>,
-        tae: PathBuf,
         text_encoder: PathBuf,
         tokenizer: PathBuf,
     },
@@ -87,6 +82,9 @@ pub struct Settings {
     pub addr: String,
     pub variant: Variant,
     pub weights: Weights,
+    /// TAEHV or the Wan VAE, on the engine thread after each block (the
+    /// synthetic engine builds a tiny one of the kind asked for).
+    pub decoder: crate::decoder::DecoderArgs,
     pub quant: WeightQuant,
     pub width: Option<usize>,
     pub height: Option<usize>,
@@ -514,26 +512,10 @@ pub fn engine<B: Backend>(
     };
     stage(&format!("starting on {}", be.name()));
     let cfg = &m.cfg;
-    let tcfg = match &s.weights {
-        Weights::Synthetic => TaeConfig {
-            latent_channels: cfg.out_channels,
-            ..TaeConfig::tiny()
-        },
-        Weights::Real { tae, .. } => TaeConfig::from_file_name(&tae.to_string_lossy())
-            .unwrap_or_else(|| m.variant.default_tae()),
-    };
-    if tcfg.latent_channels != cfg.out_channels {
-        return Err(anyhow!(
-            "the TAE decodes {}-channel latents; {} makes {} (taew2_1 for Wan 2.1, taew2_2 for 2.2)",
-            tcfg.latent_channels,
-            m.variant.label(),
-            cfg.out_channels
-        ));
-    }
-    let (dit, taehv, text) = match &s.weights {
+    let (dit, decoder, text) = match &s.weights {
         Weights::Synthetic => (
             WanDit::load_with(&be, cfg.clone(), &Synthetic { seed: 1 }, s.quant)?,
-            TaeHv::load(&be, tcfg, &Synthetic { seed: 2 })?,
+            Decoder::load(&be, &s.decoder, cfg, true, m.variant.default_tae())?,
             Text::Synthetic {
                 len: cfg.text_len,
                 dim: cfg.text_dim,
@@ -542,7 +524,6 @@ pub fn engine<B: Backend>(
         Weights::Real {
             transformer,
             loras,
-            tae,
             text_encoder,
             tokenizer,
         } => {
@@ -561,17 +542,11 @@ pub fn engine<B: Backend>(
             ));
             let dit = WanDit::load_with(&be, cfg.clone(), src.as_ref(), s.quant)?;
             drop(src);
-            stage("loading the TAEHV decoder");
-            let tw = SafetensorsDir::open(tae)?;
-            let miss = missing(&tw, &tae_manifest(&tcfg));
-            if !miss.is_empty() {
-                return Err(anyhow!(
-                    "{} TAEHV tensors missing from {}, e.g. {:?}",
-                    miss.len(),
-                    tae.display(),
-                    &miss[..miss.len().min(3)]
-                ));
-            }
+            stage(match s.decoder.decoder {
+                DecoderKind::Taehv => "loading the TAEHV decoder",
+                DecoderKind::Vae => "loading the Wan VAE decoder",
+            });
+            let decoder = Decoder::load(&be, &s.decoder, cfg, false, m.variant.default_tae())?;
             // Last, so the device's free memory is what the DiT left.
             let text = match text_gpu {
                 Some(open) => {
@@ -583,7 +558,7 @@ pub fn engine<B: Backend>(
                 }
                 None => text,
             };
-            (dit, TaeHv::load(&be, tcfg, &tw)?, text)
+            (dit, decoder, text)
         }
     };
     let text_device = text.device();
@@ -654,7 +629,7 @@ pub fn engine<B: Backend>(
         if !go {
             continue;
         }
-        let end = match run_job(&be, &m, s, &dit, &taehv, &shared, &out_tx, id) {
+        let end = match run_job(&be, &m, s, &dit, &decoder, &shared, &out_tx, id) {
             Ok(None) => Out::End {
                 id,
                 stage: Stage::Done,
@@ -704,7 +679,7 @@ fn run_job<B: Backend>(
     m: &Model,
     s: &Settings,
     dit: &WanDit<B>,
-    taehv: &TaeHv<B>,
+    decoder: &Decoder<B>,
     shared: &Shared,
     out: &mpsc::Sender<Out>,
     id: u64,
@@ -755,7 +730,7 @@ fn run_job<B: Backend>(
     let ccfg = &m.ccfg;
     let (_, lh, lw) = m.geometry.latent_for(cfg);
     let mut roll = CausalRollout::new(be, dit, ccfg.clone(), (lh, lw), s.ffn_chunk, seed)?;
-    let mut st = taehv.state();
+    let mut st = decoder.stream();
     let mut bank = AnchorBank::default();
     let mut emitted = 0usize;
     let mut b = 0usize;
@@ -936,10 +911,13 @@ fn run_job<B: Backend>(
                 location: None,
             });
         }
-        let chunk = taehv.launch_chunk_dev(be, &mut st, x, nf, lh, lw);
         let den = tb.elapsed().as_secs_f64();
-        let packed = chunk.pack(be);
-        let (n, h, w) = chunk.dims();
+        let Packed {
+            buf: packed,
+            frames: n,
+            h,
+            w,
+        } = decoder.block(be, &mut st, x, nf, lh, lw);
         let raw = be.download_rgba8(&packed);
         let rgb = longlive_core::backend::rgba_to_rgb(&raw[..n * h * w * 4]);
         let dec = tb.elapsed().as_secs_f64() - den;
@@ -1221,6 +1199,7 @@ pub fn serve(
         info: Mutex::new(json!({
             "ready": false, "error": null, "backend": null, "loading": "starting",
             "synthetic": synthetic,
+            "decoder": match s.decoder.decoder { DecoderKind::Taehv => "taehv", DecoderKind::Vae => "vae" },
             "variant": format!("{:?}", m.variant), "label": m.variant.label(), "base": m.variant.base(),
             "model": format!("{} · {}{}", m.variant.label(), m.variant.base(),
                 if synthetic { " · synthetic tiny model (random weights: the video is noise)" } else { "" }),
@@ -1662,6 +1641,7 @@ mod tests {
             addr: String::new(),
             variant: v,
             weights: Weights::Synthetic,
+            decoder: Default::default(),
             quant: WeightQuant::default(),
             width: None,
             height: None,

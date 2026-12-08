@@ -8,7 +8,9 @@ use std::time::Instant;
 
 pub struct Pipeline<B: Backend> {
     pub dit: WanDit<B>,
-    pub tae: TaeHv<B>,
+    /// The decoder of [`Pipeline::decode`]; `None` when the caller decodes
+    /// the latent itself (`longlive plug --decoder vae`).
+    pub tae: Option<TaeHv<B>>,
     pub schedule: DmdSchedule,
 }
 
@@ -264,8 +266,12 @@ impl<B: Backend> Pipeline<B> {
     ) -> Video {
         let t0 = Instant::now();
         let (lt, lh, lw) = g.latent_for(&self.dit.cfg);
-        let c = self.tae.cfg.latent_channels;
-        let mut st = self.tae.state();
+        let tae = self
+            .tae
+            .as_ref()
+            .expect("Pipeline::decode needs a TAEHV decoder");
+        let c = tae.cfg.latent_channels;
+        let mut st = tae.state();
         let mut out = Vec::new();
         let (mut width, mut height, mut frames) = (0, 0, 0);
         let chunk = chunk.max(1);
@@ -286,7 +292,7 @@ impl<B: Backend> Pipeline<B> {
         let starts: Vec<usize> = (0..lt).step_by(chunk).collect();
         let launch = |st: &mut crate::taehv::DecodeState<B>, f0: usize| {
             let nfr = chunk.min(lt - f0);
-            let c = self.tae.launch_chunk(be, st, &gather(f0, nfr), nfr, lh, lw);
+            let c = tae.launch_chunk(be, st, &gather(f0, nfr), nfr, lh, lw);
             let packed = c.pack(be);
             (c, packed)
         };
