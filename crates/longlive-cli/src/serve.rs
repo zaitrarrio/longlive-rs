@@ -142,12 +142,17 @@ impl Model {
     fn new(s: &Settings) -> Result<Self> {
         let synthetic = matches!(s.weights, Weights::Synthetic);
         let v = s.variant;
-        let cfg = match (synthetic, v) {
-            (true, Variant::Longlive2) => WanConfig::tiny_wan22(),
-            (true, _) => WanConfig::tiny(),
+        let ccfg = v.rollout();
+        let cfg = match (synthetic, v.is_longlive2()) {
+            // The 4-bit K/V cache packs 64-channel rows.
+            (true, true) if ccfg.kv_quant => WanConfig {
+                head_dim: 64,
+                ..WanConfig::tiny_wan22()
+            },
+            (true, true) => WanConfig::tiny_wan22(),
+            (true, false) => WanConfig::tiny(),
             (false, _) => v.model(),
         };
-        let ccfg = v.rollout();
         let (dw, dh, _) = if synthetic {
             (96, 64, 0)
         } else {
@@ -559,7 +564,12 @@ pub fn engine<B: Backend>(
                 "loading the transformer onto the GPU ({})",
                 m.variant.base()
             ));
-            let dit = WanDit::load_with(&be, cfg.clone(), src.as_ref(), s.quant)?;
+            let dit = WanDit::load_with(
+                &be,
+                cfg.clone(),
+                src.as_ref(),
+                m.variant.weights_for(s.quant, src.as_ref()),
+            )?;
             drop(src);
             stage("loading the TAEHV decoder");
             let tw = SafetensorsDir::open(tae)?;

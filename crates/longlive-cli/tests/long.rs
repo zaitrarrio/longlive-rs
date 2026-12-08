@@ -203,3 +203,30 @@ fn replayed_noise_reproduces_the_seeded_rollout() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("draw 5 asked for, only 5 recorded"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The NVFP4 release variant (2 steps, 4-bit K/V cache) through the binary:
+/// a cut, the cache rolling past its 32-frame window; `--kv-quant off` runs
+/// the same rollout on the plain cache, a different video.
+#[test]
+fn nvfp4_release_variant_with_the_4bit_cache() {
+    let dir = std::env::temp_dir().join(format!("longlive-nvfp4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (q, plain) = (dir.join("kv4.y4m"), dir.join("plain.y4m"));
+    let args = |out: &std::path::Path, kv: &str| {
+        run(&[
+            "--variant",
+            "longlive2-nvfp4-s2",
+            "--prompt",
+            "3 | a fox in snow\n3 | a cabin at night",
+            "--kv-quant",
+            kv,
+            "--out",
+            out.to_str().unwrap(),
+        ])
+    };
+    let log = args(&q, "auto");
+    assert_eq!(frames(&q), 4 * (6 * 8 - 1) + 1, "{log}");
+    args(&plain, "off");
+    assert_ne!(std::fs::read(&q).unwrap(), std::fs::read(&plain).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
