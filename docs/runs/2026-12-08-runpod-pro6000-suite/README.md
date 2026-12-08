@@ -68,5 +68,8 @@ S4 VAE, S2 4o6, S2 TE, S2 bf16 K/V; `ll1-sheets.jpg`: TAEHV, VAE; frames
   streak).
 
 The Wan VAE is the slow part: ~125 s of the LongLive 2.0 run's 164 s, ~34 s
-of LongLive 1.0's 57.5 s, against TAEHV's few seconds. Its profile is in
-`cmd5.log`.
+of LongLive 1.0's 57.5 s, against TAEHV's few seconds. That pod ran out of
+account credit during the SGLang command and was terminated before the
+profile ran; the profile, the CUDA checks and the im2col + cuBLAS convs that
+took the LongLive 2.0 VAE run to 107 s are in
+`2026-12-08-runpod-pro6000-vae-gemm`.

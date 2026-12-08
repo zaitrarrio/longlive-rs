@@ -20,8 +20,8 @@ State and invariants only; the reasoning is in `docs/design.md`.
   switches with recache, Infinity-RoPE, 2.0 UniPC cuts with pinned shot
   sinks, I2V with CFG 3, anchor-memory prefills), the Wan 2.2 VAE
   encoder's ops and tiny model (18 cases) and the Wan VAE decoder's
-  (`dup_up3d`, three tiny decoders streamed block by block: 13 cases; the
-  CUDA kernels of both compile but have not run on a GPU yet), and the
+  (`dup_up3d`, three tiny decoders streamed block by block: 13 cases;
+  201 / 201 on CUDA, below), and the
   block-scaled formats' linears and tiny DiTs, and the 8-bit attention
   recipes' ops and tiny models (24 cases); 83 / 83 (before the VAE cases) on an RTX PRO
   6000 Server Edition (sm_120, 595.112.07) for CUDA at 3e-2 and WebGPU
@@ -196,7 +196,14 @@ State and invariants only; the reasoning is in `docs/design.md`.
   512; 1×1×1 convs read the input as the column block;
   `LONGLIVE_CUDA_CONV=mma` keeps `fw_conv3d_mma`); TAEHV and Real-ESRGAN
   keep the conv2d kernel. `check` has GEMM-path cases (frame planes not
-  multiples of 8); not yet run on a GPU, no speed measured. `long` with
+  multiples of 8). RTX PRO 6000 Server Edition
+  (`docs/runs/2026-12-08-runpod-pro6000-vae-gemm`): 201 / 201 CUDA checks,
+  plain and with `LONGLIVE_CUDA_CONV_CHUNK_MB=1`; LongLive 2.0 509 frames
+  at 1280×704 with the Wan VAE 167.2 → 107.1 s (first frames 8.9 → 5.4 s),
+  45.4 dB from the old kernel's clip, clean; LongLive 1.0's Wan 2.1 VAE
+  unchanged (56 s, the decode is small at 832×480). What is left of the
+  decode: im2col 30 %, 4591 zeroed allocations 13 %, the GEMMs 40 % at
+  285 TFLOP/s (synced profile). `long` with
   `LONGLIVE_PROFILE=1` prints a denoise and a decode table
   (`Backend::profile_phase`, CUDA only; one table elsewhere).
 - `--synthetic` on `long` runs any variant on the tiny model
@@ -231,8 +238,10 @@ State and invariants only; the reasoning is in `docs/design.md`.
   margin, `LONGLIVE_CUDA_MX_SPLIT{,_MIN}`), else bf16 emulation
   (`LONGLIVE_CUDA_NO_FP8=1` forces it). `check` holds each format's
   linears and a tiny DiT per format (FFN 96, so every linear tiles) to the
-  CPU. Passes on the CPU and lavapipe; the cuBLASLt paths compile but have
-  not run on a GPU.
+  CPU. Passes on the CPU, lavapipe and an RTX PRO 6000 Server Edition's
+  CUDA (`docs/runs/2026-12-08-runpod-pro6000-suite`): LongLive 2.0 509 frames at 1280×704 with TAEHV,
+  bf16 39.3 s, `mxfp8` 34.5 s (19.2 GB peak), `nvfp4` 31.5 s (16.9 GB),
+  all clean, 15.8–17.1 dB from bf16 (other samples of the same scene).
 - LongLive 2.0 NVFP4 release (`Efficient-Large-Model/LongLive-2.0-5B-NVFP4-
   S4` / `-S2`; docs/design.md "The LongLive 2.0 NVFP4 release"): variants
   `longlive2-nvfp4-s4` / `-s2` (`CausalConfig::longlive2_nvfp4(4 | 2)`, no
@@ -253,7 +262,10 @@ State and invariants only; the reasoning is in `docs/design.md`.
   scales, alphas, activations; a release-shaped `.pt` through the converter),
   `longlive-model/tests/kv4_release.rs` (one block bit-exact; a rollout with
   cuts / pins / roll at 1e-6, the plain cache 3e-2 off),
-  `nvfp4_stored.rs`. Not run on a GPU; TE's GEMM alpha rounding unchecked.
+  `nvfp4_stored.rs`. On the RTX PRO 6000 Server Edition (`docs/runs/2026-12-08-runpod-pro6000-suite`):
+  S4 4o6 34.8 s at 9.8 GB peak, S4 TE 33.1 s, 4-bit K/V off 33.2 s, S2
+  ~22 s (more saturated, smears on fast motion); all clean. TE's GEMM
+  alpha rounding is unchecked.
 - 8-bit self-attention (`--attn8 qk8 | pv8` on `long`, `plug`, `serve`;
   off by default; `longlive_core::attn8`, h3-rs's `--qk8` / `--pv8`
   without mask or GQA): INT8 Q·Kᵀ (one scale per 64-row tile of Q and of
@@ -276,8 +288,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   holds the ops (dense, strided and f16 caches) to the oracle with
   bf16-representable inputs and, for pv8, the oracle's E4M3-boundary slack,
   plus a d = 64 tiny DiT, rolling and MemRoPE rollouts per recipe. Passes on
-  the CPU and lavapipe; the CUDA kernels compile (sm_80 / 89 / 100 / 120)
-  but have not run on a GPU; no speed measured.
+  the CPU, lavapipe and the RTX PRO 6000 Server Edition's CUDA (`docs/runs/2026-12-08-runpod-pro6000-suite`:
+  LongLive 2.0 509 frames, bf16 39.3 s, `qk8` 35.4 s, `pv8` 32.5 s, clean);
+  the kernels compile for sm_80 / 89 / 100 / 120.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero
