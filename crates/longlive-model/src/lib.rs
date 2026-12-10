@@ -5,6 +5,7 @@
 
 pub mod causal;
 pub mod check;
+pub mod clock;
 pub mod dit;
 pub mod memory;
 pub mod memory_chain;

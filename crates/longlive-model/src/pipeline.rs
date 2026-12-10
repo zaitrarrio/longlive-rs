@@ -1,6 +1,6 @@
 //! Prompt embeddings → DMD or UniPC denoise → TAEHV decode → RGB frames.
 
-use crate::{dit::WanDit, taehv::TaeHv};
+use crate::{clock::StepClock, dit::WanDit, taehv::TaeHv};
 use longlive_core::{
     Result, backend::Backend, geometry::Geometry, rng::Rng, schedule::DmdSchedule,
 };
@@ -114,22 +114,28 @@ impl<B: Backend> Pipeline<B> {
         let x = be.upload(&rng.normal(n));
         let v = be.alloc(n);
         let noise = be.alloc(n);
+        // No sync per step (`clock::StepClock`).
+        let mut clock = StepClock::start(be);
+        let mut report = |done: Vec<(usize, f64)>, t: &mut Timings| {
+            for (index, secs) in done {
+                t.steps_s.push(secs);
+                on(Event::Step {
+                    index,
+                    total: mods.len(),
+                    secs,
+                });
+            }
+        };
         for (i, m) in mods.iter().enumerate() {
-            let t0 = Instant::now();
             self.dit.forward(be, &ws, &x, m, &prompt, &v);
             let (st, next) = self.schedule.coeffs(i);
             if next.is_some() {
                 be.write(&noise, &rng.normal(n));
             }
             be.dmd_step(&x, &v, next.map(|_| &noise), st, next.unwrap_or(0.0), n);
-            be.sync();
-            t.steps_s.push(t0.elapsed().as_secs_f64());
-            on(Event::Step {
-                index: i,
-                total: mods.len(),
-                secs: t0.elapsed().as_secs_f64(),
-            });
+            report(clock.step(be), t);
         }
+        report(clock.finish(), t);
         Ok(be.download(&x))
     }
 
@@ -219,9 +225,19 @@ impl<B: Backend> Pipeline<B> {
         } else {
             (be.alloc(1), be.alloc(1))
         };
+        let mut clock = StepClock::start(be);
+        let mut report = |done: Vec<(usize, f64)>, t: &mut Timings| {
+            for (index, secs) in done {
+                t.steps_s.push(secs);
+                on(Event::Step {
+                    index,
+                    total: mods.len(),
+                    secs,
+                });
+            }
+        };
         let mut i = 0;
         while !u.done() {
-            let t0 = Instant::now();
             self.dit.forward(be, &ws, &x, &mods[i], &prompt, &v);
             let flow = if let Some(np) = &neg {
                 self.dit.forward(be, &ws, &x, &mods[i], np, &vn);
@@ -231,15 +247,10 @@ impl<B: Backend> Pipeline<B> {
                 &v
             };
             u.step_n(be, flow, &x, n);
-            be.sync();
-            t.steps_s.push(t0.elapsed().as_secs_f64());
-            on(Event::Step {
-                index: i,
-                total: mods.len(),
-                secs: t0.elapsed().as_secs_f64(),
-            });
+            report(clock.step(be), t);
             i += 1;
         }
+        report(clock.finish(), t);
         Ok(be.download(&x))
     }
 
