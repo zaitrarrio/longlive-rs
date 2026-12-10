@@ -64,6 +64,10 @@ State and invariants only; the reasoning is in `docs/design.md`.
   sync). On an RTX PRO 6000 Server Edition: byte-identical with and
   without both switches (LongLive 1.0 and 2.0 clips), and no faster (20.3–
   20.5 / 12.9 fps either way); CUDA `check` 211 / 211 (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`).
+  `causal.rs` packs cache prefixes with `kv_store` (all heads in one
+  call; CUDA does it as one `cuMemcpy2DAsync`), never a copy per head:
+  byte-identical, LongLive 1.0 23.27 → 23.08 s, 2.0 39.59 → 39.42 s
+  (`docs/runs/2026-12-10-runpod-pro6000-round2`).
 - Variants (`longlive long --variant`, presets in `CausalConfig`):
   `self-forcing`, `history-forcing` (MemRoPE), `longlive` (1.0: Wan2.1-T2V-
   1.3B + rank-256 LoRA, 3-frame blocks, cache 12, sink 3, DMD 1000 / 750 /

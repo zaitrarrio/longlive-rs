@@ -1769,6 +1769,80 @@ impl Backend for Cuda {
         );
     }
 
+    /// One 2-D device copy for every head instead of one copy per head (the
+    /// trait default): the cache's stores and prefix packing were ~50k
+    /// copies per LongLive clip. Same bytes moved, so the cache is identical.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_store(
+        &self,
+        src: &CuBuf,
+        n: usize,
+        from: usize,
+        len: usize,
+        heads: usize,
+        d: usize,
+        dst: &CuBuf,
+        dst_row: usize,
+        stride: usize,
+        _half: bool,
+    ) {
+        if len == 0 || heads == 0 {
+            return;
+        }
+        assert!(
+            src.f32 == dst.f32
+                && from + len <= n
+                && dst_row + len <= stride
+                && ((heads - 1) * n + from + len) * d <= src.len
+                && ((heads - 1) * stride + dst_row + len) * d <= dst.len,
+            "kv_store: mixed bf16 / f32 buffers or out of range"
+        );
+        let e = if src.f32 { 4 } else { 2 };
+        let (spitch, dpitch) = (n * d * e, stride * d * e);
+        // cuMemcpy2D takes pitches below 2 GiB (CU_DEVICE_ATTRIBUTE_MAX_PITCH).
+        if heads == 1 || spitch.max(dpitch) >= 1 << 31 {
+            for h in 0..heads {
+                self.copy(
+                    src,
+                    (h * n + from) * d,
+                    dst,
+                    (h * stride + dst_row) * d,
+                    len * d,
+                );
+            }
+            return;
+        }
+        use cudarc::driver::sys;
+        let p = sys::CUDA_MEMCPY2D_st {
+            srcXInBytes: from * d * e,
+            srcY: 0,
+            srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+            srcHost: std::ptr::null(),
+            srcDevice: self.ptr(src),
+            srcArray: std::ptr::null_mut(),
+            srcPitch: spitch,
+            dstXInBytes: dst_row * d * e,
+            dstY: 0,
+            dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+            dstHost: std::ptr::null_mut(),
+            dstDevice: self.ptr(dst),
+            dstArray: std::ptr::null_mut(),
+            dstPitch: dpitch,
+            WidthInBytes: len * d * e,
+            Height: heads,
+        };
+        // SAFETY: every row of both rectangles is inside its allocation
+        // (asserted above); the copy is queued on the compute stream.
+        self.timed(
+            || "kv_store (2d copy)".into(),
+            || unsafe {
+                sys::cuMemcpy2DAsync_v2(&p, self.stream.cu_stream())
+                    .result()
+                    .expect("kv_store 2d copy");
+            },
+        );
+    }
+
     fn weight(&self, data: &[f32], rows: usize, cols: usize) -> CuWeight {
         assert_eq!(data.len(), rows * cols);
         CuWeight {
