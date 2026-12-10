@@ -61,7 +61,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   so the causal rollout's per-step noise writes no longer stall the host,
   and `pipeline.rs`'s DMD / UniPC loops record an event per step
   (`Backend::mark`, `clock::StepClock`; `LONGLIVE_STEP_SYNC=1` restores the
-  sync). Byte-identical by construction; not yet measured on a GPU.
+  sync). On an RTX PRO 6000 Server Edition: byte-identical with and
+  without both switches (LongLive 1.0 and 2.0 clips), and no faster (20.3–
+  20.5 / 12.9 fps either way); CUDA `check` 211 / 211 (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`).
 - Variants (`longlive long --variant`, presets in `CausalConfig`):
   `self-forcing`, `history-forcing` (MemRoPE), `longlive` (1.0: Wan2.1-T2V-
   1.3B + rank-256 LoRA, 3-frame blocks, cache 12, sink 3, DMD 1000 / 750 /
