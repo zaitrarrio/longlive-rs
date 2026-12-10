@@ -54,6 +54,14 @@ State and invariants only; the reasoning is in `docs/design.md`.
   Forcing 832×480 at 19.7 fps (957 frames in 48.6 s); LongLive 2.0 I2V 12.9 fps. WebGPU on the same card:
   LongLive 2.0 ~12× slower than CUDA. The kernel numbers in
   `docs/design.md` are fastwan-rs's, not LongLive's.
+- No host wait in the step loop (fastvideo-rs's lazy step events and
+  device-residency rule): CUDA `upload` / `upload_table` / `write` go
+  through a pinned ring (`UploadRing`, 128 MB, sources ≤ 32 MB;
+  `LONGLIVE_CUDA_NO_PIN=1` restores the pageable copy + stream sync each),
+  so the causal rollout's per-step noise writes no longer stall the host,
+  and `pipeline.rs`'s DMD / UniPC loops record an event per step
+  (`Backend::mark`, `clock::StepClock`; `LONGLIVE_STEP_SYNC=1` restores the
+  sync). Byte-identical by construction; not yet measured on a GPU.
 - Variants (`longlive long --variant`, presets in `CausalConfig`):
   `self-forcing`, `history-forcing` (MemRoPE), `longlive` (1.0: Wan2.1-T2V-
   1.3B + rank-256 LoRA, 3-frame blocks, cache 12, sink 3, DMD 1000 / 750 /
