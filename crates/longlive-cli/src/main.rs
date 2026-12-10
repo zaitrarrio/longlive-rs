@@ -334,12 +334,12 @@ macro_rules! with_backend {
                 $body
             }
             BackendKind::Cuda => {
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "cuda-13"))]
                 {
                     let $be = longlive_cuda::Cuda::new(0).map_err(|e| anyhow::anyhow!("{e}"))?;
                     $body
                 }
-                #[cfg(not(feature = "cuda"))]
+                #[cfg(not(any(feature = "cuda", feature = "cuda-13")))]
                 {
                     bail!("built without CUDA: cargo build --release --features cuda")
                 }
@@ -357,7 +357,7 @@ fn allow_software() -> bool {
 static ALLOW_SW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// UMT5-XXL's projections in bf16 (24 layers × 193 M) plus staging.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "cuda-13"))]
 const UMT5_GPU_BYTES: usize = 9_800_000_000;
 
 /// How `serve` opens UMT5 on the GPU, if it does.
@@ -365,7 +365,7 @@ fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextO
     use serve::TextDevice;
     // `auto` never stops the engine: an error or a panic in the upload
     // (out of memory) leaves the prompts on the CPU.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "cuda-13"))]
     fn guarded(
         be_open: impl FnOnce() -> Result<longlive_text::PromptEncoder>,
         forced: bool,
@@ -392,7 +392,7 @@ fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextO
             }
             None
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "cuda-13"))]
         (BackendKind::Cuda, dev) => {
             let auto = dev == TextDevice::Auto;
             Some(Box::new(move |tok, te| {
@@ -425,7 +425,7 @@ fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextO
                 )
             }))
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "cuda-13")))]
         (BackendKind::Cuda, _) => None,
         // GPU prompt encoding is CUDA's: WebGPU keeps UMT5 on the CPU.
         (BackendKind::Wgpu, dev) => {
@@ -441,7 +441,7 @@ fn resolve(kind: BackendKind) -> BackendKind {
     if kind != BackendKind::Auto {
         return kind;
     }
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "cuda-13"))]
     if longlive_cuda::Cuda::new(0).is_ok() {
         return BackendKind::Cuda;
     }

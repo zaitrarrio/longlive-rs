@@ -9,7 +9,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 longlive-core = { version = "0.1.0", path = "../longlive-core" }
 longlive-cpu = { version = "0.1.0", path = "../longlive-cpu" }
-longlive-cuda = { version = "0.1.0", path = "../longlive-cuda", optional = true }
+longlive-cuda = { version = "0.1.0", path = "../longlive-cuda", optional = true, default-features = false }
 longlive-model = { version = "0.1.0", path = "../longlive-model" }
 longlive-text = { version = "0.1.0", path = "../longlive-text" }
 longlive-wgpu = { version = "0.1.0", path = "../longlive-wgpu" }
@@ -22,7 +22,11 @@ ureq = "2"
 
 [features]
 default = []
-cuda = ["dep:longlive-cuda"]
+# `cuda` binds cudarc to CUDA 12.8 (the nvidia/cuda:12.8 runtime images),
+# `cuda-13` to CUDA 13 (fastvideo-rs's serve image, fastvideo-studio); the
+# libraries are loaded at run time either way.
+cuda = ["dep:longlive-cuda", "longlive-cuda/cuda-12"]
+cuda-13 = ["dep:longlive-cuda", "longlive-cuda/cuda-13"]
 
 [[bin]]
 name = "longlive"
