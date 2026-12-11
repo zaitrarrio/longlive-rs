@@ -190,6 +190,13 @@ State and invariants only; the reasoning is in `docs/design.md`.
   adapters apache-2.0; those trees' files carry a wrong `Apache-2.0`
   metadata string from the old converter, which now writes `--license`
   or a pointer to the model card.
+- `longlive weights [status|fetch|verify|list]` is weights-rs's `trees`
+  command over `crates/longlive-cli/src/weights.tsv` (tree → Hub repo at
+  the revision R2 was published from, R2 revision folder, globs; variant →
+  trees; `weights_table::covers_every_variant` keeps it in step with
+  `long::Variant`). Trees land at `DIR/<tree>/` with a `.weights.tsv`
+  record; R2 (the converted `longlive-rs` tree) only through a presigned
+  plan. A new variant or tree means a table line.
 - Wan VAE decoder (`wan_vae_decoder.rs`; `--decoder vae --vae DIR` on
   `long`, `plug`, `serve`, TAEHV stays the default; `decoder.rs` in the
   CLI): diffusers 0.43.0's `AutoencoderKLWan` decoder in both layouts,

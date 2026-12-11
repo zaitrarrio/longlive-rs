@@ -184,6 +184,25 @@ https://longlive-rs.pages.dev/studio/ use the engine instead.
 `generate`, `encode`, `quantize`, `bench` and the WebGPU / browser engine
 are fastwan-rs's FastWan 2.1 path, unchanged; see fastwan-rs's README.
 
+## Weights
+
+`longlive weights` is weights-rs's `trees` command over
+`crates/longlive-cli/src/weights.tsv` (trees at the Hub revisions R2 was
+published from; one line per variant):
+
+```
+longlive weights list                         # trees and variants
+longlive weights -v longlive2 --dir /w        # what is on disk, what is missing (offline)
+longlive weights fetch -v longlive2 --dir /w --plan plan.json
+longlive weights verify --dir /w
+```
+
+Trees land at `DIR/<tree>/` with a `.weights.tsv` record. The converted
+checkpoints (`longlive-rs`) are in R2 only: R2 comes through a presigned
+plan (keys → URLs, h3-rs's `scripts/weights/plan.py`), never keys on a box;
+Hub trees need no plan (`HF_TOKEN` for gated repos). `--dry-run` lists
+the files and the space needed.
+
 ## WebGPU test page
 
 `web/longlive-webgpu-bench.html` runs the backend's WGSL kernels in the
