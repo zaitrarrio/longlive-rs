@@ -1,42 +1,30 @@
 """Write and upload the rental's bootstrap script; print the onstart line.
 
-    LONGLIVE_RUN=vast-20261103-1445 python3 make_boot.py BIN_KEY
+    LONGLIVE_RUN=vast-20261103-1445 LONGLIVE_WEIGHTS="-v longlive2" python3 make_boot.py BIN_KEY
 
-The bootstrap installs curl / Vulkan / X11-GL libs / ffmpeg, pulls the
-FastWan 2.1 1.3B tree and taew2_1 from the `fv-weights` bucket with presigned
-URLs (R2 egress is free; Vast bills the download per GB; with weights-rs's static
-`weights` CLI (its GitHub release, or a build uploaded to `<run>/bin/weights`) it
-is one ranged, parallel, resumable transfer, falling back to one curl per file),
-fetches the longlive binary from `<run>/BIN_KEY`, then runs `<run>/cmd/N.sh` for N = 1..40 as they
-appear, uploading `<run>/out/N.log` after each. The X11/GL libraries matter:
-without them NVIDIA's Vulkan ICD (libGLX_nvidia) fails to load and wgpu
-silently falls back to llvmpipe.
+The bootstrap installs curl / Vulkan / X11-GL libs / ffmpeg, fetches the
+longlive binary from `<run>/BIN_KEY`, then the weights with the binary's own
+`longlive weights fetch LONGLIVE_WEIGHTS --dir /w` (default `-v longlive`;
+any `-v VARIANT` / `--tree TREE[:GLOB,…]` of `crates/longlive-cli/src/
+weights.tsv`): trees land at /w/<tree>, the table's R2 trees through a
+presigned plan (scripts/weights/plan.py; R2 egress is free, Vast bills the
+download per GB; ranged, parallel, resumable, SHA-256 checked where the tree lists sums), the rest from
+the Hub; a failed fetch runs once more and resumes. Then it runs
+`<run>/cmd/N.sh` for N = 1..40 as they appear, uploading `<run>/out/N.log`
+after each. The X11/GL libraries matter: without them NVIDIA's Vulkan ICD
+(libGLX_nvidia) fails to load and wgpu silently falls back to llvmpipe.
 """
-import os, shlex, sys
+import importlib.util, json, os, shlex, sys
 exec(open(os.path.join(os.path.dirname(__file__), "r2.py")).read())
 run = os.environ["LONGLIVE_RUN"]; B = os.environ.get("LONGLIVE_BUCKET", "longlive-runs"); EXP = 6 * 3600
-SRC = "weights/fastwan21-1.3b/25e7ed7f41fd8ce2fdd108688c65e8caf0ce3aef/"
-TAE = "weights/auxiliary/tae/eu-20261011/taew2_1.safetensors"
 get = lambda b, k: s3.generate_presigned_url("get_object", Params={"Bucket": b, "Key": k}, ExpiresIn=EXP)
 put = lambda k: s3.generate_presigned_url("put_object", Params={"Bucket": B, "Key": k}, ExpiresIn=EXP)
-files = []
-for page in s3.get_paginator("list_objects_v2").paginate(Bucket="fv-weights", Prefix=SRC):
-    for o in page.get("Contents", []):
-        rel = o["Key"][len(SRC):]
-        if rel.split("/")[0] in ("transformer", "text_encoder", "tokenizer"):
-            files.append((get("fv-weights", o["Key"]), o["Size"], "/w/fastwan/" + rel))
-tae = s3.head_object(Bucket="fv-weights", Key=TAE)["ContentLength"]
-files.append((get("fv-weights", TAE), tae, "/w/fastwan/taew2_1.safetensors"))
-# The CLI: a build uploaded to <run>/LONGLIVE_WEIGHTS_BIN wins, else weights-rs's
-# static release binary (LONGLIVE_WEIGHTS_URL; "" falls back to curl per file).
-WBIN = os.environ.get("LONGLIVE_WEIGHTS_BIN", "bin/weights")
-WURL = os.environ.get("LONGLIVE_WEIGHTS_URL", "https://github.com/zaitrarrio/weights-rs/releases/download/v0.1.0/weights-x86_64-linux")
-try:
-    s3.head_object(Bucket=B, Key=f"{run}/{WBIN}")
-    wbin_url, wbin_from = get(B, f"{run}/{WBIN}"), f"{run}/{WBIN}"
-except Exception:
-    wbin_url, wbin_from = (WURL or None), WURL
-print("weights CLI: " + (wbin_from if wbin_url else "none (curl per file)"), file=sys.stderr)
+wargs = os.environ.get("LONGLIVE_WEIGHTS", "-v longlive").split()
+spec = importlib.util.spec_from_file_location("wplan", os.path.join(os.path.dirname(__file__), "..", "weights", "plan.py"))
+wplan = importlib.util.module_from_spec(spec); spec.loader.exec_module(wplan)
+plan = wplan.table_plan(s3, os.environ.get("LONGLIVE_WEIGHTS_TABLE", wplan.TABLE), wargs, hours=8) if wargs else {}
+a = " ".join(shlex.quote(x) for x in wargs)
+wf = f"/w/longlive-bin weights fetch {a} --dir /w --plan /root/plan.json -j 32 --progress 30"
 N = 40
 L = ["#!/bin/bash", "set -u", "LOG=/root/boot.log", "exec >>$LOG 2>&1",
      f"LOGPUT={shlex.quote(put(run + '/boot.log'))}",
@@ -46,17 +34,14 @@ L = ["#!/bin/bash", "set -u", "LOG=/root/boot.log", "exec >>$LOG 2>&1",
      "export DEBIAN_FRONTEND=noninteractive",
      "apt-get update -qq && apt-get install -y -qq curl ca-certificates libvulkan1 vulkan-tools ffmpeg "
      "libx11-6 libxext6 libegl1 libgl1 libglvnd0 >/dev/null && echo 'apt ok'",
-     "mkdir -p /w/fastwan/transformer /w/fastwan/text_encoder /w/fastwan/tokenizer",
-     "T0=$(date +%s)", "cat > /root/files.txt <<'EOF2'"]
-L += [f"{u} {z} {p}" for u, z, p in files]
-L += ["EOF2",
-      # Any failure of the CLI falls back to curl per file, skipping files already at their size.
-      (f"{{ curl -sfL -o /w/weights {shlex.quote(wbin_url)} && chmod +x /w/weights && "
-       "{ /w/weights plan /root/files.txt -j 32 --progress 30 || { echo 'FAILED weights plan: curl per file'; false; }; }; } || " if wbin_url else "")
-      + "xargs -P 8 -n 3 sh -c '[ \"$(stat -c %s \"$2\" 2>/dev/null)\" = \"$1\" ] || "
-        "{ mkdir -p \"$(dirname \"$2\")\" && curl -sf --retry 5 -o \"$2\" \"$0\"; } || echo \"FAILED $2\"' < /root/files.txt",
-      'echo "weights $(du -sh /w/fastwan | cut -f1) in $(( $(date +%s) - T0 ))s"',
-      f"curl -sf -o /w/longlive-bin {shlex.quote(get(B, run + '/' + sys.argv[1]))} && chmod +x /w/longlive-bin",
+     "mkdir -p /w",
+     f"curl -sf -o /w/longlive-bin {shlex.quote(get(B, run + '/' + sys.argv[1]))} && chmod +x /w/longlive-bin && echo 'binary ok'"]
+if wargs:
+    L += ["(umask 077; cat > /root/plan.json) <<'EOF2'", json.dumps(plan), "EOF2", "T0=$(date +%s)",
+          # A second run fetches only what the first left (ranges are recorded).
+          f"{wf} || {{ echo 'weights fetch failed: once more'; {wf}; }} || echo 'FAILED weights fetch'",
+          f'/w/longlive-bin weights {a} --dir /w; echo "weights fetch in $(( $(date +%s) - T0 ))s"']
+L += [
       'up $LOG "$LOGPUT"', "echo READY",
       "CMD=(" + " ".join(shlex.quote(get(B, f"{run}/cmd/{i}.sh")) for i in range(1, N + 1)) + ")",
       "OUT=(" + " ".join(shlex.quote(put(f"{run}/out/{i}.log")) for i in range(1, N + 1)) + ")",

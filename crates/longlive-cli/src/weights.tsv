@@ -19,10 +19,12 @@ tree longlive-1.3b  Efficient-Large-Model/LongLive-1.3B  cda9138d93872ef109d9a74
 note longlive-1.3b  the release (CC BY-NC-SA 4.0): scripts/convert_longlive.py → the longlive-rs files.
 tree longlive2-5b  Efficient-Large-Model/LongLive-2.0-5B  8521079b863720a57c1a8d9b19c8d9e6ccb04c0f  8521079b863720a57c1a8d9b19c8d9e6ccb04c0f  model_bf16.pt
 note longlive2-5b  the release (NVIDIA Open Model License): scripts/convert_longlive.py → longlive2-5b.safetensors.
+tree longlive-rs-nvfp4  -  -  6920b8d-20261211  *.safetensors sha256.txt
+note longlive-rs-nvfp4  the NVFP4 releases through scripts/convert_longlive.py (R2 only): longlive2-5b-nvfp4-{s4,s2}-4o6.safetensors (the stored codes, --weights native) and -te.safetensors (merged bf16, --weights nvfp4-te; --tree longlive-rs-nvfp4 for those).
 tree longlive2-5b-nvfp4-s4  Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S4  427ffb75f0a3ae82714cd4b3aaa7463839da38a7  427ffb75f0a3  model_4o6.pt model_te.pt sha256.txt
-note longlive2-5b-nvfp4-s4  convert model_4o6.pt (scripts/convert_longlive.py) for --variant longlive2-nvfp4-s4.
+note longlive2-5b-nvfp4-s4  the release (torch pickles); longlive-rs-nvfp4 holds their conversion, which the variant takes.
 tree longlive2-5b-nvfp4-s2  Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S2  9ab6c9c70db97e1994d87bca3b8c4ed31e5b62e2  9ab6c9c70db9  model_4o6.pt model_te.pt sha256.txt
-note longlive2-5b-nvfp4-s2  convert model_4o6.pt (scripts/convert_longlive.py) for --variant longlive2-nvfp4-s2.
+note longlive2-5b-nvfp4-s2  the release (torch pickles); longlive-rs-nvfp4 holds their conversion, which the variant takes.
 tree self-forcing  -  -  f16  self-forcing-1.3b-f16.safetensors
 note self-forcing  R2 self-forcing-dmd/f16 (also public as fastwan-rs's v1/self-forcing-1.3b-f16.safetensors).
 tree longlive-plug/wan22-ti2v-5b-few-step  Efficient-Large-Model/LongLive-Plug-Wan2.2-TI2V-5B-few-step  38a6ec4e8f5b644749d3072bfe1ac383d00951c0  38a6ec4e8f5b644749d3072bfe1ac383d00951c0  adapter_model.safetensors adapter_config.json
@@ -34,8 +36,8 @@ variant longlive           longlive-rs:longlive-1.3b.safetensors,longlive-1.3b-l
 variant longlive-infinity  longlive-rs:longlive-1.3b.safetensors,longlive-1.3b-lora.safetensors,taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer
 variant longlive-tri       longlive-rs:longlive-1.3b.safetensors,longlive-1.3b-lora.safetensors,taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer
 variant longlive2          longlive-rs:longlive2-5b.safetensors,taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
-variant longlive2-nvfp4-s4 longlive2-5b-nvfp4-s4 longlive-rs:taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
-variant longlive2-nvfp4-s2 longlive2-5b-nvfp4-s2 longlive-rs:taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
+variant longlive2-nvfp4-s4 longlive-rs-nvfp4:longlive2-5b-nvfp4-s4-4o6.safetensors,sha256.txt longlive-rs:taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
+variant longlive2-nvfp4-s2 longlive-rs-nvfp4:longlive2-5b-nvfp4-s2-4o6.safetensors,sha256.txt longlive-rs:taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
 variant self-forcing       self-forcing longlive-rs:taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer
 variant plug-5b            wan22-ti2v-5b longlive-plug/wan22-ti2v-5b-few-step longlive-plug/wan22-ti2v-5b-cfg longlive-rs:taew2_2.safetensors,sha256.txt
 variant plug-14b           wan21-t2v-14b longlive-plug/wan21-t2v-14b-few-step longlive-plug/wan21-t2v-14b-cfg longlive-rs:taew2_1.safetensors,sha256.txt

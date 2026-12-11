@@ -181,11 +181,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
   volume's `wan22-ti2v-5b/`. GPU rounds run on RunPod pods through h3-rs's
   `scripts/runpod/` (no copy here): with the volume the trees are under
   `/w/<tree>`; without it (`pod.py GPU - - …`, any data centre) the boot
-  fetches `H3_R2="longlive-rs wan22-ti2v-5b …"` from `fv-weights/weights/`
-  (newest revision folder unless `TREE@REV`) onto `/w/<TREE>` with
-  weights-rs's `weights plan` before READY. `scripts/vast/make_boot.py`
-  pulls its set with `weights plan -j 32` too (`LONGLIVE_WEIGHTS_URL`,
-  curl per file when the CLI fails). Licences differ: LongLive-1.3B cc-by-nc-sa-4.0
+  runs this binary's `longlive weights fetch` with `H3_WEIGHTS="-v
+  longlive2 …"` and `H3_WEIGHTS_TABLE=<this repo>/crates/longlive-cli/src/
+  weights.tsv` onto `/w/<tree>` before READY (R2 through a plan of the
+  table's pins). `scripts/vast/make_boot.py` does the same with
+  `LONGLIVE_WEIGHTS` (default `-v longlive`; `scripts/weights/plan.py`
+  presigns the plan). Licences differ: LongLive-1.3B cc-by-nc-sa-4.0
   (non-commercial), LongLive-2.0-5B the NVIDIA Open Model License, Plug
   adapters apache-2.0; those trees' files carry a wrong `Apache-2.0`
   metadata string from the old converter, which now writes `--license`
@@ -275,6 +276,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   / `_scale` / `_amax` / `_shape`, loaded as `Stored::Nvfp4`, bytes never
   re-quantized; `model_te.pt` is merged bf16, quantized at load with
   `nvfp4-te`. On those variants `--weights native` means the release's own.
+  Converted once into R2 `longlive-rs-nvfp4/6920b8d-20261211/`
+  (`longlive2-5b-nvfp4-{s4,s2}-{4o6,te}.safetensors`, `sha256.txt`; the
+  sources' SHA-256 checked), the tree the variants fetch.
   Recipes `Fp4Recipe::{Te, FourOverSix}` (`--weights nvfp4-te | nvfp4-4o6
   [-a16]`): one tensor scale per release module (fused QKV / KV keep one
   alpha per part, `Nvfp4::row_alpha`; cuBLASLt one GEMM per part), FourOverSix's

@@ -10,7 +10,7 @@ rental is driven through Cloudflare R2 instead of SSH:
    `NVIDIA_DRIVER_CAPABILITIES=all`, disk 100 GB). Arm a destroy timer
    immediately: instances bill until destroyed.
 3. Queue work with `rr.py cmd N file.sh`; read it back with `rr.py out N`.
-   Commands run one at a time, in order, with `/w/fastwan` holding the weights.
+   Commands run one at a time, in order, with the trees under `/w/<tree>/`.
 4. Destroy (`DELETE /instances/<id>/`) and check the credit.
 
 Watchdog: `sleep N && <destroy>`, never `sleep N; <destroy>`. With `;`,
@@ -30,13 +30,15 @@ UMT5 shards are 22 GB and the CPU encoder wants them in page cache),
 `inet_down_cost <= 0.01 $/GB`, `reliability2 >= 0.98`, `verified`. The
 27 GB weight pull took 101 s with curl per file.
 
-The boot pulls the weights with weights-rs's static `weights` CLI (`weights
-plan /root/files.txt -j 32 --progress 30` on `URL SIZE DEST` lines: ranged,
-parallel, resumable): a build uploaded to `<run>/bin/weights`
-(`LONGLIVE_WEIGHTS_BIN`) wins, else `LONGLIVE_WEIGHTS_URL` (default: the
-v0.1.0 release asset `weights-x86_64-linux`; `""` means curl only). If the
-CLI cannot be fetched or fails, curl per file takes over and skips files
-already at their size. The boot log prints the size and seconds.
+The boot pulls the weights with the uploaded binary's own `longlive weights
+fetch LONGLIVE_WEIGHTS --dir /w --plan /root/plan.json -j 32` (default
+`-v longlive`; any `-v VARIANT` / `--tree TREE[:GLOB,…]` of
+`crates/longlive-cli/src/weights.tsv`, `longlive weights list`): ranged, parallel,
+resumable, SHA-256 checked where a tree lists sums. `make_boot.py` presigns
+(8 h) the R2 trees the table pins for those names (`scripts/weights/plan.py`)
+into the boot script; trees with no R2 copy come from the Hub. A failed
+fetch runs once more and resumes; `longlive weights ARGS` then prints the state
+and the boot log the seconds. Trees land at `/w/<tree>/`.
 
 RunPod rounds use h3-rs's `scripts/runpod/` (with or without the EU
 volume; without it, its `H3_R2` trees come from R2 the same way).
