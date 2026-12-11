@@ -19,6 +19,7 @@ serde_json = "1.0.154"
 tiny_http = "0.12.0"
 base64 = "0.22"
 ureq = "2"
+weights = { git = "https://github.com/zaitrarrio/weights-rs", rev = "349e2214c014f6f39da2c64211325fb4fdc503e6" }
 
 [features]
 default = []

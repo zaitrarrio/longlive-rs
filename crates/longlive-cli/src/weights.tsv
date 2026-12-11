@@ -1,0 +1,44 @@
+# longlive's weight trees for `longlive weights` (weights-rs `trees`; format in
+# its README). tree NAME HUB HUB_REV R2_REV GLOBS…: DIR/NAME/ holds the files;
+# the Hub at HUB_REV, or R2's fv-weights/weights/NAME/R2_REV/ through a
+# presigned plan. Revisions are the ones the R2 trees were published from
+# (fastvideo-rs scripts/gpu/weights-revisions.tsv).
+#
+# The converted checkpoints (scripts/convert_longlive.py: Diffusers names,
+# safetensors) are R2 only, in `longlive-rs`; without a plan, fetch the
+# release's tree from the Hub (--tree longlive-1.3b, …) and convert it.
+
+tree longlive-rs  -  -  564d3ef-20261206  *.safetensors plug/*.safetensors sha256.txt
+note longlive-rs  converted LongLive 1.0 (+ its LoRA), LongLive 2.0, TAEHV taew2_1 / taew2_2 and the 5B Plug adapters (R2 only).
+tree wan21-t2v-1.3b  Wan-AI/Wan2.1-T2V-1.3B-Diffusers  0fad780a534b6463e45facd96134c9f345acfa5b  0fad780a534b6463e45facd96134c9f345acfa5b  model_index.json tokenizer/* text_encoder/* vae/*
+note wan21-t2v-1.3b  UMT5 (--text-encoder DIR/wan21-t2v-1.3b/text_encoder) and the Wan 2.1 VAE (--decoder vae) for the LongLive 1.0 variants.
+tree wan22-ti2v-5b  Wan-AI/Wan2.2-TI2V-5B-Diffusers  b8fff7315c768468a5333511427288870b2e9635  b8fff7315c768468a5333511427288870b2e9635  model_index.json scheduler/* tokenizer/* text_encoder/* transformer/* vae/*
+note wan22-ti2v-5b  UMT5, the Wan 2.2 VAE (I2V, memory pictures, --decoder vae) and, for Plug, the dense 5B DiT.
+tree wan21-t2v-14b  Wan-AI/Wan2.1-T2V-14B-Diffusers  38ec498cb3208fb688890f8cc7e94ede2cbd7f68  38ec498cb3208fb688890f8cc7e94ede2cbd7f68  scheduler/* tokenizer/* text_encoder/* transformer/* vae/*
+tree longlive-1.3b  Efficient-Large-Model/LongLive-1.3B  cda9138d93872ef109d9a74c270184eb3a5acc6e  cda9138d93872ef109d9a74c270184eb3a5acc6e  models/longlive_base.pt models/lora.pt
+note longlive-1.3b  the release (CC BY-NC-SA 4.0): scripts/convert_longlive.py → the longlive-rs files.
+tree longlive2-5b  Efficient-Large-Model/LongLive-2.0-5B  8521079b863720a57c1a8d9b19c8d9e6ccb04c0f  8521079b863720a57c1a8d9b19c8d9e6ccb04c0f  model_bf16.pt
+note longlive2-5b  the release (NVIDIA Open Model License): scripts/convert_longlive.py → longlive2-5b.safetensors.
+tree longlive2-5b-nvfp4-s4  Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S4  427ffb75f0a3ae82714cd4b3aaa7463839da38a7  427ffb75f0a3  model_4o6.pt model_te.pt sha256.txt
+note longlive2-5b-nvfp4-s4  convert model_4o6.pt (scripts/convert_longlive.py) for --variant longlive2-nvfp4-s4.
+tree longlive2-5b-nvfp4-s2  Efficient-Large-Model/LongLive-2.0-5B-NVFP4-S2  9ab6c9c70db97e1994d87bca3b8c4ed31e5b62e2  9ab6c9c70db9  model_4o6.pt model_te.pt sha256.txt
+note longlive2-5b-nvfp4-s2  convert model_4o6.pt (scripts/convert_longlive.py) for --variant longlive2-nvfp4-s2.
+tree self-forcing  -  -  f16  self-forcing-1.3b-f16.safetensors
+note self-forcing  R2 self-forcing-dmd/f16 (also public as fastwan-rs's v1/self-forcing-1.3b-f16.safetensors).
+tree longlive-plug/wan22-ti2v-5b-few-step  Efficient-Large-Model/LongLive-Plug-Wan2.2-TI2V-5B-few-step  38a6ec4e8f5b644749d3072bfe1ac383d00951c0  38a6ec4e8f5b644749d3072bfe1ac383d00951c0  adapter_model.safetensors adapter_config.json
+tree longlive-plug/wan22-ti2v-5b-cfg  Efficient-Large-Model/LongLive-Plug-Wan2.2-TI2V-5B-cfg  fa1f9280778aa27c8038fe06e29fb5f2ed6be451  fa1f9280778aa27c8038fe06e29fb5f2ed6be451  adapter_model.safetensors adapter_config.json SHA256SUMS
+tree longlive-plug/wan21-t2v-14b-few-step  Efficient-Large-Model/LongLive-Plug-Wan2.1-T2V-14B-few-step  f125af0533b94e2cee0163a7a42bb736d59a1d37  f125af0533b94e2cee0163a7a42bb736d59a1d37  generator_lora_lightx2v.safetensors inference_config.json
+tree longlive-plug/wan21-t2v-14b-cfg  Efficient-Large-Model/LongLive-Plug-Wan2.1-T2V-14B-cfg  32b8aa3d1db3d178a9c82f3731cc917a34fb7693  32b8aa3d1db3d178a9c82f3731cc917a34fb7693  adapter_model.safetensors adapter_config.json SHA256SUMS
+
+variant longlive           longlive-rs:longlive-1.3b.safetensors,longlive-1.3b-lora.safetensors,taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer
+variant longlive-infinity  longlive-rs:longlive-1.3b.safetensors,longlive-1.3b-lora.safetensors,taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer
+variant longlive-tri       longlive-rs:longlive-1.3b.safetensors,longlive-1.3b-lora.safetensors,taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer
+variant longlive2          longlive-rs:longlive2-5b.safetensors,taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
+variant longlive2-nvfp4-s4 longlive2-5b-nvfp4-s4 longlive-rs:taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
+variant longlive2-nvfp4-s2 longlive2-5b-nvfp4-s2 longlive-rs:taew2_2.safetensors,sha256.txt wan22-ti2v-5b:text_encoder,tokenizer,vae
+variant self-forcing       self-forcing longlive-rs:taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer
+variant plug-5b            wan22-ti2v-5b longlive-plug/wan22-ti2v-5b-few-step longlive-plug/wan22-ti2v-5b-cfg longlive-rs:taew2_2.safetensors,sha256.txt
+variant plug-14b           wan21-t2v-14b longlive-plug/wan21-t2v-14b-few-step longlive-plug/wan21-t2v-14b-cfg longlive-rs:taew2_1.safetensors,sha256.txt
+tree history-forcing-1.3b  xzxxntxdy/History-Forcing  8604aafe4fada0311c7f5a993e7e620473c8e7ac  -  dmd/model.pt
+note history-forcing-1.3b  no stated licence: evaluation only, never hosted (Hub only); convert with scripts/convert_self_forcing.py.
+variant history-forcing    history-forcing-1.3b longlive-rs:taew2_1.safetensors,sha256.txt wan21-t2v-1.3b:text_encoder,tokenizer

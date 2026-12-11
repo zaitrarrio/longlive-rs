@@ -106,6 +106,15 @@ impl Shape {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// The weights each variant needs: what is on disk (`status`), `fetch`
+    /// from the Hub or R2 (a presigned plan), `verify`, `list`. Trees land at
+    /// DIR/<tree>/ (`--dir`, else $WEIGHTS_DIR, else ./weights); `longlive
+    /// weights --help` for the flags.
+    #[command(disable_help_flag = true)]
+    Weights {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Memory plan for a device, before allocating anything.
     Plan {
         #[command(flatten)]
@@ -450,10 +459,15 @@ fn resolve(kind: BackendKind) -> BackendKind {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Weights { args } = &cli.cmd {
+        let table = weights::trees::Table::parse(include_str!("weights.tsv"))?;
+        std::process::exit(weights::trees::run("longlive", args, &table)?);
+    }
     if matches!(cli.cmd, Cmd::Check { .. } | Cmd::Plan { .. }) {
         ALLOW_SW.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match cli.cmd {
+        Cmd::Weights { .. } => unreachable!("handled above"),
         Cmd::Plan {
             shape,
             vram_gib,
@@ -995,4 +1009,22 @@ fn write_y4m(path: &Path, v: &Video, fps: u32) -> Result<()> {
         f.write_all(&planes)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod weights_table {
+    use clap::ValueEnum;
+
+    /// Every `long --variant` has a weights entry (plus the Plug recipes).
+    #[test]
+    fn covers_every_variant() {
+        let t = weights::trees::Table::parse(include_str!("weights.tsv")).unwrap();
+        for v in crate::long::Variant::value_variants() {
+            let name = v.to_possible_value().unwrap().get_name().to_string();
+            assert!(
+                t.variants.iter().any(|(n, _)| *n == name),
+                "{name} has no weights entry"
+            );
+        }
+    }
 }
