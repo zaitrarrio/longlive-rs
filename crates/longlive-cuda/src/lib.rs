@@ -279,6 +279,46 @@ pub fn compile_kernels(arch: &'static str) -> Result<cudarc::nvrtc::Ptx, CudaErr
     .map_err(err)
 }
 
+/// Compile the kernels to a CUBIN for the real architecture `sm` (e.g.
+/// `sm_120`). The driver loads SASS as is; PTX from a newer NVRTC than the
+/// driver (a CUDA 13.4 NVRTC on a CUDA 13.2 driver, R595) is refused with
+/// `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, a CUBIN is not (CUDA's minor-version
+/// compatibility covers SASS, not the PTX JIT). Needs only libnvrtc.
+pub fn compile_kernels_cubin(sm: &str) -> Result<cudarc::nvrtc::Ptx, CudaError> {
+    use cudarc::nvrtc::{result, sys};
+    let src = std::ffi::CString::new(KERNELS).map_err(err)?;
+    let prog = result::create_program(&src, None).map_err(err)?;
+    let opts = [
+        format!("--gpu-architecture={sm}"),
+        "--std=c++17".to_string(),
+    ];
+    // SAFETY: `prog` comes from `create_program` and is destroyed once below.
+    let out = unsafe {
+        let r = result::compile_program(prog, &opts).map_err(|e| {
+            let log = result::get_program_log(prog)
+                .map(|l| {
+                    std::ffi::CStr::from_ptr(l.as_ptr())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            CudaError(format!("nvrtc {sm}: {e:?}: {log}"))
+        });
+        let r = r.and_then(|()| {
+            let mut n = 0usize;
+            sys::nvrtcGetCUBINSize(prog, &mut n).result().map_err(err)?;
+            let mut bin = vec![0u8; n];
+            sys::nvrtcGetCUBIN(prog, bin.as_mut_ptr() as *mut _)
+                .result()
+                .map_err(err)?;
+            Ok(cudarc::nvrtc::Ptx::from_binary(bin))
+        });
+        let _ = result::destroy_program(prog);
+        r
+    };
+    out
+}
+
 /// One cached cuBLASLt plan per (n, k, rows, epilogue).
 struct LtPlan {
     desc: lt_sys::cublasLtMatmulDesc_t,
@@ -555,9 +595,22 @@ impl Cuda {
     pub fn new(ordinal: usize) -> Result<Self, CudaError> {
         let ctx = CudaContext::new(ordinal).map_err(err)?;
         let (maj, min) = ctx.compute_capability().map_err(err)?;
-        let arch: &'static str = Box::leak(format!("compute_{maj}{min}").into_boxed_str());
-        let ptx = compile_kernels(arch)?;
-        let module = ctx.load_module(ptx).map_err(err)?;
+        // SASS for this card first (no driver JIT, so a newer NVRTC than the
+        // driver works); PTX when NVRTC cannot target the card's `sm_XX` or
+        // `LONGLIVE_CUDA_PTX=1` asks for it.
+        let force_ptx = std::env::var("LONGLIVE_CUDA_PTX").is_ok_and(|v| v == "1");
+        let cubin = if force_ptx {
+            None
+        } else {
+            compile_kernels_cubin(&format!("sm_{maj}{min}")).ok()
+        };
+        let module = match cubin {
+            Some(bin) => ctx.load_module(bin).map_err(err)?,
+            None => {
+                let arch: &'static str = Box::leak(format!("compute_{maj}{min}").into_boxed_str());
+                ctx.load_module(compile_kernels(arch)?).map_err(err)?
+            }
+        };
         let get = |n: &str| module.load_function(n).map_err(err);
         let f = Kernels {
             bias_act: get("fw_bias_act")?,
@@ -3350,6 +3403,21 @@ mod tests {
             match std::panic::catch_unwind(|| super::compile_kernels(arch)) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => panic!("{arch}: {e}"),
+                Err(_) => {
+                    eprintln!("skipping: libnvrtc not loadable");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The start-up path: a CUBIN per real architecture (no GPU needed).
+    #[test]
+    fn kernels_compile_to_cubin_for_ampere_ada_and_blackwell() {
+        for sm in ["sm_80", "sm_89", "sm_100", "sm_120"] {
+            match std::panic::catch_unwind(|| super::compile_kernels_cubin(sm)) {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => panic!("{sm}: {e}"),
                 Err(_) => {
                     eprintln!("skipping: libnvrtc not loadable");
                     return;
