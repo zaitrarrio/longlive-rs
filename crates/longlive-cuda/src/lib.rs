@@ -307,6 +307,9 @@ pub fn compile_kernels_cubin(sm: &str) -> Result<cudarc::nvrtc::Ptx, CudaError> 
         let r = r.and_then(|()| {
             let mut n = 0usize;
             sys::nvrtcGetCUBINSize(prog, &mut n).result().map_err(err)?;
+            if n == 0 {
+                return Err(CudaError(format!("nvrtc {sm}: empty cubin")));
+            }
             let mut bin = vec![0u8; n];
             sys::nvrtcGetCUBIN(prog, bin.as_mut_ptr() as *mut _)
                 .result()
@@ -602,7 +605,11 @@ impl Cuda {
         let cubin = if force_ptx {
             None
         } else {
-            compile_kernels_cubin(&format!("sm_{maj}{min}")).ok()
+            compile_kernels_cubin(&format!("sm_{maj}{min}"))
+                .inspect_err(|e| {
+                    eprintln!("longlive-cuda: no cubin for sm_{maj}{min} ({e}); loading PTX")
+                })
+                .ok()
         };
         let module = match cubin {
             Some(bin) => ctx.load_module(bin).map_err(err)?,
