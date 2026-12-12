@@ -12,6 +12,7 @@ longlive-cpu = { version = "0.1.0", path = "../longlive-cpu" }
 longlive-cuda = { version = "0.1.0", path = "../longlive-cuda", optional = true, default-features = false }
 longlive-model = { version = "0.1.0", path = "../longlive-model" }
 longlive-text = { version = "0.1.0", path = "../longlive-text" }
+longlive-tpu = { version = "0.1.0", path = "../longlive-tpu" }
 longlive-wgpu = { version = "0.1.0", path = "../longlive-wgpu" }
 safetensors = "0.8.0"
 serde = { version = "1.0.229", features = ["derive"] }

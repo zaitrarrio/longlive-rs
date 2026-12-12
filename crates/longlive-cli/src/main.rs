@@ -31,7 +31,7 @@ mod worker;
 #[derive(Parser)]
 #[command(
     name = "longlive",
-    about = "FastWan text-to-video on CPU, WebGPU or CUDA"
+    about = "FastWan text-to-video on CPU, WebGPU, CUDA or TPU"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,11 +40,13 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum BackendKind {
-    /// CUDA when built in and a device is present, else WebGPU (Vulkan/DX12/Metal: NVIDIA, AMD, Intel, Apple).
+    /// CUDA when built in and a device is present, else a TPU on a Cloud TPU VM (libtpu + a TPU device node), else WebGPU (Vulkan/DX12/Metal: NVIDIA, AMD, Intel, Apple).
     Auto,
     Cpu,
     Wgpu,
     Cuda,
+    /// Google TPU through libtpu's PJRT C API (`LONGLIVE_PJRT_PLUGIN` names another plugin).
+    Tpu,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -342,6 +344,15 @@ macro_rules! with_backend {
                 }
                 $body
             }
+            BackendKind::Tpu => {
+                let $be = longlive_tpu::Tpu::new().map_err(|e| {
+                    anyhow::anyhow!(
+                        "TPU backend: {e} (pip install libtpu, or point LONGLIVE_PJRT_PLUGIN / \
+                         TPU_LIBRARY_PATH at libtpu.so)"
+                    )
+                })?;
+                $body
+            }
             BackendKind::Cuda => {
                 #[cfg(any(feature = "cuda", feature = "cuda-13"))]
                 {
@@ -437,7 +448,7 @@ fn text_on_gpu(kind: BackendKind, dev: serve::TextDevice) -> Option<serve::TextO
         #[cfg(not(any(feature = "cuda", feature = "cuda-13")))]
         (BackendKind::Cuda, _) => None,
         // GPU prompt encoding is CUDA's: WebGPU keeps UMT5 on the CPU.
-        (BackendKind::Wgpu, dev) => {
+        (BackendKind::Wgpu | BackendKind::Tpu, dev) => {
             if dev == TextDevice::Gpu {
                 eprintln!("engine: --text-device gpu runs on CUDA only: the CPU encodes");
             }
@@ -453,6 +464,9 @@ fn resolve(kind: BackendKind) -> BackendKind {
     #[cfg(any(feature = "cuda", feature = "cuda-13"))]
     if longlive_cuda::Cuda::new(0).is_ok() {
         return BackendKind::Cuda;
+    }
+    if longlive_tpu::available() {
+        return BackendKind::Tpu;
     }
     BackendKind::Wgpu
 }
@@ -474,7 +488,11 @@ fn main() -> Result<()> {
             max_binding_mib,
             backend,
         } => {
-            let act = if backend == BackendKind::Cuda { 2 } else { 4 };
+            let act = if matches!(backend, BackendKind::Cuda | BackendKind::Tpu) {
+                2
+            } else {
+                4
+            };
             let mut dev = Device::gib(vram_gib, 2, act);
             if let Some(m) = max_binding_mib {
                 dev.max_binding_bytes = m << 20;
@@ -712,7 +730,9 @@ fn check<B: Backend>(be: &B, kind: BackendKind) -> Result<()> {
     // bf16 activations on CUDA: ~3 significant digits per op.
     // f16 math on WebGPU: ~3 significant digits in the 16-term partial sums.
     let wgpu_f16 = kind == BackendKind::Wgpu && be.name().ends_with("+f16");
-    let tol = if kind == BackendKind::Cuda {
+    // bf16 activations on the TPU too, unless LONGLIVE_TPU_F32=1.
+    let tpu_bf16 = kind == BackendKind::Tpu && !be.name().contains("f32 activations");
+    let tol = if kind == BackendKind::Cuda || tpu_bf16 {
         3e-2
     } else if wgpu_f16 {
         1e-2

@@ -11,9 +11,11 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `fastwan` → `longlive` and `FASTWAN_*` → `LONGLIVE_*`; an op fix found
   here belongs upstream too. The causal machinery (`causal.rs`: K/V ring,
   sinks, MemRoPE) came from fastwan-rs's Self-Forcing path and strobe.
-- One op vocabulary (`longlive_core::Backend`), three implementations. A new
-  op means: CPU reference, WGSL kernel, CUDA kernel, and a case in
-  `longlive-model/src/check.rs`, all in the same change.
+- One op vocabulary (`longlive_core::Backend`), four implementations. A new
+  op means: CPU reference, WGSL kernel, CUDA kernel, a StableHLO program in
+  `longlive-tpu` (or a host-reference fallback there, counted in its
+  profile report), and a case in `longlive-model/src/check.rs`, all in the
+  same change.
 - The CPU backend is ground truth. GPU code is trusted only after
   `longlive check --backend <b>` passes on that hardware. 201 / 201 on the
   CPU and on lavapipe (WebGPU) at 2e-3 (the NVFP4 release's recipes, the 4-bit K/V cache and 8-bit attention included), including the LongLive cases (1.0
@@ -344,6 +346,24 @@ State and invariants only; the reasoning is in `docs/design.md`.
   (`scripts/convert_triattention_stats.py`, Wan2.1-T2V-1.3B only), also
   compiled into the binary as `--kv-compress builtin` / `--variant
   longlive-tri`. Not yet run on real weights or a GPU, no speed number.
+- TPU (`longlive-tpu`, `--backend tpu`; docs/design.md "The TPU
+  backend"): libtpu (or any PJRT plugin, `LONGLIVE_PJRT_PLUGIN`) loaded at
+  run time through the PJRT C API (`pjrt.rs`, transcribed from
+  `pjrt_c_api.h` at 0.120, needs ≥ 0.40), each op a StableHLO program
+  (`hlo.rs`) cached by its text; buffers are flat arrays whose handle an op
+  replaces, donating the old one (`tf.aliasing_output`) when it reads it;
+  offsets and step scalars are runtime arguments; bf16 activations with f32
+  math (`LONGLIVE_TPU_F32=1`: f32 + HIGHEST); attention in query chunks
+  under `LONGLIVE_TPU_ATTN_MB` (1024). On the host through the CPU
+  reference: kv4, TriAttention scores / gather, qk8 / pv8 attention, VSA,
+  MXFP8 / NVFP4-W4A4 GEMMs. `auto` picks it after CUDA only when libtpu and
+  a TPU device node exist. **Not yet run on a TPU**, no speed number:
+  `cargo test -p longlive-tpu --test check` runs `check`'s 211 cases with
+  the same programs on jaxlib's CPU client (`scripts/reference/
+  jax_bridge.py`, `LONGLIVE_TPU_BRIDGE_PYTHON`; CI `tpu.yml`): all pass,
+  bf16 at 3e-2 (worst 1.4e-2), f32 at 2e-3
+  (`docs/runs/2026-12-12-sandbox-tpu-jax-bridge`). That does not cover
+  the PJRT layer or libtpu's compiler.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero

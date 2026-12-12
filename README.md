@@ -2,7 +2,8 @@
 
 NVlabs [LongLive](https://github.com/NVlabs/LongLive) in Rust: real-time,
 streaming long video from causal Wan DiTs, on NVIDIA (CUDA), any GPU with
-Vulkan / DX12 / Metal (WebGPU) and the CPU. The runtime is
+Vulkan / DX12 / Metal (WebGPU), Google TPUs (libtpu through PJRT; not yet run
+on a TPU) and the CPU. The runtime is
 [fastwan-rs](https://github.com/zaitrarrio/fastwan-rs)'s (one op vocabulary,
 fused kernels, tensor-core attention, int8 / 4-bit weights, TAEHV and
 Real-ESRGAN decode), in the layout of h3-rs.
@@ -69,6 +70,7 @@ scale, and the release's 0.5 is a middle setting.
 cargo build --release                      # WebGPU + CPU
 cargo build --release --features cuda      # + CUDA (no CUDA toolkit needed to build)
 ./target/release/longlive check            # every kernel and rollout vs the CPU reference, on your GPU
+./target/release/longlive check --backend tpu   # on a Cloud TPU VM (pip install libtpu); see docs/design.md
 ```
 
 Try the whole path without weights (tiny model, CPU):
@@ -218,6 +220,7 @@ crates/longlive-core    config, geometry, DMD / UniPC schedules, RoPE, weights, 
 crates/longlive-cpu     reference backend
 crates/longlive-wgpu    WebGPU backend (src/shaders/*.wgsl)
 crates/longlive-cuda    CUDA backend (src/kernels.cu, NVRTC + cuBLAS)
+crates/longlive-tpu     TPU backend (StableHLO programs through libtpu's PJRT C API)
 crates/longlive-model   Wan DiT, causal rollout (K/V ring, sinks, shots, memory), scripts, TAEHV,
                        ×4 upscaler, dense DMD / UniPC pipelines, conformance checker
 crates/longlive-text    tokenizer + UMT5-XXL encoder (CPU, bf16 weights in place; projections on the GPU in `serve`)

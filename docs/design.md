@@ -849,6 +849,67 @@ does it in 0.26 s; a double-buffered `cp.async` pipeline and channel-last
 activations are the obvious next steps, but the DiT step (3.80 s) is now
 the larger gap.
 
+## The TPU backend (`longlive-tpu`, `--backend tpu`)
+
+Google TPUs have no kernel language a Rust program can target directly; the
+supported entry is XLA. `longlive-tpu` loads `libtpu.so` (the PJRT plugin
+JAX and PyTorch/XLA use on a Cloud TPU VM) through the PJRT C API
+(`pjrt.rs`: the slice of `xla/pjrt/c/pjrt_c_api.h` it calls, transcribed at
+API 0.120, needing 0.40 or newer) and turns every `Backend` op into a small
+StableHLO program (`hlo.rs` writes the MLIR text), compiled once per text
+and cached. Nothing is linked at build time: the crate builds everywhere and
+the plugin is found at run time (`LONGLIVE_PJRT_PLUGIN`, `TPU_LIBRARY_PATH`,
+`pip install libtpu`'s `site-packages/libtpu/libtpu.so`, the loader path).
+`--backend auto` picks it after CUDA when libtpu is findable and a TPU device
+node exists (`/dev/accel*`, `/dev/vfio/*`), without opening it: libtpu takes
+the chips per process.
+
+Decisions:
+
+- **Mutable buffers over immutable arrays.** A `TpuBuf` holds one PJRT
+  array; an op computes the output's new contents and the handle is
+  replaced. When the op also reads the old contents (row-offset writes:
+  `linear`'s FFN chunks, `kv_store`, `copy`, every in-place op) that
+  argument is donated (`tf.aliasing_output`) so XLA updates it in place
+  instead of copying a K/V cache per call.
+- **Runtime offsets.** Row offsets, cache slots and step scalars (σ, the
+  lincomb coefficients, the EMA alphas) are i32 / f32 arguments, not
+  constants, so one program serves every block and step of a rollout; the
+  small argument arrays are cached by content. Shapes stay static (one
+  program per `sk` as a cache fills, bounded).
+- **bf16 activations, f32 math.** Buffers are bf16 like CUDA's; each program
+  converts to f32 for norms, softmax and reductions, and the GEMMs take bf16
+  operands with an f32 result (the MXU's native mode). `LONGLIVE_TPU_F32=1`
+  stores f32 and asks for `precision = HIGHEST`. Tables are f32 and packed
+  words u32 (an f32's bits, as the trait defines words).
+- **Attention in query chunks.** XLA would materialise `[heads, sq, sk]`
+  scores; at LongLive 2.0's 1280×704 blocks that is ~24 GB, so the host
+  loops over query chunks sized to `LONGLIVE_TPU_ATTN_MB` (1024) of f32
+  scores, each chunk one program with a runtime row offset.
+- **What runs on the host.** The ops whose exact rounding recipes would need
+  bit-level emulation in StableHLO (the 4-bit K/V cache, TriAttention's
+  scores and gather, INT8 / FP8 attention, VSA, and the activation rounding
+  of MXFP8 / NVFP4 W4A4 GEMMs) run the CPU reference on host copies and
+  upload the result; `LONGLIVE_PROFILE`'s report counts them. They are
+  correct and slow: the bf16 / int8 / int4 recipes with dense attention and
+  either decoder never leave the device. int8 / int4 / NVFP4 weights are
+  expanded to bf16 at load (the TPUs before v7 have no FP8 / FP4 MXU path).
+
+How it is checked: `longlive check --backend tpu` on a TPU (not yet run:
+no TPU host has been rented). Without one, `cargo test -p longlive-tpu
+--test check` runs the same 211-case suite with the same programs compiled
+by jaxlib's CPU client (`scripts/reference/jax_bridge.py`, a child process
+over a pipe; `.github/workflows/tpu.yml`): all pass, bf16 at 3e-2 (worst
+1.4e-2, the NVFP4 tiny DiTs) and f32 at 2e-3
+(`docs/runs/2026-12-12-sandbox-tpu-jax-bridge`). That holds the programs
+and the buffer bookkeeping, not the PJRT layer or libtpu's compiler.
+
+Known costs, unmeasured: one dispatch per op (no cross-op fusion; a traced
+step would fix it), flat 1-D buffers reshaped in every program (the TPU
+tiles its arrays, so a reshape can be a relayout copy), single core only
+(no sharding over a slice), and the first call of every shape compiles.
+No speed claim until a run on named TPU hardware is recorded.
+
 ## Reference numbers (fastvideo-rs, not this repo)
 
 `lab/gold/fastwan21-1.3b.toml`, RTX PRO 6000 Blackwell, 832×480×81, VSA:

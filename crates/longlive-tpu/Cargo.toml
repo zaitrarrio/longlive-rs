@@ -1,0 +1,13 @@
+[package]
+name = "longlive-tpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+half = "2.7.1"
+libloading = "0.8.9"
+longlive-core = { version = "0.1.0", path = "../longlive-core" }
+longlive-cpu = { version = "0.1.0", path = "../longlive-cpu" }
+
+[dev-dependencies]
+longlive-model = { version = "0.1.0", path = "../longlive-model" }
