@@ -895,8 +895,15 @@ Decisions:
   either decoder never leave the device. int8 / int4 / NVFP4 weights are
   expanded to bf16 at load (the TPUs before v7 have no FP8 / FP4 MXU path).
 
-How it is checked: `longlive check --backend tpu` on a TPU (not yet run:
-no TPU host has been rented). Without one, `cargo test -p longlive-tpu
+How it is checked: `longlive check --backend tpu` on a TPU. On a Cloud TPU
+v5e (`v5litepod-1`, runtime `v2-alpha-tpuv5-lite`, libtpu 0.0.21 at PJRT
+C API 0.75): all 211 cases, bf16 at 3e-2 (worst 1.43e-2) and f32 at 2e-3
+(worst 5.8e-4), the same worst cases as the bridge below
+(`docs/runs/2026-12-13-gcp-tpu-v5e-check`). That run first segfaulted
+after the last check: the client was destroyed before the programs and
+buffers made from it, and libtpu was unloaded with its threads running.
+Buffers, executables and events now hold an `Arc` of the client, and the
+plugin is never `dlclose`d, as JAX does. Without a TPU, `cargo test -p longlive-tpu
 --test check` runs the same 211-case suite with the same programs compiled
 by jaxlib's CPU client (`scripts/reference/jax_bridge.py`, a child process
 over a pipe; `.github/workflows/tpu.yml`): all pass, bf16 at 3e-2 (worst
@@ -908,7 +915,8 @@ Known costs, unmeasured: one dispatch per op (no cross-op fusion; a traced
 step would fix it), flat 1-D buffers reshaped in every program (the TPU
 tiles its arrays, so a reshape can be a relayout copy), single core only
 (no sharding over a slice), and the first call of every shape compiles.
-No speed claim until a run on named TPU hardware is recorded.
+No speed claim until a timed run on named TPU hardware is recorded (the
+check's wall time measures compiles and host fallbacks, not a step).
 
 ## Reference numbers (fastvideo-rs, not this repo)
 

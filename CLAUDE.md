@@ -357,13 +357,19 @@ State and invariants only; the reasoning is in `docs/design.md`.
   under `LONGLIVE_TPU_ATTN_MB` (1024). On the host through the CPU
   reference: kv4, TriAttention scores / gather, qk8 / pv8 attention, VSA,
   MXFP8 / NVFP4-W4A4 GEMMs. `auto` picks it after CUDA only when libtpu and
-  a TPU device node exist. **Not yet run on a TPU**, no speed number:
-  `cargo test -p longlive-tpu --test check` runs `check`'s 211 cases with
-  the same programs on jaxlib's CPU client (`scripts/reference/
-  jax_bridge.py`, `LONGLIVE_TPU_BRIDGE_PYTHON`; CI `tpu.yml`): all pass,
+  a TPU device node exist (`/dev/vfio` on a v5e). On a Cloud TPU v5e
+  (`v5litepod-1`, libtpu 0.0.21 = PJRT 0.75, `v2-alpha-tpuv5-lite`):
+  `check --backend tpu` 211 / 211, bf16 at 3e-2 (worst 1.4e-2), f32 at
+  2e-3 (`docs/runs/2026-12-13-gcp-tpu-v5e-check`); buffers, executables
+  and events hold their client (`ClientRaw`) and libtpu is never
+  `dlclose`d: without both, that run segfaulted at exit. No speed number,
+  no real-weight clip yet. Without a TPU, `cargo test -p longlive-tpu
+  --test check` runs `check`'s 211 cases with the same programs on
+  jaxlib's CPU client (`scripts/reference/jax_bridge.py`,
+  `LONGLIVE_TPU_BRIDGE_PYTHON`; CI `tpu.yml`): all pass,
   bf16 at 3e-2 (worst 1.4e-2), f32 at 2e-3
-  (`docs/runs/2026-12-12-sandbox-tpu-jax-bridge`). That does not cover
-  the PJRT layer or libtpu's compiler.
+  (`docs/runs/2026-12-12-sandbox-tpu-jax-bridge`), the PJRT layer and
+  libtpu's compiler excepted.
 - Kernel rules inherited from fastwan-rs (they cost real time there):
   WGSL register blocks as named vec4 accumulators, never arrays or vectors
   indexed in loops; never store one component of a shared vec4; zero

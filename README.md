@@ -2,8 +2,8 @@
 
 NVlabs [LongLive](https://github.com/NVlabs/LongLive) in Rust: real-time,
 streaming long video from causal Wan DiTs, on NVIDIA (CUDA), any GPU with
-Vulkan / DX12 / Metal (WebGPU), Google TPUs (libtpu through PJRT; not yet run
-on a TPU) and the CPU. The runtime is
+Vulkan / DX12 / Metal (WebGPU), Google TPUs (libtpu through PJRT; `check` passes
+on a TPU v5e) and the CPU. The runtime is
 [fastwan-rs](https://github.com/zaitrarrio/fastwan-rs)'s (one op vocabulary,
 fused kernels, tensor-core attention, int8 / 4-bit weights, TAEHV and
 Real-ESRGAN decode), in the layout of h3-rs.
