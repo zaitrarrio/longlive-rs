@@ -205,7 +205,9 @@ const IMMUTABLE_ONLY_DURING_CALL: c_int = 0;
 /// The loaded plugin and its function table.
 pub struct Api {
     raw: *const RawApi,
-    _lib: libloading::Library,
+    /// Never closed: libtpu keeps threads running after its client is gone
+    /// and does not survive `dlclose` (JAX never unloads it either).
+    _lib: std::mem::ManuallyDrop<libloading::Library>,
     pub version: (i32, i32),
 }
 
@@ -242,7 +244,7 @@ impl Api {
         }
         let api = Api {
             raw,
-            _lib: lib,
+            _lib: std::mem::ManuallyDrop::new(lib),
             version,
         };
         let init = api.f(PLUGIN_INITIALIZE);
@@ -318,6 +320,7 @@ impl Api {
 pub struct Event {
     api: Arc<Api>,
     ev: *mut PjrtEvent,
+    _owner: Arc<ClientRaw>,
 }
 // SAFETY: events may be awaited and destroyed from any thread.
 unsafe impl Send for Event {}
@@ -332,10 +335,12 @@ impl Event {
             .unwrap_or(true)
     }
     pub fn wait(self) -> Result<(), String> {
-        let ev = self.ev;
-        let api = self.api.clone();
-        std::mem::forget(self);
-        api.event_await(ev)
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so each field is moved out once.
+        let (api, owner) = unsafe { (std::ptr::read(&this.api), std::ptr::read(&this._owner)) };
+        let r = api.event_await(this.ev);
+        drop(owner);
+        r
     }
 }
 
@@ -350,6 +355,7 @@ impl Drop for Event {
 pub struct Buffer {
     api: Arc<Api>,
     raw: *mut PjrtBuffer,
+    _owner: Arc<ClientRaw>,
 }
 // SAFETY: PJRT buffers are thread-safe handles.
 unsafe impl Send for Buffer {}
@@ -389,6 +395,7 @@ pub struct Executable {
     api: Arc<Api>,
     raw: *mut PjrtLoadedExecutable,
     pub outputs: usize,
+    _owner: Arc<ClientRaw>,
 }
 // SAFETY: loaded executables may be executed from any thread.
 unsafe impl Send for Executable {}
@@ -403,10 +410,22 @@ impl Drop for Executable {
     }
 }
 
+/// The `PJRT_Client` itself, destroyed when the last of the client and the
+/// buffers, executables and events made from it is gone (those hold an
+/// `Arc` of it), so nothing outlives the client it belongs to.
+pub struct ClientRaw {
+    api: Arc<Api>,
+    raw: *mut PjrtClient,
+}
+// SAFETY: the client is thread-safe by the C API's contract.
+unsafe impl Send for ClientRaw {}
+unsafe impl Sync for ClientRaw {}
+
 /// A PJRT client on its first addressable device.
 pub struct Client {
     api: Arc<Api>,
     raw: *mut PjrtClient,
+    owner: Arc<ClientRaw>,
     device: *mut PjrtDevice,
     pub devices: usize,
 }
@@ -414,7 +433,7 @@ pub struct Client {
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
-impl Drop for Client {
+impl Drop for ClientRaw {
     fn drop(&mut self) {
         let mut a = ClientDestroyArgs::new(self.raw);
         let _ = self
@@ -444,9 +463,14 @@ impl Client {
         let raw = a.client;
         let mut d = ClientDevicesArgs::new(raw, null(), 0);
         let r = api.call(CLIENT_ADDRESSABLE_DEVICES, &mut d as *mut _ as *mut c_void);
+        let owner = Arc::new(ClientRaw {
+            api: api.clone(),
+            raw,
+        });
         let mut client = Client {
             api: api.clone(),
             raw,
+            owner,
             device: null_mut(),
             devices: 0,
         };
@@ -526,6 +550,7 @@ impl Client {
             api: self.api.clone(),
             raw: a.executable,
             outputs,
+            _owner: self.owner.clone(),
         })
     }
 
@@ -565,6 +590,7 @@ impl Client {
         Ok(Buffer {
             api: self.api.clone(),
             raw: a.buffer,
+            _owner: self.owner.clone(),
         })
     }
 
@@ -619,11 +645,13 @@ impl Client {
             .map(|raw| Buffer {
                 api: self.api.clone(),
                 raw,
+                _owner: self.owner.clone(),
             })
             .collect();
         let ev = (!done.is_null()).then(|| Event {
             api: self.api.clone(),
             ev: done,
+            _owner: self.owner.clone(),
         });
         Ok((bufs, ev))
     }

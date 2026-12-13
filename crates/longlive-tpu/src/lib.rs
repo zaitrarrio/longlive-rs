@@ -501,7 +501,12 @@ impl Tpu {
             version.0,
             version.1,
             client.platform_name(),
-            client.platform_version(),
+            // libtpu's version is several lines ("…\nBuilt on …"): one line.
+            client
+                .platform_version()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
             client.device_kind(),
             client.devices
         );
