@@ -362,8 +362,11 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `check --backend tpu` 211 / 211, bf16 at 3e-2 (worst 1.4e-2), f32 at
   2e-3 (`docs/runs/2026-12-13-gcp-tpu-v5e-check`); buffers, executables
   and events hold their client (`ClientRaw`) and libtpu is never
-  `dlclose`d: without both, that run segfaulted at exit. No speed number,
-  no real-weight clip yet. Without a TPU, `cargo test -p longlive-tpu
+  `dlclose`d: without both, that run segfaulted at exit. Real weights on
+  that chip (`docs/runs/2026-12-14-gcp-tpu-v5e-longlive-clip`): LongLive
+  1.0 832×480×81 with the Wan 2.1 VAE, clean; steady 4.9 s denoise + 1.7 s
+  decode per 12-frame block, but 1143 s of the 1183 s run compiling 167
+  programs (the VAE's convs ~17 min, block 0); no compile cache yet. Without a TPU, `cargo test -p longlive-tpu
   --test check` runs `check`'s 211 cases with the same programs on
   jaxlib's CPU client (`scripts/reference/jax_bridge.py`,
   `LONGLIVE_TPU_BRIDGE_PYTHON`; CI `tpu.yml`): all pass,

@@ -915,8 +915,12 @@ Known costs, unmeasured: one dispatch per op (no cross-op fusion; a traced
 step would fix it), flat 1-D buffers reshaped in every program (the TPU
 tiles its arrays, so a reshape can be a relayout copy), single core only
 (no sharding over a slice), and the first call of every shape compiles.
-No speed claim until a timed run on named TPU hardware is recorded (the
-check's wall time measures compiles and host fallbacks, not a step).
+The first real-weight clip (`docs/runs/2026-12-14-gcp-tpu-v5e-longlive-clip`,
+the same v5e): LongLive 1.0 at 832×480, 81 frames, Wan 2.1 VAE, clean.
+Once compiled, a 12-frame block takes 4.9 s to denoise and 1.7 s to
+decode; the first block spent 91 s and 1040 s compiling, 1143 s of the
+1183 s run. A persistent compile cache is the first fix; fusing a step's
+ops into fewer programs the second.
 
 ## Reference numbers (fastvideo-rs, not this repo)
 
