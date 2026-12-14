@@ -220,6 +220,11 @@ enum Cmd {
         /// the host.
         #[arg(long, value_enum, default_value = "auto")]
         text_device: serve::TextDevice,
+        /// Let a job write its frames as a Y4M file under this directory (`generate`'s
+        /// `y4m`), lossless, beside the JPEGs: for a supervisor on the same host that wants
+        /// `long`'s output from the resident engine.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
     },
     /// Write a quantized copy of the DiT: block linears as int8 / 4-bit codes,
     /// everything else f16 (the browser download format; see
@@ -526,6 +531,7 @@ fn main() -> Result<()> {
             gallery,
             allow_origin,
             text_device,
+            out_dir,
         } => {
             let backend = resolve(backend);
             let text_gpu = text_on_gpu(backend, text_device);
@@ -555,6 +561,7 @@ fn main() -> Result<()> {
                 ffn_chunk: ffn_chunk.unwrap_or(usize::MAX),
                 gallery,
                 allow_origin,
+                out_dir,
             };
             serve::serve(settings, move |s, shared, rx| {
                 with_backend!(backend, |be| serve::engine(be, s, shared, rx, text_gpu))

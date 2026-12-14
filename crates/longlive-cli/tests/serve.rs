@@ -551,3 +551,105 @@ fn production_starts_shots_from_memory_pictures() {
         .unwrap_err();
     assert_eq!(code, 400, "{v}");
 }
+
+/// A job with `frames` and `y4m` is `longlive long --frames` from the resident engine: the
+/// same frames, lossless, in a file under `--out-dir`, for a supervisor that used to run one
+/// `long` (and one model load) per clip.
+#[test]
+fn a_job_writes_the_y4m_long_would_have() {
+    let dir = std::env::temp_dir().join(format!("longlive-serve-y4m-{}", std::process::id()));
+    let out = dir.join("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    for variant in ["longlive", "longlive2"] {
+        let e = start_with(variant, &["--out-dir", out.to_str().unwrap()]);
+        let info = e.get("/api/info");
+        assert_eq!(info["y4m"], json!(true), "{info}");
+        let per = info["frames_per_block"].as_u64().unwrap();
+        let frames = 3 * per - 3;
+        let name = format!("{variant}/job-1/out.y4m");
+        let id = e
+            .post(
+                "/api/generate",
+                json!({"prompt": "a fox in the snow", "frames": frames, "seed": 7, "y4m": name}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let st = e.wait(id, "done");
+        assert_eq!(
+            (st["frames"].as_u64(), st["blocks"].as_u64()),
+            (Some(frames), Some(3)),
+            "{st}"
+        );
+        let served = std::fs::read(out.join(&name)).unwrap();
+        assert_eq!(
+            served.windows(6).filter(|w| w == b"FRAME\n").count() as u64,
+            frames
+        );
+
+        // The same clip from `long`.
+        let long = dir.join(format!("{variant}-long.y4m"));
+        let o = Command::new(env!("CARGO_BIN_EXE_longlive"))
+            .args([
+                "long",
+                "--synthetic",
+                "--backend",
+                "cpu",
+                "--variant",
+                variant,
+            ])
+            .args([
+                "--prompt",
+                "a fox in the snow",
+                "--seed",
+                "7",
+                "--frames",
+                &frames.to_string(),
+            ])
+            .arg("--out")
+            .arg(&long)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            served == std::fs::read(&long).unwrap(),
+            "{variant}: serve's Y4M differs from long's"
+        );
+
+        // A second clip on the same engine: nothing carried over from the first.
+        let id = e
+            .post("/api/generate", json!({"prompt": "a fox in the snow", "frames": frames, "seed": 7, "y4m": "again.y4m"}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        e.wait(id, "done");
+        assert!(
+            served == std::fs::read(out.join("again.y4m")).unwrap(),
+            "{variant}: the second clip differs"
+        );
+
+        // Refused: off the frame grid, outside the directory, with seconds.
+        for body in [
+            json!({"prompt": "a", "frames": frames + 1}),
+            json!({"prompt": "a", "frames": frames, "seconds": 5}),
+            json!({"prompt": "a", "y4m": "../x.y4m"}),
+            json!({"prompt": "a", "y4m": "/tmp/x.y4m"}),
+        ] {
+            assert_eq!(
+                e.post("/api/generate", body.clone()).unwrap_err().0,
+                400,
+                "{body}"
+            );
+        }
+    }
+    // Without --out-dir a job cannot name a file.
+    let e = start("longlive");
+    assert_eq!(e.get("/api/info")["y4m"], json!(false));
+    assert_eq!(
+        e.post("/api/generate", json!({"prompt": "a", "y4m": "x.y4m"}))
+            .unwrap_err()
+            .0,
+        400
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
