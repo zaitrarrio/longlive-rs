@@ -61,7 +61,7 @@ use longlive_model::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,8 @@ pub struct Settings {
     /// the API from the browser: CORS plus Chrome's private-network
     /// preflight, for that origin only. `None` = same-origin only.
     pub allow_origin: Option<String>,
+    /// `--out-dir`: where a job's `y4m` may be written.
+    pub out_dir: Option<PathBuf>,
 }
 
 /// Where `serve` runs UMT5's projections.
@@ -158,6 +160,8 @@ pub type TextOnGpu = Box<
 /// What the variant and weights fix before anything loads.
 #[derive(Clone)]
 struct Model {
+    /// `--out-dir`, made and canonical.
+    out_dir: Option<PathBuf>,
     variant: Variant,
     cfg: WanConfig,
     ccfg: CausalConfig,
@@ -239,7 +243,15 @@ impl Model {
         let cuts = v.cut_prefix().is_some();
         let memory = cuts && !ccfg.switch_recache;
         let pictures = memory && !ccfg.kv_quant && (synthetic || s.decoder.vae.is_some());
+        let out_dir = match &s.out_dir {
+            Some(d) => {
+                std::fs::create_dir_all(d).with_context(|| format!("--out-dir {}", d.display()))?;
+                Some(d.canonicalize()?)
+            }
+            None => None,
+        };
         Ok(Self {
+            out_dir,
             variant: v,
             memory,
             pictures,
@@ -401,6 +413,11 @@ struct Job {
     shots_started: usize,
     /// The engine reached the end of the queue and is waiting for shots.
     waiting: bool,
+    /// `generate`'s `y4m`: the frames are also written here, lossless; the writer is
+    /// taken out while a block is being written. A write error fails the job.
+    y4m: Option<PathBuf>,
+    y4m_out: Option<crate::Y4m>,
+    y4m_error: Option<String>,
 }
 
 impl Job {
@@ -419,6 +436,7 @@ impl Job {
             "pending": self.pending.iter().map(|p| json!({"prompt": p.prompt, "cut": p.cut})).collect::<Vec<_>>(),
             "prompt": self.prompt_now, "error": self.error, "stopped": self.stop,
             "queue_position": queue_position,
+            "y4m": self.y4m,
         })
     }
 }
@@ -495,6 +513,8 @@ pub struct Shared {
     info: Mutex<Value>,
     next: Mutex<u64>,
     text: TextCache,
+    /// The variant's frame rate (a job's Y4M header).
+    fps: usize,
 }
 
 impl Shared {
@@ -577,6 +597,39 @@ fn jpeg_thread(shared: Arc<Shared>, rx: mpsc::Receiver<Out>) {
                 height,
                 rgb,
             } => {
+                // The lossless copy first, outside the jobs lock: a block at 704p is ~90 MB.
+                let wanted = shared
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|j| j.id == id)
+                    .and_then(|j| {
+                        let path = j.y4m.clone().filter(|_| j.y4m_error.is_none())?;
+                        Some((path, j.y4m_out.take()))
+                    });
+                if let Some((path, out)) = wanted {
+                    let written = (|| -> Result<crate::Y4m> {
+                        let mut y = match out {
+                            Some(y) => y,
+                            None => {
+                                if let Some(dir) = path.parent() {
+                                    std::fs::create_dir_all(dir)?;
+                                }
+                                crate::Y4m::create(&path, width, height, shared.fps as u32)?
+                            }
+                        };
+                        y.frames(&rgb)?;
+                        Ok(y)
+                    })();
+                    let mut jobs = shared.jobs.lock().unwrap();
+                    if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                        match written {
+                            Ok(y) => j.y4m_out = Some(y),
+                            Err(e) => j.y4m_error = Some(format!("{}: {e:#}", path.display())),
+                        }
+                    }
+                }
                 let px = width * height * 3;
                 let frames: Vec<&[u8]> = rgb.chunks_exact(px).collect();
                 let per = frames.len().div_ceil(threads).max(1);
@@ -615,6 +668,15 @@ fn jpeg_thread(shared: Arc<Shared>, rx: mpsc::Receiver<Out>) {
             }
             Out::End { id, stage, error } => {
                 shared.with(id, |j| {
+                    // The file is whole once the last block is in: closed before the job
+                    // reads as finished. A clip whose file failed is a failed job.
+                    j.y4m_out = None;
+                    let (stage, error) = match j.y4m_error.take() {
+                        Some(e) if error.is_none() => {
+                            (Stage::Failed, Some(format!("could not write the Y4M: {e}")))
+                        }
+                        _ => (stage, error),
+                    };
                     j.stage = stage;
                     j.error = error;
                     j.total_s = j.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
@@ -1322,6 +1384,44 @@ struct NewJob {
     shots: Vec<ShotReq>,
     seed: u64,
     production: bool,
+    /// Where the job's frames are also written, lossless.
+    y4m: Option<PathBuf>,
+}
+
+/// `generate`'s `y4m`: a relative name under `--out-dir` (no `..`, no root).
+fn y4m_path(v: &Value, m: &Model) -> Result<Option<PathBuf>, String> {
+    let name = match v.get("y4m") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s,
+        Some(_) => return Err("`y4m` is a file name under the engine's --out-dir.".into()),
+    };
+    let Some(dir) = &m.out_dir else {
+        return Err("`y4m` needs the engine started with --out-dir.".into());
+    };
+    let p = Path::new(name);
+    if name.is_empty()
+        || !p
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("`y4m` is a relative name under the engine's --out-dir (no `..`).".into());
+    }
+    Ok(Some(dir.join(p)))
+}
+
+/// `generate`'s `frames` for one prompt: `long --frames`' rule, a whole number of blocks
+/// from frame 0 (`4·(F·b − 1) + 1` frames for `b` blocks of `F` latent frames).
+fn blocks_of_frames(frames: u64, m: &Model) -> Result<usize, String> {
+    let f = m.ccfg.block_frames as u64;
+    let blocks = (frames + 3) / (4 * f);
+    if blocks == 0 || 4 * (f * blocks - 1) + 1 != frames {
+        return Err(format!(
+            "`frames` is {}n − 3 on this engine ({} for one block), got {frames}.",
+            4 * f,
+            4 * f - 3
+        ));
+    }
+    Ok(blocks as usize)
 }
 
 /// Shots `raw[i]` numbered from `first` in their job: `{prompt, seconds?,
@@ -1606,7 +1706,22 @@ fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
     } else {
         5.0
     };
-    let shots = parse_shots(&raw, 0, default_s, m, &[])?;
+    let mut shots = parse_shots(&raw, 0, default_s, m, &[])?;
+    // One prompt may give its length in frames, as `long --frames` takes it.
+    match v.get("frames") {
+        None | Some(Value::Null) => {}
+        Some(f) => {
+            if shots.len() != 1 || production || v.get("seconds").is_some_and(|s| !s.is_null()) {
+                return Err("`frames` is for one prompt without `seconds`.".into());
+            }
+            let n = f.as_u64().ok_or("`frames` is a whole number.")?;
+            shots[0].blocks = blocks_of_frames(n, m)?;
+        }
+    }
+    let y4m = y4m_path(v, m)?;
+    if y4m.is_some() && production {
+        return Err("`y4m` is not for productions.".into());
+    }
     let total: usize = shots.iter().map(|s| s.blocks).sum();
     if total > max_blocks {
         return Err(format!(
@@ -1625,6 +1740,7 @@ fn parse_generate(v: &Value, m: &Model) -> Result<NewJob, String> {
         shots,
         seed,
         production,
+        y4m,
     })
 }
 
@@ -1663,9 +1779,12 @@ pub fn serve(
     let synthetic = matches!(s.weights, Weights::Synthetic);
     let ccfg = &m.ccfg;
     let shared = Arc::new(Shared {
+        fps: m.fps(),
         jobs: Mutex::new(Vec::new()),
         info: Mutex::new(json!({
             "ready": false, "error": null, "backend": null, "loading": "starting",
+            // A job may ask for a lossless Y4M (`y4m`) and give its length in `frames`.
+            "y4m": m.out_dir.is_some(), "frames_per_block": 4 * m.ccfg.block_frames,
             "synthetic": synthetic,
             "decoder": match s.decoder.decoder { DecoderKind::Taehv => "taehv", DecoderKind::Vae => "vae" },
             "variant": format!("{:?}", m.variant), "label": m.variant.label(), "base": m.variant.base(),
@@ -1848,6 +1967,9 @@ pub fn serve(
                     shots_rev: 0,
                     shots_started: 0,
                     waiting: false,
+                    y4m: nj.y4m,
+                    y4m_out: None,
+                    y4m_error: None,
                 });
                 while jobs.len() > KEEP_JOBS {
                     match jobs.iter().position(|j| j.stage.finished()) {
@@ -2137,6 +2259,7 @@ mod tests {
             ffn_chunk: usize::MAX,
             gallery: None,
             allow_origin: None,
+            out_dir: None,
         })
         .unwrap()
     }
@@ -2301,6 +2424,9 @@ mod tests {
             shots_rev: 0,
             shots_started: 0,
             waiting: false,
+            y4m: None,
+            y4m_out: None,
+            y4m_error: None,
         };
         let b = frames_bundle(&j, 90);
         assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()), 10);
