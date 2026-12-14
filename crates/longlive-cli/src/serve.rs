@@ -1412,6 +1412,14 @@ fn y4m_path(v: &Value, m: &Model) -> Result<Option<PathBuf>, String> {
 /// `generate`'s `frames` for one prompt: `long --frames`' rule, a whole number of blocks
 /// from frame 0 (`4·(F·b − 1) + 1` frames for `b` blocks of `F` latent frames).
 fn blocks_of_frames(frames: u64, m: &Model) -> Result<usize, String> {
+    // `long` starts a variant with an independent first frame on a one-frame block; this
+    // engine's jobs are whole blocks, so their frame counts would not be `long`'s.
+    if m.ccfg.independent_first_frame {
+        return Err(
+            "`frames` is not taken by this variant (its first block is one frame); use `seconds`."
+                .into(),
+        );
+    }
     let f = m.ccfg.block_frames as u64;
     let blocks = (frames + 3) / (4 * f);
     if blocks == 0 || 4 * (f * blocks - 1) + 1 != frames {
