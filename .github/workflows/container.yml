@@ -65,6 +65,8 @@ jobs:
           docker run --rm longlive:ci plan --vram-gib 24 --backend cpu
           # an explicit backend never falls back: cuda without a GPU must fail
           if docker run --rm longlive:ci check --backend cuda; then echo "--backend cuda ran without a GPU"; exit 1; fi
+          # …and tpu without libtpu must fail too
+          if docker run --rm longlive:ci check --backend tpu; then echo "--backend tpu ran without libtpu"; exit 1; fi
           # the RunPod worker on one local job (CPU check, no weights)
           echo '{"input": {"args": ["check", "--backend", "cpu"]}}' > job.json
           docker run --rm -v "$PWD/job.json:/job.json:ro" longlive:ci worker --test-input /job.json > result.json

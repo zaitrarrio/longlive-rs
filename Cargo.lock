@@ -1069,6 +1069,7 @@ dependencies = [
  "longlive-cuda",
  "longlive-model",
  "longlive-text",
+ "longlive-tpu",
  "longlive-wgpu",
  "safetensors",
  "serde",
@@ -1127,6 +1128,17 @@ dependencies = [
  "rayon",
  "safetensors",
  "tokenizers",
+]
+
+[[package]]
+name = "longlive-tpu"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "libloading 0.8.9",
+ "longlive-core",
+ "longlive-cpu",
+ "longlive-model",
 ]
 
 [[package]]
