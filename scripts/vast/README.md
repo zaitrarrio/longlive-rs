@@ -22,8 +22,9 @@ Cloudflare quick tunnel on the box (`cloudflared tunnel --url
 http://127.0.0.1:7860`). The URL is public: prefer `--gallery` mode, and
 destroy the rental when done.
 
-Env: `VAST_API_KEY`, `CLOUDFLARE_API_KEY` (token with R2 read/write),
-`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_TOKEN_ID`, `LONGLIVE_RUN`. Needs boto3.
+Env: `VAST_API_KEY`, `CLOUDFLARE_API_TOKEN` (token with R2 read/write),
+`CLOUDFLARE_ACCOUNT_ID` (default: the fv-weights account), optional
+`CLOUDFLARE_TOKEN_ID` (else read from Cloudflare's verify endpoint), `LONGLIVE_RUN`. Needs boto3.
 
 Filters that worked (2026-11-03): one RTX 4090, `cpu_ram >= 64 GB` (the fp32
 UMT5 shards are 22 GB and the CPU encoder wants them in page cache),
