@@ -5,6 +5,9 @@
 
 #[path = "gia-weights.rs"]
 mod weights;
+#[path="gia-diagnostics.rs"]
+mod diagnostics;
+use diagnostics::{execute,Failure};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -12,8 +15,8 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_RAW: usize = 14 + 512 * 4096 * 2;
@@ -99,35 +102,13 @@ impl Request {
                 "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv", "-an",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-maxrate", "4800k",
                 "-bufsize", "4800k", "-threads", "4", "-movflags", "+faststart", "clip.mp4"]);
-        execute(&mut cmd, dir, 45)?;
+        execute(&mut cmd, dir, 45, "encode")?;
         let video = dir.join("clip.mp4");
         ensure!((64..=VIDEO_LIMIT).contains(&video.metadata()?.len()), "invalid file size");
         let bytes = fs::read(video)?;
         ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4");
         Ok(bytes)
     }
-}
-
-// The child renderer and codec don't inherit the queue's authorization headers.
-fn execute(cmd: &mut Command, dir: &Path, seconds: u64) -> Result<()> {
-    cmd.env_clear().env("HOME", dir).env("TMPDIR", dir)
-        .current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null());
-    for name in ["LD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "NVIDIA_VISIBLE_DEVICES",
-                 "NVIDIA_DRIVER_CAPABILITIES", "WGPU_BACKEND", "XDG_RUNTIME_DIR"] {
-        if let Some(v) = std::env::var_os(name) { cmd.env(name, v); }
-    }
-    let mut child = cmd.spawn()?;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(seconds) {
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "child failed with {status}");
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    anyhow::bail!("execution timeout")
 }
 
 struct Scratch(PathBuf);
@@ -151,10 +132,12 @@ impl Drop for Scratch {
 }
 
 fn render(req: Request, root: &Path) -> Result<Value> {
-    let work = Scratch::create(root)?;
-    let args = req.render_args(weights::directory()?)?;
+    let work=Scratch::create(root).map_err(|_|Failure("scratch","create_failed"))?;
+    diagnostics::preflight(&work.0)?;
+    let models=weights::directory().map_err(|e|diagnostics::error_code(&e,"weights"))?;
+    let args=req.render_args(models).map_err(|_|Failure("model_load","asset_missing"))?;
     fs::write(work.0.join("prompt.safetensors"), &req.embeds)?;
-    execute(Command::new(std::env::current_exe()?).args(args), &work.0, 780)?;
+    execute(Command::new(std::env::current_exe()?).args(args), &work.0, 780,"render")?;
     // A successfully exited renderer must have emitted the entire requested timeline.
     let min_len = u64::from(req.frames) * (6 + 3 * u64::from(req.width) * u64::from(req.height));
     ensure!(work.0.join("clip.y4m").metadata()?.len() >= min_len, "truncated render");
@@ -164,12 +147,14 @@ fn render(req: Request, root: &Path) -> Result<Value> {
 }
 
 pub(super) fn run_job(_id: &str, input: &Value, root: &Path) -> Value {
-    let Ok(req) = Request::parse(input) else { return json!({"error":"invalid LongLive input"}); };
+    if *input==json!({"probe":true}) {return diagnostics::probe(root)}
+    let Ok(req)=Request::parse(input) else {return diagnostics::failure(Failure("input","invalid_request"),false)};
     match render(req, root) {
         Ok(output) => json!({"output":output}),
         Err(e) => {
-            eprintln!("LongLive render error: {e:#}");
-            json!({"error":"LongLive render failed"})
+            let code=diagnostics::error_code(&e,"render");
+            eprintln!("LongLive {code}");
+            diagnostics::failure(code,false)
         }
     }
 }

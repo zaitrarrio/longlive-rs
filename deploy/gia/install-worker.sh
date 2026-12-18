@@ -11,6 +11,7 @@ cp deploy/gia/weights.rs crates/longlive-cli/src/gia-weights.rs
 sed -i '/^\[dependencies\]/a sha2 = "=0.10.9"' crates/longlive-cli/Cargo.toml
 sed -i '/^name = "longlive-cli"$/,/^]$/{ /^ "serde_json",$/a\ "sha2",
 }' Cargo.lock
+cp deploy/gia/diagnostics.rs crates/longlive-cli/src/gia-diagnostics.rs
 cp deploy/gia/gia.rs crates/longlive-cli/src/gia.rs
 {
 cat <<'RS'

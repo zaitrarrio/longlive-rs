@@ -63,7 +63,14 @@ fn fetch(dest: &Path, asset: &Asset, secret: &str, start: Instant) -> Result<()>
                     .set("Range",&format!("bytes={begin}-{end}"))
                     .set("Accept-Encoding","identity")
                     .timeout(remaining.min(Duration::from_secs(90)))
-                    .call().map_err(|_| anyhow::anyhow!("weight range unavailable"))?;
+                    .call().map_err(|e|super::Failure("weights",match e{
+                        ureq::Error::Status(401|403,_)=>"authorization_failed",
+                        ureq::Error::Status(404,_)=>"route_or_credentials",
+                        ureq::Error::Status(416,_)=>"range_rejected",
+                        ureq::Error::Status(429,_)=>"rate_limited",
+                        ureq::Error::Status(_,_)=>"upstream_http_error",
+                        ureq::Error::Transport(_)=>"network_error",
+                    }))?;
                 let expected = format!("bytes {begin}-{end}/{}", asset.1);
                 ensure!(response.status()==206 && response.header("Content-Range")==Some(expected.as_str()),
                     "invalid content range");
