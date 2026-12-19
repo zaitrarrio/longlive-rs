@@ -1,6 +1,17 @@
 name: LongLive browser WASM build
 on:
   workflow_dispatch:
+  push:
+    branches: [feature/browser-longlive-wasm]
+  pull_request:
+    paths:
+      - 'crates/longlive-web/**'
+      - 'crates/longlive-core/**'
+      - 'crates/longlive-cli/**'
+      - 'scripts/build-browser.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/browser-wasm.yml'
 jobs:
   wasm:
     runs-on: ubuntu-latest
