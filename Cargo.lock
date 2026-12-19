@@ -1142,6 +1142,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "longlive-web"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "longlive-core",
+ "longlive-model",
+ "longlive-wgpu",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "longlive-wgpu"
 version = "0.1.0"
 dependencies = [

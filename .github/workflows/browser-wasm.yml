@@ -1,0 +1,28 @@
+name: LongLive browser WASM build
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/browser-longlive-wasm]
+  pull_request:
+    paths:
+      - 'crates/longlive-web/**'
+      - 'crates/longlive-core/**'
+      - 'crates/longlive-cli/**'
+      - 'scripts/build-browser.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/browser-wasm.yml'
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --version 0.2.127 --locked
+      - run: bash scripts/build-browser.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: longlive-web
+          path: web/pkg/longlive_web*

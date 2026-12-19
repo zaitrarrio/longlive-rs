@@ -235,6 +235,12 @@ enum Cmd {
         /// The checkpoint's `transformer/` directory.
         #[arg(long)]
         transformer: PathBuf,
+        /// Export a released LongLive variant (with its matching adapter).
+        #[arg(long, value_enum)]
+        variant: Option<long::Variant>,
+        /// Adapter FILE[:STRENGTH], repeatable. Required for LongLive variants.
+        #[arg(long = "lora")]
+        loras: Vec<String>,
         /// native (all f16) | int8 | int4[-hqq][-gN][-ffn], e.g. int4-hqq-g64.
         #[arg(long)]
         weights: longlive_core::quant::WeightQuant,
@@ -629,8 +635,28 @@ fn main() -> Result<()> {
             transformer,
             weights,
             out,
+            variant,
+            loras,
         } => {
-            // `native` writes every tensor as f16 (the browser's f16 option).
+            // Preserve the original non-causal export when no variant is requested.
+            if variant.is_some() || !loras.is_empty() {
+                let variant = variant.context("--lora requires --variant")?;
+                if !matches!(variant, long::Variant::Longlive | long::Variant::LongliveInfinity | long::Variant::Longlive2) || loras.is_empty() {
+                    bail!("browser export requires longlive, longlive-infinity or longlive2 and its released --lora");
+                }
+                let cfg = if variant.is_longlive2() {
+                    WanConfig::wan22_ti2v_5b()
+                } else {
+                    WanConfig::wan21_1_3b()
+                };
+                let source = long::open_dit_source(&cfg, &transformer, &loras, variant.lora_alpha_rank())?;
+                let tensors = longlive_core::export::quantize_source(&*source, &cfg, weights)?;
+                let mut metadata = longlive_core::export::metadata(weights);
+                metadata.insert("longlive.variant".into(), variant.label().into());
+                longlive_core::export::write(&out, &tensors, metadata)?;
+                println!("wrote merged checkpoint: {}", out.display());
+                return Ok(());
+            }
             let cfg = WanConfig::wan21_1_3b();
             let t0 = std::time::Instant::now();
             let src = SafetensorsDir::open(&transformer)?;
@@ -1055,3 +1081,4 @@ mod weights_table {
         }
     }
 }
+
