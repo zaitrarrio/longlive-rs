@@ -37,6 +37,36 @@ pub fn quantize_dit(
     cfg: &WanConfig,
     quant: WeightQuant,
 ) -> Result<Vec<Tensor>> {
+    quantize_with(src, cfg, quant, |name, shape| plain(src, name, shape))
+}
+
+/// Export a merged adapter source (e.g. the released LongLive checkpoint).
+/// The stored-block format is identical to quantize_dit.
+pub fn quantize_source(
+    src: &dyn WeightSource,
+    cfg: &WanConfig,
+    quant: WeightQuant,
+) -> Result<Vec<Tensor>> {
+    quantize_with(src, cfg, quant, |name, shape| {
+        let values = src.get(name, shape)?;
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(Error::Weights(format!("non-finite tensor `{name}`")));
+        }
+        let (dtype, bytes) = if values.iter().all(|x| x.abs() <= 65504.0) {
+            (Dtype::F16, f16_bytes(&values))
+        } else {
+            (Dtype::F32, f32_bytes(&values))
+        };
+        Ok((name.into(), dtype, shape.to_vec(), bytes))
+    })
+}
+
+fn quantize_with(
+    src: &dyn WeightSource,
+    cfg: &WanConfig,
+    quant: WeightQuant,
+    plain_tensor: impl Fn(&str, &[usize]) -> Result<Tensor>,
+) -> Result<Vec<Tensor>> {
     let mut names = wan_manifest(cfg);
     for l in 0..cfg.layers {
         let k = format!("blocks.{l}.to_gate_compress");
@@ -50,7 +80,7 @@ pub fn quantize_dit(
         let key = name.strip_suffix(".weight");
         let fmt = key.map_or(WeightQuant::Native, |k| quant.for_key(k));
         if fmt == WeightQuant::Native {
-            out.push(plain(src, &name, &shape)?);
+            out.push(plain_tensor(&name, &shape)?);
             continue;
         }
         let (rows, cols) = (shape[0], shape[1..].iter().product::<usize>());
@@ -319,3 +349,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
