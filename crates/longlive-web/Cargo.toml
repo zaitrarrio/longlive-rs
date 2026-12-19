@@ -1,0 +1,16 @@
+[package]
+name = "longlive-web"
+version = "0.1.0"
+edition = "2024"
+description = "Browser-only WebGPU bindings for the native LongLive causal model."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+longlive-core = { version = "0.1.0", path = "../longlive-core" }
+longlive-model = { version = "0.1.0", path = "../longlive-model" }
+longlive-wgpu = { version = "0.1.0", path = "../longlive-wgpu" }
+wasm-bindgen = "=0.2.127"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
